@@ -1,0 +1,36 @@
+# BloodSpark Engineering Log
+
+> **Append-only rule:** Always append new entries at the **top** under `## Log`; never rewrite or delete historical entries. Keep entries concise, factual, and self-contained (what changed, why it mattered, and any verified numbers or invariants).
+
+---
+
+## Log
+
+### 2026-12-28 — Company Engineering Handbook Launch (`docs/handbook/`)
+- Authored BloodSpark's public Engineering Handbook under `docs/handbook/`:
+  - [`README.md`](./README.md) (master navigation index, directory/registry map, canonical command sheet)
+  - [`ARCHITECTURE.md`](./ARCHITECTURE.md) (subsystem map, end-to-end dataflow, and 6 hard invariants)
+  - [`CHANGE_PLAYBOOK.md`](./CHANGE_PLAYBOOK.md) (exhaustive "if you change X, update Y" decision & checklist matrix)
+  - [`GOVERNANCE.md`](./GOVERNANCE.md) (issues, PR workflow, `main` branch protection, `CODEOWNERS`, Conventional Commits, ADRs, CI/CD, 6-step release gate)
+  - [`ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) (this append-only log)
+- Wired navigation pointers into `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.github/CODEOWNERS`, and `.github/pull_request_template.md`.
+
+### 2026-12-28 — Tier 1 Engineering Governance Rollout
+- Added deterministic public API golden snapshot gate (`scripts/check_api_golden.py` + `tests/invariants/api.golden`, tracking `476` `pub fn`s: `168` in `lib.blood` + `308` in `src/**/*.blood`) as step `[5/6]` of `scripts/verify_release.sh`.
+- Seeded Architecture Decision Records `0001`–`0004` under `docs/adr/` covering the generational `StoragePool` arena, pure-Blood zero-FFI runtime & explicit capabilities, IEEE-754 `NaN` vs. strict typed errors, and flat root API manifest/golden enforcement.
+- Added `.github/CODEOWNERS`, Conventional Commits PR title validation in `.github/workflows/ci.yml`, `.github/pull_request_template.md`, and `main` branch protection (`Verify (Blood 0.0.23)` + `Conventional Commits`, no direct pushes or force-pushes).
+
+### 2026-12-28 — Codebase Reconsolidation & Test Organization
+- Grouped `tests/` into focused subfolders (`api/`, `integration/`, `invariants/`, `language/`, `parity/`), deduplicated shared test helpers, and updated all `test_file` paths in `tests/invariants/manifest.blood`.
+- Consolidated shared helpers across `src/{core,ops,autograd,nn,io}/`, removed dead code, standardized module headers/banners and `src/README.md`, and restored/tested `pool_dtype`, `pool_len`, `sgd_with_capacity`, and `adamw_with_capacity` on the root `bloodspark.*` API.
+- Standardized `BLOOD_BIN` lookup across scripts and benchmarks and tightened the hygiene guard in `scripts/verify_release.sh`.
+
+### 2026-12-28 — Live PyTorch 26-Op Parity Harness & IEEE-754 `NaN` Fixes
+- Added `scripts/parity/diff_pytorch.py` + `scripts/parity/runner.blood`, differentially testing all 26 core ops in both `f32` (`atol=1e-5`) and `f64` (`atol=1e-12`) against live PyTorch on identical adversarial inputs.
+- Fixed `relu`, `max`, and `max_axis` SIMD and strided kernels (`src/ops/activation.blood`, `src/ops/reduce.blood`) to propagate IEEE-754 `NaN` rather than silently dropping it, with dedicated regression tests.
+- Documented 20 intentional strict error-contract divergences in `EXPECTED_DIFFS` (typed `EmptyReduction` on empty `mean`/`mean_axis` and `AxisOutOfBounds` on 0-D `axis=0` reductions).
+
+### 2026-12-28 — `v0.1.0` Public Release
+- Shipped first public release of BloodSpark on Blood `0.0.23` (`100%` pure Blood, zero Python/C/FFI runtime dependencies).
+- Highlights: generational flat-slab `StoragePool` with `@budget(max_heap_allocs: 0)` training steps, strided N-D zero-copy views, `6x16` AVX2 FMA GEMM with L1 `B`-panel packing, reverse-mode `Tape`/`GradStore`, `Linear`/losses/`Sgd`/`AdamW`, and atomic SHA-256 `BSPK` v1 checkpoints.
+- Verified `1T` 5-epoch MNIST (`784 -> 128 -> 10` ReLU MLP, AdamW): `97.26%` held-out accuracy in `5.21 s` (`1.04x` faster than NumPy `1T`, `1.32x` faster than PyTorch `1T`, `1.67x` faster than Rust `candle` `1T`).
