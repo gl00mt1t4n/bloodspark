@@ -58,6 +58,8 @@ blood test --release
 
 # Full 6-step deterministic release gate (required before every PR)
 ./scripts/verify_release.sh
+# Optional flags: --with-bench (also runs mlp_step micro-benchmark),
+# --skip-hygiene (skips step [6/6] for pre-untrack local runs)
 
 # Verify or regenerate the public API golden snapshot
 python3 scripts/check_api_golden.py
@@ -65,6 +67,7 @@ python3 scripts/check_api_golden.py --update
 
 # Live PyTorch differential parity harness (26 core ops, f32 + f64)
 benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py
+# Optional flags: --report-only, --op exp,softmax (subset filter)
 
 # Single-threaded (1T) strict IEEE-754 micro-benchmarks
 benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step
@@ -72,3 +75,5 @@ benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step
 # Runnable example smoke check
 blood run bloodspark_examples.regression.main --release
 ```
+
+Set `BLOOD_BIN=/path/to/blood` to override the default `~/.blood/bin/blood` path across `verify_release.sh`, `diff_pytorch.py`, and benchmark runners.

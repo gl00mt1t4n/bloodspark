@@ -16,7 +16,7 @@ BloodSpark is a pure-Blood (`0.0.23`) N-D tensor, reverse-mode autograd, neural 
 | [`src/io/`](../../src/io/) | `bloodspark.io` | Atomic SHA-256 verified `BSPK` v1 binary checkpoints (`needs { std.sys.Fs }`) |
 | [`tests/`](../../tests/) | `bloodspark.{api,integration,invariants,language,parity}.*` | Public API surface, end-to-end integration, manifest/law invariants, language feature tests, PyTorch/NumPy parity & property stress |
 | [`examples/`](../../examples/) | `bloodspark_examples.*` | Standalone `regression.blood` and `mnist.blood` programs consuming only `bloodspark.*` |
-| [`benchmarks/`](../../benchmarks/) | `bloodspark_bench.*` + external harnesses | `1T` strict IEEE-754 micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`), MNIST, and neural-shader MLPs |
+| [`benchmarks/`](../../benchmarks/) | `bloodspark_bench.*`, `neural_shader_bench.*` + external harnesses | `1T` strict IEEE-754 micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`), MNIST, and neural-shader MLPs |
 | [`scripts/`](../../scripts/) | — | `verify_release.sh`, `check_api_golden.py`, and `parity/` (`diff_pytorch.py` + `runner.blood`) |
 
 Module-level unit and `pkg/verify` property tests live in sibling `*_tests.blood` files next to each module under `src/` (e.g., `src/ops/matmul_tests.blood`).
@@ -41,14 +41,16 @@ Module-level unit and `pkg/verify` property tests live in sibling `*_tests.blood
                              └── pool_reset(mut pool, mark)  // O(1) reclaim, epoch++
 
 3. Persistence (opt-in capability boundary)
+   encode_checkpoint / decode_checkpoint (pure; SHA-256 verified before allocation, pool_mark rollback on parse error)
    save_checkpoint / load_checkpoint (src/io/checkpoint.blood, needs { std.sys.Fs })
      └── Atomic write + SHA-256 verified BSPK v1 binary format
 ```
 
 Key design notes:
 - **`Tensor` is a lightweight handle:** `{ id: StorageId, dtype: DType, layout: Layout(shape, strides, offset) }`. Cloning or creating a view never copies slab bytes.
-- **Dual execution paths in `src/ops/`:** Contiguous layouts dispatch to `std.simd` AVX2 kernels (`f32x8` / `f64x4`, `6x16` FMA GEMM with L1 `B`-panel packing and zero-copy `NN`/`NT`/`TN`/`TT` 2D dispatch); arbitrary strided/broadcast views execute general strided loops with identical numerical semantics.
+- **Dual execution paths in `src/ops/`:** Contiguous layouts dispatch to `std.simd` AVX2 kernels (`f32x8` / `f64x4`, `6x16` `f32` / `4x8` `f64` FMA GEMM with L1 `B`-panel packing and zero-copy `NN`/`NT`/`TN`/`TT` 2D dispatch); arbitrary strided/broadcast views execute general strided loops with identical numerical semantics.
 - **Tape-free inference:** `linear_eval` and eager `bloodspark.*` ops run directly on `Tensor` values without touching `Tape` or `GradStore`.
+- **`Linear` layout & bias-free sentinel:** `Linear` stores `weight` as `[in_features, out_features]` (direct `x @ w + b`). Bias-free layers (`has_bias: false`) use a `StorageId { index: 0, gen: 0 }` poison sentinel for `bias` with zero slab allocation.
 
 ---
 

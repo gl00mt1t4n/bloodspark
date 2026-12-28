@@ -14,6 +14,7 @@
   - [`GOVERNANCE.md`](./GOVERNANCE.md) (issues, PR workflow, `main` branch protection, `CODEOWNERS`, Conventional Commits, ADRs, CI/CD, 6-step release gate)
   - [`ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) (this append-only log)
 - Wired navigation pointers into `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `.github/CODEOWNERS`, and `.github/pull_request_template.md`.
+- Full-codebase verification audit across `core`, `ops`, `autograd`, `nn`, `io`, `tests`, `scripts`, `benchmarks`, `examples`, `.github/`, and `docs/adr/` confirmed `0` broken links and tightened details for `4x8` `f64` GEMM, `neural_shader_bench`, pure `encode_checkpoint`/`decode_checkpoint` rollback, `Linear` bias-free sentinel, zero-`StoragePool` autograd view signatures, and CLI flags (`--with-bench`, `--skip-hygiene`, `--report-only`, `--op`, `BLOOD_BIN`).
 
 ### 2026-12-28 — Tier 1 Engineering Governance Rollout
 - Added deterministic public API golden snapshot gate (`scripts/check_api_golden.py` + `tests/invariants/api.golden`, tracking `476` `pub fn`s: `168` in `lib.blood` + `308` in `src/**/*.blood`) as step `[5/6]` of `scripts/verify_release.sh`.

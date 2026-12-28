@@ -27,7 +27,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
    - If **internal helper only**, declare it `priv fn` so it stays out of the public API surface.
    - If **part of the root public API**, add/update the thin forwarding wrapper in [`lib.blood`](../../lib.blood).
 2. **Update the API manifest (when `lib.blood` changes):**
-   - Add, update, or remove the `ApiEntry` in [`tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) with accurate `category`, `test_file`, `tier`, and `diff`.
+   - Add, update, or remove the `ApiEntry` in [`tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) with accurate `category`, `test_file`, `tier`, and `diff`. Note that `tier` cannot be `.InternalUnit` (rejected by `tests/invariants/api_manifest_tests.blood`).
    - If `diff: true`, also expose and register `var_<name>` in `lib.blood` and `manifest.blood`.
    - Ensure `test_file` (typically under `tests/api/` or `tests/integration/`) directly calls `bloodspark.<name>(...)` outside comments; `tests/invariants/api_manifest_tests.blood` enforces this on every `blood test`.
 3. **Add unit tests:** Place module unit tests in the sibling `src/**/*_tests.blood` file (never inline `verify` or `std.dbg` in `lib.blood` or non-test `src/**/*.blood`).
@@ -35,7 +35,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
    ```sh
    python3 scripts/check_api_golden.py --update
    ```
-   Review the diff in [`tests/invariants/api.golden`](../../tests/invariants/api.golden) to confirm only intended signature changes appear.
+   `scripts/check_api_golden.py` scans column-0 `pub fn ` declarations across `lib.blood` and non-`*_tests.blood` files under `src/`. Review the diff in [`tests/invariants/api.golden`](../../tests/invariants/api.golden) to confirm only intended signature changes appear.
 
 ### 2. Adding or Modifying a Math Op or Kernel (`src/ops/`)
 1. **Both execution paths:** Ensure contiguous SIMD (`std.simd` AVX2) and general strided/broadcast paths produce identical results for both `f32` and `f64`.
@@ -55,7 +55,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 
 ### 3. Modifying Autograd, `nn`, or `io` (`src/autograd/`, `src/nn/`, `src/io/`)
 1. **Zero-allocation budget:** Verify steady-state forward + backward + optimizer step remains `@budget(max_heap_allocs: 0)` inside `pool_mark` / `pool_reset` (checked by `examples/regression.blood`, `tests/integration/`, and `verify_release.sh` `[4/6]`).
-2. **Weight-tying & views:** When editing `src/autograd/`, verify multi-use leaf gradient accumulation and non-contiguous view VJPs in `src/autograd/*_tests.blood` and `tests/integration/autograd_tests.blood`.
+2. **Weight-tying & views:** When editing `src/autograd/`, verify multi-use leaf gradient accumulation and non-contiguous view VJPs in `src/autograd/*_tests.blood` and `tests/integration/autograd_tests.blood`. Keep zero-copy view ops (`var_transpose`, `var_permute`, `var_slice`, `var_broadcast_to`, `var_unsqueeze`, `var_squeeze`) free of `StoragePool` parameters so zero-allocation/zero-mutation stays type-enforced.
 3. **Checkpoint compatibility (`src/io/checkpoint.blood`):**
    - Preserve `BSPK` v1 binary compatibility and SHA-256 integrity checks.
    - Verify full `train -> save -> reload -> bit-exact resume` in `src/io/checkpoint_tests.blood`, `tests/integration/checkpoint_tests.blood`, and `examples/examples_tests.blood`.
