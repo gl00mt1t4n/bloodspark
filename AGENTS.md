@@ -33,3 +33,8 @@ Instructions for coding agents working in **BloodSpark**.
 3. **Explicit capabilities & typed errors:** Pure tensor math and autograd must take **no** host capabilities (`std.sys.Fs`, `std.sys.Stdio`, `std.sys.Random`). Propagate typed failure structs (`fails { ... }`) with zero silent catch-all arms (`lint[silent_catch]`; `blood lint` must report `0` findings).
 4. **Numerical parity:** New or modified kernels must match PyTorch/NumPy (`<= 1e-5` for `f32`, `<= 1e-12` for `f64`) and pass `f64` central finite-difference gradient checks (`src/autograd/gradcheck.blood`).
 5. **Public API manifest:** Every `pub fn` exported in `lib.blood` must be registered in `tests/invariants/manifest.blood` and called through `bloodspark.*` in `tests/` (enforced automatically by `blood test`).
+
+## Engineering Handbook
+
+- Before editing APIs, kernels, tests, or toolchains, follow [`docs/handbook/CHANGE_PLAYBOOK.md`](./docs/handbook/CHANGE_PLAYBOOK.md) ("if you change X, update Y").
+- Append a concise entry at the top of [`docs/handbook/ENGINEERING_LOG.md`](./docs/handbook/ENGINEERING_LOG.md) on every notable PR.
