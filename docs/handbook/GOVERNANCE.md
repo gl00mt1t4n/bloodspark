@@ -32,7 +32,6 @@ All changes land on `main` through short-lived feature branches and Pull Request
 - Opens or updates the PR on GitHub with a Conventional Commits title.
 - Waits event-driven for Sourcery review triage before merging.
 - Arms owner-only `--auto --squash --delete-branch` and watches required CI checks.
-- Syncs local `main` post-merge automatically when `ovnfs` is available (`command -v ovnfs`).
 
 ### `main` Branch Protection Rules
 - **Required status checks (must pass before merge):**

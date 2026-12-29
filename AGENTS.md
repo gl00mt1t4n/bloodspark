@@ -15,7 +15,7 @@ Instructions for coding agents working in **BloodSpark**.
   benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step
   ```
 - **Live PyTorch parity diff:** `benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py`
-- **Ship PR (owner-only auto-merge):** Never push directly to `main`. Commit on a branch and run `./scripts/ship_pr.sh "<type>(<scope>): <description>"` (runs the 7/7 local gate, opens/updates the PR, waits event-driven for Sourcery triage, arms owner-only `--auto --squash --delete-branch`, watches required CI, and syncs local `main` post-merge when `ovnfs` is available).
+- **Ship PR (owner-only auto-merge):** Never push directly to `main`. Commit on a branch and run `./scripts/ship_pr.sh "<type>(<scope>): <description>"` (runs the 7/7 local gate, opens/updates the PR, waits event-driven for Sourcery triage, arms owner-only `--auto --squash --delete-branch`, and watches required CI).
 
 ## Codebase Map
 
