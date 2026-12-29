@@ -124,6 +124,7 @@ fi
 ACTOR="$(gh api user --jq .login)"
 REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 HEAD_REPO="$(gh pr view "$PR_NUM" --json headRepositoryOwner,headRepository --jq '"\(.headRepositoryOwner.login)/\(.headRepository.name)"')"
+AUTO_MERGE_ARMED=0
 
 if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
   if [[ "$APPROVE_MERGE" -eq 0 ]]; then
@@ -149,6 +150,7 @@ if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
     fi
   fi
   gh pr merge "$PR_NUM" --auto --squash --delete-branch
+  AUTO_MERGE_ARMED=1
 else
   echo "Auto-merge skipped (owner-only; actor='$ACTOR', head_repo='$HEAD_REPO', repo='$REPO')."
 fi
@@ -157,5 +159,23 @@ if [[ "$NO_WATCH" -eq 0 ]]; then
   if ! gh pr checks "$PR_NUM" --required --watch --interval 5; then
     echo "Required CI checks failed for PR #$PR_NUM. Inspect logs with: gh pr checks $PR_NUM && gh run view --log-failed" >&2
     exit 1
+  fi
+  if [[ "$AUTO_MERGE_ARMED" -eq 1 ]]; then
+    PR_STATE=""
+    for _ in $(seq 1 10); do
+      PR_STATE="$(gh pr view "$PR_NUM" --json state --jq .state 2>/dev/null || true)"
+      if [[ "$PR_STATE" == "MERGED" ]]; then
+        break
+      fi
+      sleep 3
+    done
+    if [[ "$PR_STATE" == "MERGED" ]] && command -v ovnfs >/dev/null 2>&1; then
+      MAIN_REPO="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+      if (cd "$MAIN_REPO" && git fetch origin && { ovnfs rm _sync-main >/dev/null 2>&1 || true; } && ovnfs new --name _sync-main --rev origin/main >/dev/null && ovnfs land _sync-main --rebase >/dev/null && ovnfs rm _sync-main >/dev/null); then
+        echo "ok: synced local main with origin/main via ovnfs"
+      else
+        echo "note: skipped local main sync (run git pull --ff-only if needed)"
+      fi
+    fi
   fi
 fi

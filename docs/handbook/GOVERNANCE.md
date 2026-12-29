@@ -24,13 +24,22 @@ All changes land on `main` through short-lived feature branches and Pull Request
 
 1. Branch from `main` using a descriptive name (e.g., `feat/fused-gelu`, `fix/reduce-nan`, `docs/handbook-update`).
 2. Complete the applicable checks in [`CHANGE_PLAYBOOK.md`](./CHANGE_PLAYBOOK.md).
-3. Run `./scripts/verify_release.sh` locally until all 6 steps pass.
-4. Open a PR filling out [`.github/pull_request_template.md`](../../.github/pull_request_template.md) with a Conventional Commits title.
+3. Run `./scripts/verify_release.sh` locally until all 7 steps pass.
+4. Run `./scripts/ship_pr.sh "<type>(<scope>): <description>"` (or open a PR filling out [`.github/pull_request_template.md`](../../.github/pull_request_template.md) with a Conventional Commits title).
+
+`scripts/ship_pr.sh` automates the PR lifecycle end-to-end:
+- Runs the 7/7 local gate (`./scripts/verify_release.sh`).
+- Opens or updates the PR on GitHub with a Conventional Commits title.
+- Waits event-driven for Sourcery review triage before merging.
+- Arms owner-only `--auto --squash --delete-branch` and watches required CI checks.
+- Syncs local `main` post-merge automatically when `ovnfs` is available (`command -v ovnfs`).
 
 ### `main` Branch Protection Rules
 - **Required status checks (must pass before merge):**
   - `Verify (Blood 0.0.23)` (`.github/workflows/ci.yml` → `verify`)
   - `Conventional Commits` (`.github/workflows/ci.yml` → `conventional-commits`)
+  - `strict: true` (branch must be up to date with `main` before merging)
+- **Squash-only merges** with automatic head-branch deletion.
 - **No direct pushes to `main`:** All changes go through PRs.
 - **No force-pushes or branch deletion** on `main`.
 - **Required external reviewers:** `0` (solo-maintainer repository; review gates remain enforced via CI, `CODEOWNERS`, and `api.golden`).
@@ -78,25 +87,28 @@ Durable architectural choices live in [`docs/adr/`](../adr/README.md).
 | **CI — Conventional Commits** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | PR to `main` | Validates PR title against the Conventional Commits regex |
 | **CI — Canary (Latest Blood)** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Weekly Monday `06:00 UTC` + manual dispatch | Fetches latest upstream Blood release and runs `./scripts/verify_release.sh` (`continue-on-error: true`) to catch compiler regressions early |
 | **Release** | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | Push of `v*` git tags | Installs pinned Blood `0.0.23`, runs `./scripts/verify_release.sh`, and publishes a GitHub Release with generated release notes |
+| **Release Nudge** | [`.github/workflows/release-nudge.yml`](../../.github/workflows/release-nudge.yml) | Release Please PR / push events | Keeps automated release PRs synced with version checks and maintainer nudges |
 
 ---
 
-## 7. The 6-Step Release Gate (`./scripts/verify_release.sh`)
+## 7. The 7-Step Release Gate (`./scripts/verify_release.sh`)
 
-Every PR, CI run, Blood toolchain upgrade, and tagged release executes the same deterministic 6-step gate in [`scripts/verify_release.sh`](../../scripts/verify_release.sh):
+Every PR, CI run, Blood toolchain upgrade, and tagged release executes the same deterministic 7-step gate in [`scripts/verify_release.sh`](../../scripts/verify_release.sh):
 
 | Step | Check | What It Guarantees |
 | :--- | :--- | :--- |
-| **`[1/6]`** | `blood pkg fetch && blood check && blood lint` | Clean compilation across the workspace with `0` lint findings |
-| **`[2/6]`** | `blood test --release` | Full unit, PyTorch/NumPy parity, `f64` gradcheck, invariant/manifest, and integration suites pass in release mode |
-| **`[3/6]`** | `blood run bloodspark_examples.regression.main --release` | Standalone example converges, replays bit-exact, and obeys `@budget(max_heap_allocs: 0)` |
-| **`[4/6]`** | External `.Git` consumer smoke test | Fresh temp Blood package depending on BloodSpark via `.Git` (`caps: [.Fs, .Random]`) compiles and passes a `0`-alloc AdamW training step |
-| **`[5/6]`** | `python3 scripts/check_api_golden.py` | Every `pub fn` signature across `lib.blood` and non-test `src/**/*.blood` matches `tests/invariants/api.golden` |
-| **`[6/6]`** | Public repo hygiene & private-leak guard | Zero local-only workflow files or private filesystem paths are tracked in git |
+| **`[1/7]`** | `blood pkg fetch && blood check && blood lint` | Clean compilation across the workspace with `0` lint findings |
+| **`[2/7]`** | `blood test --release` | Full unit, PyTorch/NumPy parity, `f64` gradcheck, invariant/manifest, and integration suites pass in release mode |
+| **`[3/7]`** | `blood run bloodspark_examples.regression.main --release` | Standalone example converges, replays bit-exact, and obeys `@budget(max_heap_allocs: 0)` |
+| **`[4/7]`** | External `.Git` consumer smoke test | Fresh temp Blood package depending on BloodSpark via `.Git` (`caps: [.Fs, .Random]`) compiles and passes a `0`-alloc AdamW training step |
+| **`[5/7]`** | `python3 scripts/check_api_golden.py` | Every `pub fn` signature across `lib.blood` and non-test `src/**/*.blood` matches `tests/invariants/api.golden` |
+| **`[6/7]`** | `python3 scripts/check_version_sync.py` | Version strings stay synchronized across `package.blood`, `lib.blood`, and Release Please metadata |
+| **`[7/7]`** | Public repo hygiene & private-leak guard | Zero local-only workflow files or private filesystem paths are tracked in git |
 
 Optional flag: `./scripts/verify_release.sh --with-bench` additionally runs the parity-gated `mlp_step` micro-benchmark.
 
-### Cutting a Release
-1. Confirm `main` is green on CI and update `version` in `package.blood`, `lib.blood` (`version()`), and `CHANGELOG.md` (moving `[Unreleased]` items into `[X.Y.Z]`).
-2. Merge the release-prep PR through normal branch protection.
-3. Tag `vX.Y.Z` on `main` and push the tag; `.github/workflows/release.yml` re-runs the 6-step gate and publishes the GitHub Release.
+### Cutting a Release (Release Please)
+Releases are automated via **Release Please** ([`release-please-config.json`](../../release-please-config.json)):
+- Uses **Cargo `0.x` SemVer** semantics (`feat` bumps minor or patch per config, `fix` bumps patch; breaking changes bump minor while on `0.x`).
+- Opens and maintains a release PR updating `CHANGELOG.md` and synchronized version files, accompanied by [`.github/workflows/release-nudge.yml`](../../.github/workflows/release-nudge.yml).
+- Merging the release PR creates the `vX.Y.Z` tag and triggers `.github/workflows/release.yml`, which re-runs the 7-step gate and publishes the GitHub Release.

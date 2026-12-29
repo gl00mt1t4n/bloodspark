@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-29 — Governance Arc 1: Auto-Merge, Version Sync & Automated Releases
+- Added `scripts/ship_pr.sh` for owner-only auto-merge (`--auto --squash --delete-branch`), running the 7/7 local gate, event-driven Sourcery review triage, required CI watching, and automatic post-merge local `main` sync when `ovnfs` is available.
+- Added `scripts/check_version_sync.py` as step `[6/7]` of `scripts/verify_release.sh` (shifting public repo hygiene to `[7/7]`) and enabled `strict: true` squash-only branch protection on `main`.
+- Wired Release Please (`release-please-config.json`, Cargo `0.x` SemVer, `.github/workflows/release-nudge.yml`) and shipped the `v0.1.1` release.
+
 ### 2026-12-28 — Company Engineering Handbook Launch (`docs/handbook/`)
 - Authored BloodSpark's public Engineering Handbook under `docs/handbook/`:
   - [`README.md`](./README.md) (master navigation index, directory/registry map, canonical command sheet)
