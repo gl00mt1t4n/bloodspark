@@ -11,3 +11,5 @@
 /.github/                       @gl00mt1t4n
 /docs/adr/                      @gl00mt1t4n
 /docs/handbook/                 @gl00mt1t4n
+/.sourcery.yaml                 @gl00mt1t4n
+/SOURCERY.md                    @gl00mt1t4n

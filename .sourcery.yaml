@@ -1,29 +1,20 @@
 # Sourcery project configuration for BloodSpark
 # Schema: Sourcery v1 (.sourcery.yaml)
-#
-# Note on Review Rules:
-# Sourcery's GitHub PR reviewer does not support a `review_rules:` or
-# `custom_rules:` YAML key in `.sourcery.yaml`. Plain-language review rules
-# are enforced automatically from `AGENTS.md` (and optionally `SOURCERY.md`)
-# and can also be pasted into Sourcery Dashboard -> Review Settings -> Review rules.
-# All BloodSpark domain review rules are documented at the bottom of this file
-# for 1:1 dashboard parity while keeping every YAML key strictly schema-valid.
+# Domain review rules: see SOURCERY.md (single source of truth).
 
 version: '1'
 
 ignore:
   # Auto-generated / snapshot files
-  - tests/invariants/api.golden
   - CHANGELOG.md
-  - '*.html'
-  - package.lock
+  - BLUEPRINT.html
+  - '*_BLUEPRINT.html'
   # Generated benchmark artifacts & toolchains
   - benchmarks/results.jsonl
   - benchmarks/mnist/results.json
   - benchmarks/neural_shaders/results.json
   - 'benchmarks/.venv/**'
   - 'benchmarks/candle/target/**'
-  - benchmarks/candle/Cargo.lock
   # VCS & local environments
   - .git
   - '.venv/**'
@@ -44,83 +35,3 @@ github:
     - sourcery-ignore
   request_review: author
   sourcery_branch: sourcery/{base_branch}
-
-# ==============================================================================
-# BloodSpark Domain Review Rules (for Sourcery Dashboard -> Review rules)
-# ==============================================================================
-#
-# 1. Core & Memory Invariants
-#    Path patterns: src/core/**, src/autograd/**, src/nn/**
-#    Rule:
-#      - Steady-state forward ops, backward passes, and optimizer steps must
-#        remain `@budget(max_heap_allocs: 0)` on a warmed `StoragePool`, `Tape`,
-#        and `GradStore` using `pool_mark` / `pool_reset`. Flag any new heap
-#        allocation on hot paths.
-#      - Zero-copy views (`transpose`, `permute`, `slice`, `broadcast_to`,
-#        `view`, `unsqueeze`, `squeeze`, and their `var_*` wrappers) must never
-#        copy storage or take a `StoragePool` parameter.
-#      - Preserve `StorageMark` / `Var` `epoch` and `gen` generational safety
-#        checks (ADR 0001 & ADR 0005). Flag any bypass or stale-handle access.
-#      - In `src/core/layout.blood`, flag unchecked `u64` arithmetic (add/mul/sub)
-#        that could overflow on adversarial shapes or strides.
-#
-# 2. External `.Git` Consumer & Capabilities
-#    Path patterns: lib.blood, src/**/*.blood
-#    Rule:
-#      - Never put `test` blocks using `verify` or `std.dbg` inside `lib.blood`
-#        or non-`*_tests.blood` files under `src/` (Blood rejects `dbg_in_external`
-#        and skips `test_deps` for external `.Git` consumers). All tests belong
-#        in sibling `*_tests.blood` files or `tests/`.
-#      - Pure tensor math and autograd (`src/core/`, `src/ops/`, `src/autograd/`,
-#        `src/nn/`) must take NO host capabilities (`std.sys.Fs`, `std.sys.Stdio`,
-#        `std.sys.Random`). Keep `std.sys.Fs` strictly inside `src/io/`.
-#      - Propagate typed failure structs (`fails { ... }`) with zero silent
-#        catch-all arms (`lint[silent_catch]`; `blood lint` must report 0 findings).
-#
-# 3. Numerical Parity & Testing
-#    Path patterns: src/ops/**, src/autograd/**, lib.blood, tests/**
-#    Rule:
-#      - Math ops in `src/ops/` must keep contiguous SIMD (`std.simd` AVX2) and
-#        general strided/broadcast paths numerically identical for `f32` and `f64`,
-#        and must propagate IEEE-754 `NaN` (never silently drop `NaN` in SIMD
-#        min/max/clamp lanes).
-#      - Differentiable ops must have `f64` central finite-difference `gradcheck`
-#        coverage (`src/autograd/gradcheck.blood`) and `pkg/verify` op-law tests
-#        in `tests/invariants/`.
-#      - Every `pub fn` in `lib.blood` must be registered in
-#        `tests/invariants/manifest.blood`, called via `bloodspark.<name>` in
-#        `tests/`, and reflected in `tests/invariants/api.golden`.
-#
-# 4. Formalization Spec-Code Sync
-#    Path patterns: src/core/layout.blood, src/core/storage.blood, src/autograd/tape.blood, scripts/formal/**, formal/**
-#    Rule:
-#      - Changes to layout indexing/stride/overflow logic must stay in sync with
-#        `scripts/formal/verify_layout_z3.py`.
-#      - Changes to `StoragePool` generational/epoch invariants or `Tape` `Var`
-#        lifecycle invariants must stay in sync with `formal/storage_pool.qnt`
-#        and `formal/tape.qnt`.
-#
-# 5. Governance, Docs & Packaging
-#    Path patterns: package.blood, lib.blood, README.md, LICENSE, docs/**, .github/workflows/**
-#    Rule:
-#      - Major, hard-to-reverse architectural changes require an ADR under
-#        `docs/adr/NNNN-slug.md` indexed in `docs/adr/README.md`.
-#      - Notable PRs should append an entry at the top of
-#        `docs/handbook/ENGINEERING_LOG.md`.
-#      - Keep `package.blood` and `lib.blood` version constants synchronized
-#        (`scripts/check_version_sync.py`), and keep Blood toolchain version pins
-#        synchronized across `.github/workflows/ci.yml`, `release.yml`,
-#        `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`,
-#        and `docs/handbook/`.
-#      - `CHANGELOG.md` is auto-managed by Release Please from Conventional
-#        Commits: do NOT flag missing manual `CHANGELOG.md` edits on PRs.
-#
-# 6. Benchmarks & Release Scripts
-#    Path patterns: benchmarks/**, scripts/**
-#    Rule:
-#      - Benchmarks must maintain `1T` strict IEEE-754 parity-gated discipline
-#        (verify `max_abs_diff` against PyTorch/NumPy; never use fast-math flags
-#        that break IEEE-754 `NaN`/rounding semantics).
-#      - Changes to `scripts/verify_release.sh`, `scripts/ship_pr.sh`, and
-#        `scripts/check_pr_protocol.py` must preserve fail-fast error handling
-#        (`set -euo pipefail`), zero silent gate bypasses, and clean exit codes.

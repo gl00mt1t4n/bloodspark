@@ -6,12 +6,13 @@ Enforces organization rules mechanically before pushing or opening a PR:
      `docs/handbook/ENGINEERING_LOG.md`.
   2. Changes to load-bearing core invariant files (`src/core/storage.blood`,
      `src/core/layout.blood`, `src/autograd/tape.blood`, `src/io/`) MUST either
-     add/update a `docs/adr/*.md` file OR include an explicit `ADR-Exempt: <reason>`
-     trailer in a commit message on the branch.
+     add/update a numbered `docs/adr/NNNN-*.md` file OR include an explicit
+     `ADR-Exempt: <reason>` trailer in a commit message on the branch.
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 
@@ -33,7 +34,12 @@ def resolve_base() -> str:
             return git("merge-base", ref, "HEAD")
         except subprocess.CalledProcessError:
             continue
-    return git("rev-parse", "HEAD~1")
+    print(
+        "FAIL: could not resolve base branch: neither 'origin/main' nor 'main' exists. "
+        "Fetch origin/main (e.g. `git fetch origin main`) before running this check.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
 
 def main() -> int:
@@ -65,13 +71,13 @@ def main() -> int:
         if any(f == p or f.startswith(p) for p in CORE_INVARIANT_FILES)
     ]
     if touches_core:
-        has_adr = any(f.startswith("docs/adr/") and f.endswith(".md") for f in changed)
+        has_adr = any(re.fullmatch(r"docs/adr/[0-9]{4}-.+\.md", f) for f in changed)
         commit_msgs = git("log", "--format=%B", f"{base}..HEAD")
         has_exempt = "ADR-Exempt:" in commit_msgs
         if not has_adr and not has_exempt:
             errors.append(
                 f"PR modifies core invariant file(s) ({', '.join(touches_core)}) "
-                "without adding/updating docs/adr/*.md or stating "
+                "without adding/updating a numbered docs/adr/NNNN-*.md file or stating "
                 "'ADR-Exempt: <reason>' in a commit message."
             )
 
