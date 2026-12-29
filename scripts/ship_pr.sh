@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# ship_pr.sh — Validate, verify, open/update, and optionally auto-merge a PR.
+#
+# Usage:
+#   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate]
+#
+# Steps:
+#   1. Refuse to run on main/master or with uncommitted changes.
+#   2. Validate PR title against Conventional Commits (matching .github/workflows/ci.yml).
+#   3. Run scripts/verify_release.sh locally unless --skip-local-gate is set.
+#   4. If title starts with feat, nudge when a pending patch Release PR is open.
+#   5. Push current branch, create or update the PR, and arm owner-only auto-merge.
+#   6. Watch required CI checks unless --no-watch is set.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONVENTIONAL_RE='^(feat|fix|refactor|perf|test|docs|chore|ci|build|revert)(\([a-z0-9,._/-]+\))?(!)?: .+'
+
+usage() {
+  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate]" >&2
+  exit 1
+}
+
+if [[ $# -lt 1 ]]; then
+  usage
+fi
+
+TITLE="$1"
+shift
+
+BODY_FILE=""
+NO_WATCH=0
+SKIP_LOCAL_GATE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --body-file)
+      [[ $# -ge 2 ]] || { echo "Error: --body-file requires a path." >&2; exit 1; }
+      BODY_FILE="$2"
+      shift 2
+      ;;
+    --no-watch)
+      NO_WATCH=1
+      shift
+      ;;
+    --skip-local-gate)
+      SKIP_LOCAL_GATE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "Error: Unknown argument: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+BRANCH="$(git -C "$ROOT" branch --show-current)"
+if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
+  echo "Error: Refusing to ship directly from '$BRANCH'. Create a feature branch first." >&2
+  exit 1
+fi
+if [[ -z "$BRANCH" ]]; then
+  echo "Error: Detached HEAD is not supported. Checkout a branch first." >&2
+  exit 1
+fi
+
+if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
+  echo "Error: Uncommitted changes detected. Commit or stash them before running ship_pr.sh." >&2
+  exit 1
+fi
+
+if [[ ! "$TITLE" =~ $CONVENTIONAL_RE ]]; then
+  echo "Error: PR title does not match Conventional Commits regex:" >&2
+  echo "  $CONVENTIONAL_RE" >&2
+  echo "Got: $TITLE" >&2
+  exit 1
+fi
+
+if [[ "$SKIP_LOCAL_GATE" -eq 0 ]]; then
+  "$ROOT/scripts/verify_release.sh"
+fi
+
+if [[ "$TITLE" == feat* ]]; then
+  PENDING_PRS="$(gh pr list --state open --label "autorelease: pending" --json number,title --jq '.[] | "\(.number) \(.title)"' 2>/dev/null || true)"
+  if [[ -n "$PENDING_PRS" ]]; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ release[[:space:]][0-9]+\.[0-9]+\.[1-9][0-9]* ]]; then
+        echo "Note: Pending patch Release PR detected (#${line%% *}). You can merge that patch PR first for a bug-fix-only release,"
+        echo "or continue opening this feat PR to roll those fixes into the next minor release."
+        break
+      fi
+    done <<< "$PENDING_PRS"
+  fi
+fi
+
+git -C "$ROOT" push -u origin "$BRANCH"
+
+PR_NUM="$(gh pr view "$BRANCH" --json number --jq .number 2>/dev/null || true)"
+if [[ -n "$PR_NUM" ]]; then
+  gh pr edit "$PR_NUM" --title "$TITLE"
+else
+  if [[ -n "$BODY_FILE" ]]; then
+    gh pr create --title "$TITLE" --body-file "$BODY_FILE" --head "$BRANCH"
+  elif [[ -f "$ROOT/.github/pull_request_template.md" ]]; then
+    gh pr create --title "$TITLE" --body-file "$ROOT/.github/pull_request_template.md" --head "$BRANCH"
+  else
+    gh pr create --title "$TITLE" --body "" --head "$BRANCH"
+  fi
+  PR_NUM="$(gh pr view "$BRANCH" --json number --jq .number)"
+fi
+
+ACTOR="$(gh api user --jq .login)"
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+HEAD_REPO="$(gh pr view "$PR_NUM" --json headRepositoryOwner,headRepository --jq '"\(.headRepositoryOwner.login)/\(.headRepository.name)"')"
+
+if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
+  gh pr merge "$PR_NUM" --auto --squash --delete-branch
+else
+  echo "Auto-merge skipped (owner-only; actor='$ACTOR', head_repo='$HEAD_REPO', repo='$REPO')."
+fi
+
+if [[ "$NO_WATCH" -eq 0 ]]; then
+  if ! gh pr checks "$PR_NUM" --required --watch --interval 5; then
+    echo "Required CI checks failed for PR #$PR_NUM. Inspect logs with: gh pr checks $PR_NUM && gh run view --log-failed" >&2
+    exit 1
+  fi
+fi

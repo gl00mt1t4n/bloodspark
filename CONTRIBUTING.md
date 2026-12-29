@@ -5,12 +5,12 @@
 - [Blood `0.0.23`](https://blood-lang.org) (`blood -V`) and Clang 16+
 - Optional (only for running Python/Rust comparison benchmarks): Python 3 (`numpy`, `torch`) and Rust (`cargo`)
 
-*(Using a coding agent? Point it at [`AGENTS.md`](./AGENTS.md), which covers all architectural invariants and `.Git` packaging rules.)*
+*(Start with the [Engineering Handbook](./docs/handbook/README.md), [Change Playbook](./docs/handbook/CHANGE_PLAYBOOK.md), and [Governance](./docs/handbook/GOVERNANCE.md). Using a coding agent? Point it at [`AGENTS.md`](./AGENTS.md), which covers all architectural invariants and `.Git` packaging rules.)*
 
 ## Pull Request Checklist
 
-1. **Add or update tests** in sibling `src/**/*_tests.blood` files or `tests/` (never place `verify` or `std.dbg` inside `lib.blood` or non-test `src/**/*.blood` files).
-2. **Run the deterministic release gate** and ensure all 5 checks pass with `0` lint findings:
+1. **Follow the [Change Playbook](./docs/handbook/CHANGE_PLAYBOOK.md)** and add or update tests in sibling `src/**/*_tests.blood` files or `tests/` (never place `verify` or `std.dbg` inside `lib.blood` or non-test `src/**/*.blood` files).
+2. **Run the deterministic release gate** and ensure all 6 checks pass with `0` lint findings:
    ```sh
    ./scripts/verify_release.sh
    ```

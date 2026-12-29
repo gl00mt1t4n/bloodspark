@@ -1,5 +1,5 @@
 Package {
     name: "bloodspark"
-    version: "0.1.0"
+    version: "0.1.0" // x-release-please-version
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

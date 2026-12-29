@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Deterministic release & Blood-toolchain verification gate for BloodSpark.
 #
-# Runs the same 6 checks locally, in CI, and during Blood compiler upgrades:
-#   [1/6] blood check + blood lint (0 findings)
-#   [2/6] blood test --release (full unit, parity, gradcheck, and integration suite)
-#   [3/6] runnable example smoke (examples/regression.blood)
-#   [4/6] external consumer smoke test (fresh temp Blood package depending on bloodspark)
-#   [5/6] public API golden snapshot (tests/invariants/api.golden)
-#   [6/6] public repo hygiene & private-leak guard
+# Runs the same 7 checks locally, in CI, and during Blood compiler upgrades:
+#   [1/7] blood check + blood lint (0 findings)
+#   [2/7] blood test --release (full unit, parity, gradcheck, and integration suite)
+#   [3/7] runnable example smoke (examples/regression.blood)
+#   [4/7] external consumer smoke test (fresh temp Blood package depending on bloodspark)
+#   [5/7] public API golden snapshot (tests/invariants/api.golden)
+#   [6/7] version sync (package.blood == lib.blood)
+#   [7/7] public repo hygiene & private-leak guard
 #
 # Optional flags:
 #   --with-bench    Also run parity-gated MLP training step micro-benchmark
-#   --skip-hygiene  Skip check [6/6] (for pre-untrack local runs only)
+#   --skip-hygiene  Skip check [7/7] (for pre-untrack local runs only)
 
 set -euo pipefail
 
@@ -45,25 +46,26 @@ echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
 echo "Root     : $ROOT"
 echo ""
 
-echo "[1/6] blood pkg fetch && blood check && blood lint ..."
+echo "[1/7] blood pkg fetch && blood check && blood lint ..."
 "$BLOOD" pkg fetch
 "$BLOOD" check
 "$BLOOD" lint
 
 echo ""
-echo "[2/6] blood test --release ..."
+echo "[2/7] blood test --release ..."
 "$BLOOD" test --release
 
 echo ""
-echo "[3/6] Runnable example smoke (bloodspark_examples.regression.main) ..."
+echo "[3/7] Runnable example smoke (bloodspark_examples.regression.main) ..."
 "$BLOOD" run bloodspark_examples.regression.main --release >/dev/null
 echo "ok: regression example converged & replayed bit-exact"
 
 echo ""
-echo "[4/6] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
+echo "[4/7] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 HEAD_REV="$(git rev-parse HEAD)"
+PKG_VER="$(python3 -c 'import pathlib, re; print(re.search(r"version:\s*\"([^\"]+)\"", pathlib.Path("package.blood").read_text()).group(1))')"
 
 cat > "$TMP_DIR/package.blood" <<EOF
 Package {
@@ -117,7 +119,7 @@ priv fn one_step(
 }
 
 test "external consumer smoke: flat bloodspark.* API + 0-alloc step" {
-    assert bloodspark.version() == "0.1.0"
+    assert bloodspark.version() == "__PKG_VER__"
     let pool = bloodspark.pool_with_capacity(64, 4096, 256)
     let tape = bloodspark.tape_with_capacity(32)
     let grads = bloodspark.grad_store_with_capacity(32)
@@ -135,20 +137,26 @@ test "external consumer smoke: flat bloodspark.* API + 0-alloc step" {
 }
 EOF
 
+sed -i "s/__PKG_VER__/$PKG_VER/g" "$TMP_DIR/main.blood"
+
 (cd "$TMP_DIR" && "$BLOOD" pkg lock && "$BLOOD" check && "$BLOOD" test --release)
 echo "ok: external consumer fetched via .Git, compiled & passed"
 
 echo ""
-echo "[5/6] Public API golden snapshot (tests/invariants/api.golden) ..."
+echo "[5/7] Public API golden snapshot (tests/invariants/api.golden) ..."
 python3 "$ROOT/scripts/check_api_golden.py"
 
 echo ""
+echo "[6/7] Version sync (package.blood == lib.blood) ..."
+python3 "$ROOT/scripts/check_version_sync.py"
+
+echo ""
 if [ "$SKIP_HYGIENE" -eq 1 ]; then
-  echo "[6/6] Public hygiene check skipped (--skip-hygiene)"
+  echo "[7/7] Public hygiene check skipped (--skip-hygiene)"
 else
-  echo "[6/6] Public repo hygiene & private-leak guard ..."
+  echo "[7/7] Public repo hygiene & private-leak guard ..."
   BAD=0
-  for f in .omp/AGENTS.md BLUEPRINT.md BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
+  for f in .omp/AGENTS.md BLUEPRINT.md BLUEPRINT.html GOVERNANCE_BLUEPRINT.md GOVERNANCE_BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
     if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
       echo "ERROR: local-only file is still tracked in git: $f" >&2
       BAD=1
