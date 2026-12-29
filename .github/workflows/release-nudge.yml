@@ -1,0 +1,62 @@
+name: Pending Patch Release Nudge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  nudge:
+    if: startsWith(github.event.pull_request.title, 'feat') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Nudge if pending patch release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          MARKER="<!-- bloodspark-patch-release-nudge -->"
+
+          RELEASE_PRS=$(gh pr list --state open --label "autorelease: pending" --json number,title,url)
+
+          MATCH=$(RELEASE_PRS="$RELEASE_PRS" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          prs = json.loads(os.environ.get("RELEASE_PRS", "[]"))
+          pattern = re.compile(r"\brelease\s+(\d+)\.(\d+)\.(\d+)\b", re.IGNORECASE)
+
+          for pr in prs:
+              title = pr.get("title", "")
+              m = pattern.search(title)
+              if m and int(m.group(3)) > 0:
+                  print(f"{pr['number']}\t{title}\t{pr['url']}")
+                  sys.exit(0)
+          PY
+          )
+
+          if [ -z "$MATCH" ]; then
+            exit 0
+          fi
+
+          REL_NUM=$(printf '%s' "$MATCH" | cut -f1)
+          REL_TITLE=$(printf '%s' "$MATCH" | cut -f2)
+
+          EXISTING=$(gh pr view "$PR_NUMBER" --json comments --jq '.comments[].body')
+          if printf '%s' "$EXISTING" | grep -qF "$MARKER"; then
+            exit 0
+          fi
+
+          BODY=$(printf '%s\nPending patch release PR #%s (`%s`) has unreleased bug fixes ready to ship.\nConsider merging it first so this `feat:` PR starts the next minor instead of rolling those fixes into it.' "$MARKER" "$REL_NUM" "$REL_TITLE")
+          gh pr comment "$PR_NUMBER" --body "$BODY"
