@@ -16,7 +16,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 | Scripts, benchmarks, or docs | Relevant index (`docs/handbook/README.md`, `benchmarks/README.md`, `docs/adr/README.md`, `workspace.blood` if new Blood package) |
 | Blood toolchain version | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/handbook/GOVERNANCE.md` |
 | Architecture / core invariant | New ADR in `docs/adr/NNNN-slug.md` + `docs/adr/README.md` + `docs/handbook/README.md` / `ARCHITECTURE.md` |
-| Any notable PR | Append an entry at the top of `docs/handbook/ENGINEERING_LOG.md` (and `CHANGELOG.md` under `[Unreleased]` for user-facing changes) |
+| Any notable PR | Append an entry at the top of `docs/handbook/ENGINEERING_LOG.md` (`CHANGELOG.md` is auto-managed by Release Please from Conventional Commits) |
 
 ---
 

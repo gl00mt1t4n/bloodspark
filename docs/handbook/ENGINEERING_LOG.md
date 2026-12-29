@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2026-12-29 — Formal Verification Suite (`pkg/verify`, Z3, Quint), Generational Fixes & PR Protocol Gate
+- Added 5 deterministic `pkg/verify` op-law property suites (500 trials, `f32`/`f64`, contiguous + transposed 2D views) in `tests/invariants/op_laws_tests.blood` covering `sigmoid`, `log_softmax`, `sub`, `div`, and `add_scalar`/`mul_scalar`.
+- Added Z3 `BV64` SMT proofs in `scripts/formal/verify_layout_z3.py` proving 4/4 `src/core/layout.blood` safety theorems (`compute_numel_checked`, `layout_slice`, `layout_broadcast_to`, `layout_flat_index`) `UNSAT` across ranks `0..8` in `< 1s`.
+- Added Quint state-machine models in `formal/storage_pool.qnt` and `formal/tape.qnt`; fixed both Quint-surfaced generational-safety bugs by adding `epoch: u64` guards to `StorageMark`/`pool_reset` (`src/core/storage.blood`) and `Tape`/`Var`/`GradStore` (`src/autograd/tape.blood`, `src/nn/losses.blood`) with permanent 4-step regression tests and [ADR 0005](../adr/0005-epoch-guarded-storage-marks-and-tape-vars.md).
+- Added mechanical pre-ship PR protocol enforcement (`scripts/check_pr_protocol.py`), raised `SOURCERY_WAIT_SECS` to `300` with fail-closed triage in `scripts/ship_pr.sh`, and verified 7/7 release checks (`0` lint findings, `151/151` release tests).
+
 ### 2026-12-29 — Fused Huber/SmoothL1/L1 Losses, Core Allocator & Odometer Cleanup
 - Fused `l1_loss`, `huber_loss`, `huber_loss_elementwise`, `smooth_l1_loss`, and `smooth_l1_loss_elementwise` into 1-pass AVX2 SIMD forward + VJP kernels on same-shape inputs (`src/nn/losses.blood`, `src/autograd/tape.blood`, reusing `TapeNode.scalar_f64` with broadcast fallback intact and NaN-propagating `select` clamps), and vectorized `abs_vjp_{f32,f64}`.
 - Split `pool_alloc_fill_{f32,f64}` / `pool_alloc_from_{f32,f64}` into growth-delta `.reserve(end - existing)` + branch-free prefix-overwrite / tail-push loops (`src/core/storage.blood`), added non-zero starter capacities to `pool_new`, `tape_new`, `grad_store_new`, `sgd_new`, `adamw_new`, and `checkpoint_new`, replaced heap `Vec` dims in `decode_checkpoint` with stack `[u64; 8]`, simplified `tensor_contiguous` fast path to `return t`, and deduplicated all 12 single-tensor row odometers via stack `RowIter` (`src/core/layout.blood`).

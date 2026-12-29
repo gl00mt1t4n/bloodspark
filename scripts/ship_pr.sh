@@ -5,7 +5,7 @@
 #   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]
 #
 # Env:
-#   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before fail-open auto-merge (default: 120).
+#   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before failing closed (default: 300).
 #
 # Steps:
 #   1. Refuse to run on main/master or with uncommitted changes.
@@ -35,7 +35,7 @@ BODY_FILE=""
 NO_WATCH=0
 SKIP_LOCAL_GATE=0
 APPROVE_MERGE=0
-SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-120}"
+SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-300}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,6 +87,8 @@ if [[ ! "$TITLE" =~ $CONVENTIONAL_RE ]]; then
   echo "Got: $TITLE" >&2
   exit 1
 fi
+
+python3 "$ROOT/scripts/check_pr_protocol.py"
 
 if [[ "$SKIP_LOCAL_GATE" -eq 0 ]]; then
   "$ROOT/scripts/verify_release.sh"
@@ -145,7 +147,9 @@ if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
         echo "ok: sourcery review clean (0 inline comments)"
       fi
     else
-      echo "note: sourcery did not respond within ${SOURCERY_WAIT_SECS}s; proceeding to auto-merge (fail-open)"
+      echo "Sourcery did not respond within ${SOURCERY_WAIT_SECS}s (fail-closed)." >&2
+      echo "Wait for Sourcery to finish and re-run ship_pr.sh, or pass --approve-merge to arm auto-merge explicitly." >&2
+      exit 2
     fi
   fi
   gh pr merge "$PR_NUM" --auto --squash --delete-branch
