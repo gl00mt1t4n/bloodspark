@@ -7,7 +7,7 @@
 ## Log
 
 ### 2026-12-29 — SIMD `f32` `tanh` Kernel
-- Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Strided views, scalar tails, and `f64` still use the `std` functions.
+- Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Non-unit-stride views, scalar tails, and `f64` still use the `std` functions (unit-inner-stride rows route through `cpu_tanh_contig_f32`).
 - `tanh` on `256x128` `f32` went from `222 µs` to `18 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
 - The error is at most `6 ulp` against `std.f32.tanh` over all finite `f32` inputs. The kernel is odd, keeps `|y| <= 1` so that `1 - y^2` in `vjp_tanh` stays non-negative, and preserves `NaN`, `±inf`, and `±0.0`.
 - Refreshed `tests/invariants/api.golden` (`485 pub fns`).
