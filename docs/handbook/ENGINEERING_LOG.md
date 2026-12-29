@@ -6,6 +6,9 @@
 
 ## Log
 
+### 2026-12-29 — BloodSpark Sourcery Review Configuration (`.sourcery.yaml` & `SOURCERY.md`)
+- Added `.sourcery.yaml` (verified v1 schema: `ignore` list for generated/auto-managed files, `rule_settings`, and `github` config) and `SOURCERY.md` encoding BloodSpark's 6 domain review-rule packs (core/memory invariants, external `.Git` consumer hygiene, numerical/testing, formal spec sync, governance/packaging/Release-Please changelog, and benchmarks/scripts).
+
 ### 2026-12-29 — Formal Verification Suite (`pkg/verify`, Z3, Quint), Generational Fixes & PR Protocol Gate
 - Added 5 deterministic `pkg/verify` op-law property suites (500 trials, `f32`/`f64`, contiguous + transposed 2D views) in `tests/invariants/op_laws_tests.blood` covering `sigmoid`, `log_softmax`, `sub`, `div`, and `add_scalar`/`mul_scalar`.
 - Added Z3 `BV64` SMT proofs in `scripts/formal/verify_layout_z3.py` proving 4/4 `src/core/layout.blood` safety theorems (`compute_numel_checked`, `layout_slice`, `layout_broadcast_to`, `layout_flat_index`) `UNSAT` across ranks `0..8` in `< 1s`.
