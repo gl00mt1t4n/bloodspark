@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/banner.png" alt="BloodSpark — 0 heap allocs · AVX2 SIMD · pure Blood" width="100%" />
+  <img src="./docs/assets/banner.png" alt="BloodSpark — 0 heap allocs / step · AVX2 SIMD · pure Blood" width="100%" />
 </p>
 
 <p align="center">
