@@ -227,6 +227,7 @@ src/autograd/tape.blood :: pub fn tape_len(tape: Tape) -> u64
 src/autograd/tape.blood :: pub fn tape_new() -> Tape
 src/autograd/tape.blood :: pub fn tape_param(mut tape: Tape, t: bloodspark.tensor.Tensor) -> Var
 src/autograd/tape.blood :: pub fn tape_push_binary( mut tape: Tape, op: OpKind, a: Var, b: Var, out: bloodspark.tensor.Tensor, ) -> Var
+src/autograd/tape.blood :: pub fn tape_push_binary_scalar( mut tape: Tape, op: OpKind, a: Var, b: Var, out: bloodspark.tensor.Tensor, scalar_f64: f64, ) -> Var
 src/autograd/tape.blood :: pub fn tape_push_unary( mut tape: Tape, op: OpKind, a: Var, out: bloodspark.tensor.Tensor, axis0: u64, axis1: u64, keepdim: bool, scalar_f64: f64, ) -> Var
 src/autograd/tape.blood :: pub fn tape_push_unary_ex( mut tape: Tape, op: OpKind, a: Var, out: bloodspark.tensor.Tensor, axis0: u64, axis1: u64, axis2: u64, keepdim: bool, scalar_f64: f64, ) -> Var
 src/autograd/tape.blood :: pub fn tape_push_unary_saved( mut tape: Tape, op: OpKind, a: Var, saved0: bloodspark.tensor.Tensor, saved1: bloodspark.tensor.Tensor, out: bloodspark.tensor.Tensor, axis0: u64, axis1: u64, ) -> Var
@@ -272,6 +273,8 @@ src/core/layout.blood :: pub fn layout_squeeze( l: Layout, axis: u64, ) -> Layou
 src/core/layout.blood :: pub fn layout_transpose(l: Layout, d0: u64, d1: u64) -> Layout fails { AxisOutOfBounds }
 src/core/layout.blood :: pub fn layout_unsqueeze( l: Layout, axis: u64, ) -> Layout fails { RankOverflow, AxisOutOfBounds }
 src/core/layout.blood :: pub fn layout_view( l: Layout, new_dims: [u64], ) -> Layout fails { RankOverflow, ShapeMismatch, NonContiguousView }
+src/core/layout.blood :: pub fn row_iter_advance(mut it: RowIter, layout: Layout)
+src/core/layout.blood :: pub fn row_iter_new(layout: Layout, dst_base: u64) -> RowIter
 src/core/storage.blood :: pub fn pool_alloc_f32(mut pool: StoragePool, len: u64) -> SlabSpan
 src/core/storage.blood :: pub fn pool_alloc_f64(mut pool: StoragePool, len: u64) -> SlabSpan
 src/core/storage.blood :: pub fn pool_alloc_fill_f32(mut pool: StoragePool, len: u64, val: f32) -> StorageId
@@ -365,7 +368,12 @@ src/nn/losses.blood :: pub fn mse_loss( mut pool: bloodspark.storage.StoragePool
 src/nn/losses.blood :: pub fn smooth_l1_loss( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, pred: bloodspark.autograd.Var, target: bloodspark.autograd.Var, beta: f64, ) -> bloodspark.autograd.Var fails { InvalidLossDelta, bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, bloodspark.ops.reduce.EmptyReduction, }
 src/nn/losses.blood :: pub fn smooth_l1_loss_elementwise( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, pred: bloodspark.autograd.Var, target: bloodspark.autograd.Var, beta: f64, ) -> bloodspark.autograd.Var fails { InvalidLossDelta, bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, }
 src/nn/losses.blood :: pub fn vjp_cross_entropy_indices( mut pool: bloodspark.storage.StoragePool, probs: bloodspark.tensor.Tensor, targets_t: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, batch_size: u64, num_classes: u64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/nn/losses.blood :: pub fn vjp_huber_elem_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, delta: f64, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/nn/losses.blood :: pub fn vjp_huber_mean_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, delta: f64, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/nn/losses.blood :: pub fn vjp_l1_loss_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/nn/losses.blood :: pub fn vjp_mse_loss_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/nn/losses.blood :: pub fn vjp_smooth_l1_elem_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, beta: f64, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/nn/losses.blood :: pub fn vjp_smooth_l1_mean_arg( mut pool: bloodspark.storage.StoragePool, pred: bloodspark.tensor.Tensor, target: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, beta: f64, sign: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/nn/optim.blood :: pub fn adamw_add_linear( mut pool: bloodspark.storage.StoragePool, mut opt: AdamW, layer: bloodspark.nn.Linear, ) fails { bloodspark.layout.RankOverflow, bloodspark.layout.NonContiguousView, }
 src/nn/optim.blood :: pub fn adamw_add_param( mut pool: bloodspark.storage.StoragePool, mut opt: AdamW, param: bloodspark.tensor.Tensor, ) fails { bloodspark.layout.RankOverflow, bloodspark.layout.NonContiguousView, }
 src/nn/optim.blood :: pub fn adamw_bind_param_with_state( mut opt: AdamW, param: bloodspark.tensor.Tensor, move state: AdamWParamState, ) fails { bloodspark.storage.DtypeMismatch, bloodspark.layout.NonContiguousView, ParamGradMismatch, }

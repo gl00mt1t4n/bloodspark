@@ -116,11 +116,11 @@ pub fn cpu_relu_strided_f32(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_relu_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -141,29 +141,7 @@ pub fn cpu_relu_strided_f32(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -185,11 +163,11 @@ pub fn cpu_relu_strided_f64(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_relu_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -210,29 +188,7 @@ pub fn cpu_relu_strided_f64(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -285,11 +241,11 @@ pub fn cpu_sigmoid_strided_f32(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_sigmoid_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -308,29 +264,7 @@ pub fn cpu_sigmoid_strided_f32(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -351,11 +285,11 @@ pub fn cpu_sigmoid_strided_f64(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_sigmoid_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -374,29 +308,7 @@ pub fn cpu_sigmoid_strided_f64(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -437,11 +349,11 @@ pub fn cpu_tanh_strided_f32(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_tanh_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -460,29 +372,7 @@ pub fn cpu_tanh_strided_f32(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -503,11 +393,11 @@ pub fn cpu_tanh_strided_f64(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_tanh_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -526,29 +416,7 @@ pub fn cpu_tanh_strided_f64(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -604,11 +472,11 @@ pub fn cpu_silu_strided_f32(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_silu_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -627,29 +495,7 @@ pub fn cpu_silu_strided_f32(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 
@@ -670,11 +516,11 @@ pub fn cpu_silu_strided_f64(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             cpu_silu_contig_f64(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
@@ -693,29 +539,7 @@ pub fn cpu_silu_strided_f64(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 }
 

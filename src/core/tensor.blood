@@ -286,15 +286,7 @@ pub fn tensor_contiguous(
     t: Tensor,
 ) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
     if t.layout.contiguous {
-        let same_layout = bloodspark.layout.Layout {
-            rank: t.layout.rank,
-            offset: t.layout.offset,
-            numel: t.layout.numel,
-            shape: t.layout.shape,
-            strides: t.layout.strides,
-            contiguous: true,
-        }
-        return Tensor { id: t.id, dtype: t.dtype, layout: same_layout }
+        return t
     }
     let new_id = match t.dtype {
         .F32 => bloodspark.storage.pool_materialize_strided_f32(mut pool, t.id, t.layout)?,

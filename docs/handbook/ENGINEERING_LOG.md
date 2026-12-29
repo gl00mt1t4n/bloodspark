@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-29 — Fused Huber/SmoothL1/L1 Losses, Core Allocator & Odometer Cleanup
+- Fused `l1_loss`, `huber_loss`, `huber_loss_elementwise`, `smooth_l1_loss`, and `smooth_l1_loss_elementwise` into 1-pass AVX2 SIMD forward + VJP kernels on same-shape inputs (`src/nn/losses.blood`, `src/autograd/tape.blood`, reusing `TapeNode.scalar_f64` with broadcast fallback intact and NaN-propagating `select` clamps), and vectorized `abs_vjp_{f32,f64}`.
+- Split `pool_alloc_fill_{f32,f64}` / `pool_alloc_from_{f32,f64}` into growth-delta `.reserve(end - existing)` + branch-free prefix-overwrite / tail-push loops (`src/core/storage.blood`), added non-zero starter capacities to `pool_new`, `tape_new`, `grad_store_new`, `sgd_new`, `adamw_new`, and `checkpoint_new`, replaced heap `Vec` dims in `decode_checkpoint` with stack `[u64; 8]`, simplified `tensor_contiguous` fast path to `return t`, and deduplicated all 12 single-tensor row odometers via stack `RowIter` (`src/core/layout.blood`).
+- Refreshed `tests/invariants/api.golden` (`484 pub fns`) and verified 7/7 release checks (`0` lint findings, `144/144` release tests, `0/568` live PyTorch parity failures) plus same-session neural-shader benchmarks (`SkyNet` `0.94x` vs PT `1T` up from `0.79x`, `CloudNet` `1.08x` faster than PT `1T`, `TerrainNet` `0.79x` vs PT `1T`; all `<= 7.45e-08` 10-step lockstep parity).
+
 ### 2026-12-29 — Governance Arc 1: Auto-Merge, Version Sync & Automated Releases
 - Added `scripts/ship_pr.sh` for owner-only auto-merge (`--auto --squash --delete-branch`), running the 7/7 local gate, event-driven Sourcery review triage, and required CI watching.
 - Added `scripts/check_version_sync.py` as step `[6/7]` of `scripts/verify_release.sh` (shifting public repo hygiene to `[7/7]`) and enabled `strict: true` squash-only branch protection on `main`.

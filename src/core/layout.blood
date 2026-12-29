@@ -742,3 +742,59 @@ pub fn layout_clone(l: Layout) -> Layout {
         contiguous: l.contiguous,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Row odometer: visits every inner-axis row of a strided Layout without closures.
+//
+// Usage (requires layout.rank >= 1; handle rank 0 before iterating):
+//   let it = row_iter_new(layout, dst_base)
+//   while !it.done {
+//       // row elements: slab[it.src_off + k * layout.strides[last]] for k in 0..layout.shape[last],
+//       // written to slab[it.dst_pos + k]
+//       row_iter_advance(mut it, layout)
+//   }
+// ---------------------------------------------------------------------------
+
+pub struct RowIter {
+    coords: [u64; 8]
+    pub src_off: u64
+    pub dst_pos: u64
+    pub done: bool
+}
+
+pub fn row_iter_new(layout: Layout, dst_base: u64) -> RowIter {
+    RowIter {
+        coords: [0; 8],
+        src_off: layout.offset,
+        dst_pos: dst_base,
+        done: false,
+    }
+}
+
+// Advance to the next row: dst moves by one inner row; src steps the outer axes (odometer).
+pub fn row_iter_advance(mut it: RowIter, layout: Layout) {
+    let last = layout.rank - 1
+    it.dst_pos += layout.shape[last]
+    if last == 0 {
+        it.done = true
+        return
+    }
+    let advanced = false
+    let ax = last
+    while ax > 0 {
+        let idx = ax - 1
+        if it.coords[idx] + 1 < layout.shape[idx] {
+            it.coords[idx] += 1
+            it.src_off += layout.strides[idx]
+            advanced = true
+            break
+        } else {
+            it.src_off -= it.coords[idx] * layout.strides[idx]
+            it.coords[idx] = 0
+        }
+        ax -= 1
+    }
+    if !advanced {
+        it.done = true
+    }
+}

@@ -116,8 +116,8 @@ pub struct Checkpoint {
 
 pub fn checkpoint_new() -> Checkpoint {
     Checkpoint {
-        tensors: Vec.new<NamedTensor>(),
-        meta_u64: Vec.new<NamedMetaU64>(),
+        tensors: Vec.with_capacity<NamedTensor>(16),
+        meta_u64: Vec.with_capacity<NamedMetaU64>(8),
     }
 }
 
@@ -736,14 +736,14 @@ priv fn decode_payload(
             fail bloodspark.layout.RankOverflow { got: rank, max: 8 }
         }
 
-        let dims = Vec.with_capacity<u64>(rank)
+        let dims: [u64; 8] = [0; 8]
         let numel: u64 = 1
         let d: u64 = 0
         while d < rank {
             let .Some(dim) = r.u64_le() else {
                 fail TruncatedCheckpoint { expected_min: r.pos() + 8, got: payload.len() }
             }
-            dims.push(dim)
+            dims[d] = dim
             numel = checked_mul_u64(numel, dim)?
             d += 1
         }
@@ -757,7 +757,7 @@ priv fn decode_payload(
             fail TruncatedCheckpoint { expected_min: r.pos() + need_bytes, got: payload.len() }
         }
 
-        let layout = bloodspark.layout.layout_contiguous(dims)?
+        let layout = bloodspark.layout.layout_from_shape_arr(rank, dims)
         let tensor = match dtype {
             .F32 => {
                 let span = bloodspark.storage.pool_alloc_f32(mut pool, numel)

@@ -61,9 +61,9 @@ Three small coordinate MLPs trained with AdamW and cosine LR schedules (`0` heap
 
 | Model | Architecture | Batch x Epochs | BloodSpark (`1T`) | PyTorch (`1T`) | PyTorch (`16T`) | vs PT `1T` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| `SkyNet` | `6 -> 16 -> 16 -> 3` (`L1`) | `4096 x 60` | 20.72 s | **16.44 s** | 34.70 s | 0.79x |
-| `CloudNet` | `6 -> 12 -> 12 -> 3` (`SmoothL1`) | `1024 x 120` | **9.23 s** | 9.60 s | 15.21 s | **1.04x** |
-| `TerrainNet` | `12 -> 24 -> 24 -> 3` (`Huber`) | `2048 x 180` | 7.72 s | **7.54 s** | 12.12 s | 0.98x |
+| `SkyNet` | `6 -> 16 -> 16 -> 3` (`L1`) | `4096 x 60` | 10.38 s | **9.79 s** | 77.49 s | 0.94x |
+| `CloudNet` | `6 -> 12 -> 12 -> 3` (`SmoothL1`) | `1024 x 120` | **7.56 s** | 8.17 s | 11.87 s | **1.08x** |
+| `TerrainNet` | `12 -> 24 -> 24 -> 3` (`Huber`) | `2048 x 180` | 5.34 s | **4.21 s** | 7.65 s | 0.79x |
 
 ### 3. BloodSpark vs. Rust `candle` (`1T`)
 

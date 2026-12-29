@@ -71,6 +71,11 @@ pub enum OpKind {
     // Fused 1-pass losses
     MseLoss
     CrossEntropyIndices
+    L1Loss
+    HuberLossElem
+    HuberLossMean
+    SmoothL1LossElem
+    SmoothL1LossMean
 }
 
 @derive(Eq, Show)
@@ -142,12 +147,7 @@ pub fn var_detach(v: Var) -> Var {
 // ---------------------------------------------------------------------------
 
 pub fn tape_new() -> Tape {
-    Tape {
-        nodes: Vec.new<TapeNode>(),
-        used: 0,
-        leaf_nodes: Vec.new<u64>(),
-        leaf_used: 0,
-    }
+    tape_with_capacity(64)
 }
 
 pub fn tape_with_capacity(cap: u64) -> Tape {
@@ -366,6 +366,19 @@ pub fn tape_push_binary(
     b: Var,
     out: bloodspark.tensor.Tensor,
 ) -> Var {
+    tape_push_binary_scalar(mut tape, op, a, b, out, 0.0)
+}
+
+// Binary node that also stores one scalar hyper-parameter in `TapeNode.scalar_f64`
+// (e.g. Huber `delta`, Smooth L1 `beta`), so the VJP can read it without extra storage.
+pub fn tape_push_binary_scalar(
+    mut tape: Tape,
+    op: OpKind,
+    a: Var,
+    b: Var,
+    out: bloodspark.tensor.Tensor,
+    scalar_f64: f64,
+) -> Var {
     if !a.requires_grad && !b.requires_grad {
         return Var {
             tensor: tensor_clone(out),
@@ -388,7 +401,7 @@ pub fn tape_push_binary(
         axis1: 0,
         axis2: 0,
         keepdim: false,
-        scalar_f64: 0.0,
+        scalar_f64,
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
@@ -399,11 +412,7 @@ pub fn tape_push_binary(
 }
 
 pub fn grad_store_new() -> GradStore {
-    GradStore {
-        grads: Vec.new<bloodspark.tensor.Tensor>(),
-        present: Vec.new<bool>(),
-        len: 0,
-    }
+    grad_store_with_capacity(64)
 }
 
 pub fn grad_store_with_capacity(cap: u64) -> GradStore {
@@ -523,7 +532,19 @@ priv fn abs_vjp_f32(
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
     let xb = x_span.base + xc.layout.offset
     let db = d_span.base + dc.layout.offset
+    let zero = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    while i + 8 <= n {
+        let xv = std.simd.f32x8.load_slice(pool.f32_slab, xb + i)
+        let dv = std.simd.f32x8.load_slice(pool.f32_slab, db + i)
+        let r = std.simd.f32x8.select(
+            zero < xv,
+            dv,
+            std.simd.f32x8.select(xv < zero, std.simd.f32x8.neg(dv), std.simd.f32x8.select(xv == zero, zero, xv)),
+        )
+        std.simd.f32x8.store_slice(r, mut pool.f32_slab, dst.base + i)
+        i += 8
+    }
     while i < n {
         let xv = pool.f32_slab[xb + i]
         let dv = pool.f32_slab[db + i]
@@ -558,7 +579,19 @@ priv fn abs_vjp_f64(
     let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
     let xb = x_span.base + xc.layout.offset
     let db = d_span.base + dc.layout.offset
+    let zero = std.simd.f64x4.splat(0.0)
     let i: u64 = 0
+    while i + 4 <= n {
+        let xv = std.simd.f64x4.load_slice(pool.f64_slab, xb + i)
+        let dv = std.simd.f64x4.load_slice(pool.f64_slab, db + i)
+        let r = std.simd.f64x4.select(
+            zero < xv,
+            dv,
+            std.simd.f64x4.select(xv < zero, std.simd.f64x4.neg(dv), std.simd.f64x4.select(xv == zero, zero, xv)),
+        )
+        std.simd.f64x4.store_slice(r, mut pool.f64_slab, dst.base + i)
+        i += 4
+    }
     while i < n {
         let xv = pool.f64_slab[xb + i]
         let dv = pool.f64_slab[db + i]
@@ -1074,6 +1107,56 @@ pub fn tape_backward_into(
                             tape.nodes[idx].axis1,
                         )?
                         accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .L1Loss => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_l1_loss_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_l1_loss_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .HuberLossElem => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_huber_elem_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_huber_elem_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .HuberLossMean => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_huber_mean_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_huber_mean_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .SmoothL1LossElem => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_smooth_l1_elem_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_smooth_l1_elem_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
+                    }
+                },
+                .SmoothL1LossMean => {
+                    if in0_rg {
+                        let g0 = bloodspark.losses.vjp_smooth_l1_mean_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, 1.0)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = bloodspark.losses.vjp_smooth_l1_mean_arg(mut pool, tape.nodes[idx].saved0, tape.nodes[idx].saved1, dout, tape.nodes[idx].scalar_f64, -1.0)?
+                        accumulate_grad(mut pool, mut store, in1, g1)?
                     }
                 },
                 .Slice => {

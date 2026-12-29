@@ -800,11 +800,7 @@ pub struct Sgd {
 }
 
 pub fn sgd_new(cfg: SgdConfig) -> Sgd {
-    Sgd {
-        params: Vec.new<bloodspark.tensor.Tensor>(),
-        states: Vec.new<SgdParamState>(),
-        cfg,
-    }
+    sgd_with_capacity(cfg, 16)
 }
 
 pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd {
@@ -910,11 +906,7 @@ pub struct AdamW {
 }
 
 pub fn adamw_new(cfg: AdamWConfig) -> AdamW {
-    AdamW {
-        params: Vec.new<bloodspark.tensor.Tensor>(),
-        states: Vec.new<AdamWParamState>(),
-        cfg,
-    }
+    adamw_with_capacity(cfg, 16)
 }
 
 pub fn adamw_with_capacity(cfg: AdamWConfig, cap: u64) -> AdamW {

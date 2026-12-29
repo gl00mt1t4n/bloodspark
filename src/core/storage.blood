@@ -81,15 +81,7 @@ pub struct StoragePool {
 }
 
 pub fn pool_new() -> StoragePool {
-    StoragePool {
-        entries: Vec.new<StorageMeta>(),
-        entries_used: 0,
-        f32_slab: Vec.new<f32>(),
-        f32_used: 0,
-        f64_slab: Vec.new<f64>(),
-        f64_used: 0,
-        epoch: 1,
-    }
+    pool_with_capacity(64, 4096, 512)
 }
 
 pub fn pool_with_capacity(entries_cap: u64, f32_cap: u64, f64_cap: u64) -> StoragePool {
@@ -179,15 +171,24 @@ pub fn pool_alloc_fill_f32(mut pool: StoragePool, len: u64, val: f32) -> Storage
     let base = pool.f32_used
     let end = base + len
     let existing = pool.f32_slab.len()
+    if end > existing {
+        pool.f32_slab.reserve(end - existing)
+    }
+    let overwrite_len = if existing > base {
+        let avail = existing - base
+        if avail < len { avail } else { len }
+    } else {
+        0
+    }
     let i: u64 = 0
-    while i < len {
-        let pos = base + i
-        if pos < existing {
-            pool.f32_slab[pos] = val
-        } else {
-            pool.f32_slab.push(val)
-        }
+    while i < overwrite_len {
+        pool.f32_slab[base + i] = val
         i += 1
+    }
+    let j = overwrite_len
+    while j < len {
+        pool.f32_slab.push(val)
+        j += 1
     }
     pool.f32_used = end
     push_entry(mut pool, .F32, base, len)
@@ -197,15 +198,24 @@ pub fn pool_alloc_fill_f64(mut pool: StoragePool, len: u64, val: f64) -> Storage
     let base = pool.f64_used
     let end = base + len
     let existing = pool.f64_slab.len()
+    if end > existing {
+        pool.f64_slab.reserve(end - existing)
+    }
+    let overwrite_len = if existing > base {
+        let avail = existing - base
+        if avail < len { avail } else { len }
+    } else {
+        0
+    }
     let i: u64 = 0
-    while i < len {
-        let pos = base + i
-        if pos < existing {
-            pool.f64_slab[pos] = val
-        } else {
-            pool.f64_slab.push(val)
-        }
+    while i < overwrite_len {
+        pool.f64_slab[base + i] = val
         i += 1
+    }
+    let j = overwrite_len
+    while j < len {
+        pool.f64_slab.push(val)
+        j += 1
     }
     pool.f64_used = end
     push_entry(mut pool, .F64, base, len)
@@ -216,15 +226,24 @@ pub fn pool_alloc_from_f32(mut pool: StoragePool, data: [f32]) -> StorageId {
     let base = pool.f32_used
     let end = base + len
     let existing = pool.f32_slab.len()
+    if end > existing {
+        pool.f32_slab.reserve(end - existing)
+    }
+    let overwrite_len = if existing > base {
+        let avail = existing - base
+        if avail < len { avail } else { len }
+    } else {
+        0
+    }
     let i: u64 = 0
-    while i < len {
-        let pos = base + i
-        if pos < existing {
-            pool.f32_slab[pos] = data[i]
-        } else {
-            pool.f32_slab.push(data[i])
-        }
+    while i < overwrite_len {
+        pool.f32_slab[base + i] = data[i]
         i += 1
+    }
+    let j = overwrite_len
+    while j < len {
+        pool.f32_slab.push(data[j])
+        j += 1
     }
     pool.f32_used = end
     push_entry(mut pool, .F32, base, len)
@@ -235,15 +254,24 @@ pub fn pool_alloc_from_f64(mut pool: StoragePool, data: [f64]) -> StorageId {
     let base = pool.f64_used
     let end = base + len
     let existing = pool.f64_slab.len()
+    if end > existing {
+        pool.f64_slab.reserve(end - existing)
+    }
+    let overwrite_len = if existing > base {
+        let avail = existing - base
+        if avail < len { avail } else { len }
+    } else {
+        0
+    }
     let i: u64 = 0
-    while i < len {
-        let pos = base + i
-        if pos < existing {
-            pool.f64_slab[pos] = data[i]
-        } else {
-            pool.f64_slab.push(data[i])
-        }
+    while i < overwrite_len {
+        pool.f64_slab[base + i] = data[i]
         i += 1
+    }
+    let j = overwrite_len
+    while j < len {
+        pool.f64_slab.push(data[j])
+        j += 1
     }
     pool.f64_used = end
     push_entry(mut pool, .F64, base, len)
@@ -397,11 +425,11 @@ pub fn pool_materialize_strided_f32(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             let s_start = src_base + src_off
             let j: u64 = 0
@@ -425,29 +453,7 @@ pub fn pool_materialize_strided_f32(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 
     push_entry(mut pool, .F32, dst_base, len)
@@ -485,11 +491,11 @@ pub fn pool_materialize_strided_f64(
     let last = layout.rank - 1
     let inner_len = layout.shape[last]
     let inner_stride = layout.strides[last]
-    let coords: [u64; 8] = [0; 8]
-    let src_off = layout.offset
-    let dst_pos = dst_base
+    let it = bloodspark.layout.row_iter_new(layout, dst_base)
 
-    loop {
+    while !it.done {
+        let src_off = it.src_off
+        let dst_pos = it.dst_pos
         if inner_stride == 1 {
             let s_start = src_base + src_off
             let j: u64 = 0
@@ -513,29 +519,7 @@ pub fn pool_materialize_strided_f64(
                 j += 1
             }
         }
-        dst_pos += inner_len
-
-        if last == 0 {
-            break
-        }
-        let advanced = false
-        let ax = last
-        while ax > 0 {
-            let idx = ax - 1
-            if coords[idx] + 1 < layout.shape[idx] {
-                coords[idx] += 1
-                src_off += layout.strides[idx]
-                advanced = true
-                break
-            } else {
-                src_off -= coords[idx] * layout.strides[idx]
-                coords[idx] = 0
-            }
-            ax -= 1
-        }
-        if !advanced {
-            break
-        }
+        bloodspark.layout.row_iter_advance(mut it, layout)
     }
 
     push_entry(mut pool, .F64, dst_base, len)
