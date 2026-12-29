@@ -39,3 +39,4 @@ Instructions for coding agents working in **BloodSpark**.
 
 - Before editing APIs, kernels, tests, or toolchains, follow [`docs/handbook/CHANGE_PLAYBOOK.md`](./docs/handbook/CHANGE_PLAYBOOK.md) ("if you change X, update Y").
 - Append a concise entry at the top of [`docs/handbook/ENGINEERING_LOG.md`](./docs/handbook/ENGINEERING_LOG.md) on every notable PR.
+- For major, hard-to-reverse architectural decisions (e.g. arena/storage model, threading/backend seams, checkpoint format), add an ADR under [`docs/adr/`](./docs/adr/README.md).

@@ -306,3 +306,51 @@ test "var_detach stops gradient flow without copying storage" {
     assert abs_diff_f64(gx[0], 3.0) < 1e-12
     assert abs_diff_f64(gx[1], 4.0) < 1e-12
 }
+
+test "tape_backward_into rejects stale Var across tape_reset (Quint 4-step ABA trace)" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 64, 128)
+    let tape = tape_with_capacity(32)
+    let grads = grad_store_with_capacity(32)
+
+    // Step 1: record leaf in epoch 1 (node 0, epoch 1)
+    let x1_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [], [2.0])?
+    let stale_v = tape_param(mut tape, x1_t)
+    assert stale_v.node == 0 && stale_v.epoch == 1
+
+    // Step 2: reset tape (epoch 1 -> 2)
+    tape_reset(mut tape)
+
+    // Step 3: record new leaf in epoch 2 reusing node 0 (node 0, epoch 2)
+    let x2_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [], [5.0])?
+    let live_v = tape_param(mut tape, x2_t)
+    assert live_v.node == 0 && live_v.epoch == 2
+
+    // Step 4: seeding backward with stale_v must fail with InvalidNodeId (no ABA)
+    let caught_stale: bool = try {
+        tape_backward_into(mut pool, tape, stale_v, mut grads)?
+        false
+    } catch {
+        InvalidNodeId { node, tape_len } => node == 0 && tape_len == 1
+        NonScalarBackward { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.BroadcastIncompatible { .. } => false
+        bloodspark.layout.CannotSqueezeNonUnitDim { .. } => false
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => false
+    }
+    assert caught_stale == true
+
+    // Live Var succeeds, and grad_has/grad_of still reject stale_v against the new GradStore
+    tape_backward_into(mut pool, tape, live_v, mut grads)?
+    assert grad_has(grads, live_v) == true
+    assert grad_has(grads, stale_v) == false
+    let caught_missing: bool = try {
+        let _ = grad_of(grads, stale_v)?
+        false
+    } catch {
+        MissingGrad { node } => node == 0
+    }
+    assert caught_missing == true
+}

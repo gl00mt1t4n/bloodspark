@@ -83,6 +83,7 @@ pub struct Var {
     pub tensor: bloodspark.tensor.Tensor
     pub node: u64
     pub requires_grad: bool
+    pub epoch: u64
 }
 
 pub struct TapeNode {
@@ -108,12 +109,14 @@ pub struct Tape {
     pub used: u64
     pub leaf_nodes: Vec<u64>
     pub leaf_used: u64
+    pub epoch: u64
 }
 
 pub struct GradStore {
     pub grads: Vec<bloodspark.tensor.Tensor>
     pub present: Vec<bool>
     pub len: u64
+    pub epoch: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +132,7 @@ pub fn var_clone(v: Var) -> Var {
         tensor: tensor_clone(v.tensor),
         node: v.node,
         requires_grad: v.requires_grad,
+        epoch: v.epoch,
     }
 }
 
@@ -139,6 +143,7 @@ pub fn var_detach(v: Var) -> Var {
         tensor: bloodspark.tensor.tensor_clone(v.tensor),
         node: 0,
         requires_grad: false,
+        epoch: 0,
     }
 }
 
@@ -156,6 +161,7 @@ pub fn tape_with_capacity(cap: u64) -> Tape {
         used: 0,
         leaf_nodes: Vec.with_capacity<u64>(cap),
         leaf_used: 0,
+        epoch: 1,
     }
 }
 
@@ -166,6 +172,7 @@ pub fn tape_len(tape: Tape) -> u64 {
 pub fn tape_reset(mut tape: Tape) {
     tape.used = 0
     tape.leaf_used = 0
+    tape.epoch += 1
 }
 
 priv fn tape_push_raw(mut tape: Tape, move node: TapeNode) -> u64 {
@@ -189,6 +196,7 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
             tensor: tensor_clone(t),
             node: 0,
             requires_grad: false,
+            epoch: 0,
         }
     }
     let li: u64 = 0
@@ -202,6 +210,7 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
                 tensor: tensor_clone(t),
                 node: existing_id,
                 requires_grad: true,
+                epoch: tape.epoch,
             }
         }
         li += 1
@@ -234,6 +243,7 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
         tensor: tensor_clone(t),
         node: id,
         requires_grad: true,
+        epoch: tape.epoch,
     }
 }
 
@@ -277,6 +287,7 @@ pub fn tape_push_unary_ex(
             tensor: tensor_clone(out),
             node: 0,
             requires_grad: false,
+            epoch: 0,
         }
     }
     let node = TapeNode {
@@ -301,6 +312,7 @@ pub fn tape_push_unary_ex(
         tensor: tensor_clone(out),
         node: id,
         requires_grad: true,
+        epoch: tape.epoch,
     }
 }
 
@@ -332,6 +344,7 @@ pub fn tape_push_unary_saved(
             tensor: tensor_clone(out),
             node: 0,
             requires_grad: false,
+            epoch: 0,
         }
     }
     let node = TapeNode {
@@ -356,6 +369,7 @@ pub fn tape_push_unary_saved(
         tensor: tensor_clone(out),
         node: id,
         requires_grad: true,
+        epoch: tape.epoch,
     }
 }
 
@@ -384,6 +398,7 @@ pub fn tape_push_binary_scalar(
             tensor: tensor_clone(out),
             node: 0,
             requires_grad: false,
+            epoch: 0,
         }
     }
     let node = TapeNode {
@@ -408,6 +423,7 @@ pub fn tape_push_binary_scalar(
         tensor: tensor_clone(out),
         node: id,
         requires_grad: true,
+        epoch: tape.epoch,
     }
 }
 
@@ -420,18 +436,19 @@ pub fn grad_store_with_capacity(cap: u64) -> GradStore {
         grads: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
         present: Vec.with_capacity<bool>(cap),
         len: 0,
+        epoch: 0,
     }
 }
 
 pub fn grad_has(store: GradStore, v: Var) -> bool {
-    if !v.requires_grad || v.node >= store.len {
+    if !v.requires_grad || v.epoch != store.epoch || v.node >= store.len {
         return false
     }
     store.present[v.node]
 }
 
 pub fn grad_of(store: GradStore, v: Var) -> bloodspark.tensor.Tensor fails { MissingGrad } {
-    if !v.requires_grad || v.node >= store.len || !store.present[v.node] {
+    if !v.requires_grad || v.epoch != store.epoch || v.node >= store.len || !store.present[v.node] {
         fail MissingGrad { node: v.node }
     }
     tensor_clone(store.grads[v.node])
@@ -819,14 +836,16 @@ pub fn tape_backward_into(
     }
     if !loss.requires_grad {
         store.len = 0
+        store.epoch = tape.epoch
         return
     }
-    if loss.node >= tape.used {
+    if loss.node >= tape.used || loss.epoch != tape.epoch {
         fail InvalidNodeId { node: loss.node, tape_len: tape.used }
     }
 
     let n = tape.used
     store.len = n
+    store.epoch = tape.epoch
     let i: u64 = 0
     while i < n {
         if i < store.present.len() {

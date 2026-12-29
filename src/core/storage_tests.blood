@@ -78,6 +78,7 @@ test "pool_reset rejects partial/out-of-order marks atomically and pool_reset_ch
         entries_used: m1.entries_used,
         f32_used: m2.f32_used + 10,
         f64_used: m1.f64_used,
+        epoch: m1.epoch,
     }
 
     // Infallible pool_reset must NOT partially rewind entries_used or invalidate `b`
@@ -110,4 +111,35 @@ test "pool_reset rejects partial/out-of-order marks atomically and pool_reset_ch
         DtypeMismatch { .. } => false
     }
     assert caught_b == true
+}
+
+test "pool_reset and pool_reset_checked reject stale-epoch marks (Quint 4-step trace)" {
+    let pool = pool_with_capacity(8, 32, 16)
+    let m0 = pool_mark(pool)
+    // Step 1: allocate in epoch 1 and capture m1 above m0
+    let _ = pool_alloc_from_f32(mut pool, [1.0, 2.0])
+    let m1 = pool_mark(pool)
+    // Step 2: rewind to m0 (epoch 1 -> 2), making m1 logically stale
+    pool_reset_checked(mut pool, m0)?
+    // Step 3: allocate a larger f32 buffer so cursors pass m1 again in epoch 2
+    let live_id = pool_alloc_from_f32(mut pool, [10.0, 20.0, 30.0, 40.0])
+    let m_live = pool_mark(pool)
+
+    // Step 4: stale m1 must be rejected by both pool_reset (no-op) and pool_reset_checked
+    pool_reset(mut pool, m1)
+    assert pool_mark(pool) == m_live
+    let caught_stale: bool = try {
+        pool_reset_checked(mut pool, m1)?
+        false
+    } catch {
+        InvalidStorageMark { mark_entries, pool_entries, .. } =>
+            mark_entries == m1.entries_used && pool_entries == m_live.entries_used
+    }
+    assert caught_stale == true
+    let live_view = pool_slice_f32(pool, live_id)?
+    assert live_view.len() == 4 && live_view[3] == 40.0
+
+    // Meanwhile m0 (at/below the rewind point) remains valid for repeated loop resets
+    pool_reset_checked(mut pool, m0)?
+    assert pool_mark(pool) == m0
 }

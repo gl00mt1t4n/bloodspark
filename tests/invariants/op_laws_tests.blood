@@ -1,0 +1,436 @@
+namespace bloodspark.invariants.op_laws_tests
+
+// ---------------------------------------------------------------------------
+// Property-Based Algebraic & Numerical Law Tests for Tensor Ops
+//
+// Uses deterministic `pkg/verify` trials across both f32 and f64 (including
+// non-contiguous transposed views) to verify:
+//   1. `sigmoid`: open unit interval (0, 1) and reflection symmetry
+//   2. `log_softmax`: partition unity and shift invariance
+//   3. `sub`: inverse of `add` and self-annihilation
+//   4. `div`: inverse of `mul` and unit identity
+//   5. `add_scalar` & `mul_scalar`: inverse and affine composition laws
+// ---------------------------------------------------------------------------
+
+test "sigmoid satisfies open unit interval and reflection symmetry laws" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "sigmoid_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 9)
+        let use_transposed = t.uint_span(0, 1) == 1
+        let n = rows * cols
+
+        let raw32: Vec<f32> = Vec.with_capacity<f32>(n)
+        let raw64: Vec<f64> = Vec.with_capacity<f64>(n)
+        let idx: u64 = 0
+        while idx < n {
+            // Bounded in [-6.0, 6.0] so f32 sigmoid stays strictly inside (0, 1).
+            let v64: f64 = (t.uint_span(0, 240).to_f64() - 120.0) * 0.05
+            raw64.push(v64)
+            raw32.push(v64.to_f32())
+            idx += 1
+        }
+
+        let ok = try {
+            let x32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], raw32)?
+            let x64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], raw64)?
+            let x32 = if use_transposed { bloodspark.transpose(x32_base, 0, 1)? } else { x32_base }
+            let x64 = if use_transposed { bloodspark.transpose(x64_base, 0, 1)? } else { x64_base }
+
+            let s32 = bloodspark.sigmoid(mut pool, x32)?
+            let neg_x32 = bloodspark.neg(mut pool, x32)?
+            let s_neg32 = bloodspark.sigmoid(mut pool, neg_x32)?
+
+            let s64 = bloodspark.sigmoid(mut pool, x64)?
+            let neg_x64 = bloodspark.neg(mut pool, x64)?
+            let s_neg64 = bloodspark.sigmoid(mut pool, neg_x64)?
+
+            let d_s32 = bloodspark.data_f32(pool, s32)?
+            let d_sn32 = bloodspark.data_f32(pool, s_neg32)?
+            let d_s64 = bloodspark.data_f64(pool, s64)?
+            let d_sn64 = bloodspark.data_f64(pool, s_neg64)?
+
+            let valid = true
+            let i: u64 = 0
+            while i < n {
+                if !std.f32.is_finite(d_s32[i]) || d_s32[i] <= 0.0 || d_s32[i] >= 1.0 {
+                    valid = false
+                }
+                if !bloodspark.invariants.helpers.approx_f32(d_sn32[i], 1.0 - d_s32[i], 1e-5) {
+                    valid = false
+                }
+                if !std.f64.is_finite(d_s64[i]) || d_s64[i] <= 0.0 || d_s64[i] >= 1.0 {
+                    valid = false
+                }
+                if !bloodspark.invariants.helpers.approx_f64(d_sn64[i], 1.0 - d_s64[i], 1e-12) {
+                    valid = false
+                }
+                i += 1
+            }
+            valid
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}
+
+test "log_softmax satisfies partition unity and shift invariance laws" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "log_softmax_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 9)
+        let axis = t.uint_span(0, 1)
+        let use_transposed = t.uint_span(0, 1) == 1
+        let n = rows * cols
+
+        let raw32: Vec<f32> = Vec.with_capacity<f32>(n)
+        let raw64: Vec<f64> = Vec.with_capacity<f64>(n)
+        let idx: u64 = 0
+        while idx < n {
+            let v64: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            raw64.push(v64)
+            raw32.push(v64.to_f32())
+            idx += 1
+        }
+        let shift64: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.1
+        let shift32: f32 = shift64.to_f32()
+
+        let ok = try {
+            let x32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], raw32)?
+            let x64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], raw64)?
+            let x32 = if use_transposed { bloodspark.transpose(x32_base, 0, 1)? } else { x32_base }
+            let x64 = if use_transposed { bloodspark.transpose(x64_base, 0, 1)? } else { x64_base }
+
+            let lsm32 = bloodspark.log_softmax(mut pool, x32, axis)?
+            let exp32 = bloodspark.exp(mut pool, lsm32)?
+            let part32 = bloodspark.sum_axis(mut pool, exp32, axis, false)?
+            let shifted32 = bloodspark.add_scalar_f32(mut pool, x32, shift32)?
+            let lsm_shifted32 = bloodspark.log_softmax(mut pool, shifted32, axis)?
+
+            let lsm64 = bloodspark.log_softmax(mut pool, x64, axis)?
+            let exp64 = bloodspark.exp(mut pool, lsm64)?
+            let part64 = bloodspark.sum_axis(mut pool, exp64, axis, false)?
+            let shifted64 = bloodspark.add_scalar_f64(mut pool, x64, shift64)?
+            let lsm_shifted64 = bloodspark.log_softmax(mut pool, shifted64, axis)?
+
+            let valid = true
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, lsm_shifted32, lsm32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, lsm_shifted64, lsm64, 1e-12)? {
+                valid = false
+            }
+
+            let dp32 = bloodspark.data_f32(pool, part32)?
+            let i: u64 = 0
+            while i < part32.layout.numel {
+                if !bloodspark.invariants.helpers.approx_f32(dp32[i], 1.0, 1e-5) {
+                    valid = false
+                }
+                i += 1
+            }
+
+            let dp64 = bloodspark.data_f64(pool, part64)?
+            i = 0
+            while i < part64.layout.numel {
+                if !bloodspark.invariants.helpers.approx_f64(dp64[i], 1.0, 1e-12) {
+                    valid = false
+                }
+                i += 1
+            }
+            valid
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}
+
+test "sub satisfies additive inverse and self-annihilation laws" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "sub_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 9)
+        let use_transposed = t.uint_span(0, 1) == 1
+        let n = rows * cols
+
+        let a32_raw: Vec<f32> = Vec.with_capacity<f32>(n)
+        let b32_raw: Vec<f32> = Vec.with_capacity<f32>(n)
+        let a64_raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let b64_raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let idx: u64 = 0
+        while idx < n {
+            let va: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            let vb: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            a64_raw.push(va)
+            b64_raw.push(vb)
+            a32_raw.push(va.to_f32())
+            b32_raw.push(vb.to_f32())
+            idx += 1
+        }
+
+        let ok = try {
+            let a32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], a32_raw)?
+            let b32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], b32_raw)?
+            let a64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], a64_raw)?
+            let b64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], b64_raw)?
+
+            let a32 = if use_transposed { bloodspark.transpose(a32_base, 0, 1)? } else { a32_base }
+            let b32 = if use_transposed { bloodspark.transpose(b32_base, 0, 1)? } else { b32_base }
+            let a64 = if use_transposed { bloodspark.transpose(a64_base, 0, 1)? } else { a64_base }
+            let b64 = if use_transposed { bloodspark.transpose(b64_base, 0, 1)? } else { b64_base }
+
+            let sum32 = bloodspark.add(mut pool, a32, b32)?
+            let round32 = bloodspark.sub(mut pool, sum32, b32)?
+            let zero32 = bloodspark.sub(mut pool, a32, a32)?
+
+            let sum64 = bloodspark.add(mut pool, a64, b64)?
+            let round64 = bloodspark.sub(mut pool, sum64, b64)?
+            let zero64 = bloodspark.sub(mut pool, a64, a64)?
+
+            let valid = true
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, round32, a32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, round64, a64, 1e-12)? {
+                valid = false
+            }
+
+            let dz32 = bloodspark.data_f32(pool, zero32)?
+            let dz64 = bloodspark.data_f64(pool, zero64)?
+            let i: u64 = 0
+            while i < n {
+                if dz32[i] != 0.0 {
+                    valid = false
+                }
+                if dz64[i] != 0.0 {
+                    valid = false
+                }
+                i += 1
+            }
+            valid
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.BroadcastIncompatible { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}
+
+test "div satisfies multiplicative inverse and unit identity laws" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "div_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 9)
+        let use_transposed = t.uint_span(0, 1) == 1
+        let n = rows * cols
+
+        let a32_raw: Vec<f32> = Vec.with_capacity<f32>(n)
+        let b32_raw: Vec<f32> = Vec.with_capacity<f32>(n)
+        let ones32_raw: Vec<f32> = Vec.with_capacity<f32>(n)
+        let a64_raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let b64_raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let ones64_raw: Vec<f64> = Vec.with_capacity<f64>(n)
+        let idx: u64 = 0
+        while idx < n {
+            let va: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            // |b| in [0.1, 10.0] with random sign.
+            let mag: f64 = 0.1 + t.uint_span(0, 198).to_f64() * 0.05
+            let vb: f64 = if t.uint_span(0, 1) == 0 { mag } else { 0.0 - mag }
+            a64_raw.push(va)
+            b64_raw.push(vb)
+            ones64_raw.push(1.0)
+            a32_raw.push(va.to_f32())
+            b32_raw.push(vb.to_f32())
+            ones32_raw.push(1.0)
+            idx += 1
+        }
+
+        let ok = try {
+            let a32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], a32_raw)?
+            let b32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], b32_raw)?
+            let o32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], ones32_raw)?
+            let a64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], a64_raw)?
+            let b64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], b64_raw)?
+            let o64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], ones64_raw)?
+
+            let a32 = if use_transposed { bloodspark.transpose(a32_base, 0, 1)? } else { a32_base }
+            let b32 = if use_transposed { bloodspark.transpose(b32_base, 0, 1)? } else { b32_base }
+            let o32 = if use_transposed { bloodspark.transpose(o32_base, 0, 1)? } else { o32_base }
+            let a64 = if use_transposed { bloodspark.transpose(a64_base, 0, 1)? } else { a64_base }
+            let b64 = if use_transposed { bloodspark.transpose(b64_base, 0, 1)? } else { b64_base }
+            let o64 = if use_transposed { bloodspark.transpose(o64_base, 0, 1)? } else { o64_base }
+
+            let prod32 = bloodspark.mul(mut pool, a32, b32)?
+            let round32 = bloodspark.div(mut pool, prod32, b32)?
+            let id32 = bloodspark.div(mut pool, a32, o32)?
+
+            let prod64 = bloodspark.mul(mut pool, a64, b64)?
+            let round64 = bloodspark.div(mut pool, prod64, b64)?
+            let id64 = bloodspark.div(mut pool, a64, o64)?
+
+            let valid = true
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, round32, a32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, round64, a64, 1e-12)? {
+                valid = false
+            }
+
+            let ca32 = bloodspark.contiguous(mut pool, a32)?
+            let ca64 = bloodspark.contiguous(mut pool, a64)?
+            let da32 = bloodspark.data_f32(pool, ca32)?
+            let did32 = bloodspark.data_f32(pool, id32)?
+            let da64 = bloodspark.data_f64(pool, ca64)?
+            let did64 = bloodspark.data_f64(pool, id64)?
+            let i: u64 = 0
+            while i < n {
+                if did32[i] != da32[i] {
+                    valid = false
+                }
+                if did64[i] != da64[i] {
+                    valid = false
+                }
+                i += 1
+            }
+            valid
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.BroadcastIncompatible { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}
+
+test "add_scalar and mul_scalar satisfy inverse and affine composition laws" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let mark = bloodspark.pool_mark(pool)
+    let trials_done: u64 = 0
+
+    verify.property(verify.TrialOptions { trials: 100, name: "scalar_affine_laws" }) { mut t =>
+        let rows = t.uint_span(1, 5)
+        let cols = t.uint_span(1, 9)
+        let use_transposed = t.uint_span(0, 1) == 1
+        let n = rows * cols
+
+        let raw32: Vec<f32> = Vec.with_capacity<f32>(n)
+        let raw64: Vec<f64> = Vec.with_capacity<f64>(n)
+        let idx: u64 = 0
+        while idx < n {
+            let v64: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+            raw64.push(v64)
+            raw32.push(v64.to_f32())
+            idx += 1
+        }
+
+        let c_mag: f64 = 0.1 + t.uint_span(0, 198).to_f64() * 0.05
+        let c64: f64 = if t.uint_span(0, 1) == 0 { c_mag } else { 0.0 - c_mag }
+        let c32: f32 = c64.to_f32()
+        let a64: f64 = (t.uint_span(0, 400).to_f64() - 200.0) * 0.05
+        let a32: f32 = a64.to_f32()
+        let b64: f64 = (t.uint_span(0, 200).to_f64() - 100.0) * 0.05
+        let b32: f32 = b64.to_f32()
+
+        let ok = try {
+            let x32_base = bloodspark.from_slice_f32(mut pool, [rows, cols], raw32)?
+            let x64_base = bloodspark.from_slice_f64(mut pool, [rows, cols], raw64)?
+            let x32 = if use_transposed { bloodspark.transpose(x32_base, 0, 1)? } else { x32_base }
+            let x64 = if use_transposed { bloodspark.transpose(x64_base, 0, 1)? } else { x64_base }
+
+            // add_scalar inverse: add_scalar(add_scalar(x, c), -c) ~= x
+            let add_fwd32 = bloodspark.add_scalar_f32(mut pool, x32, c32)?
+            let add_rt32 = bloodspark.add_scalar_f32(mut pool, add_fwd32, 0.0 - c32)?
+            let add_fwd64 = bloodspark.add_scalar_f64(mut pool, x64, c64)?
+            let add_rt64 = bloodspark.add_scalar_f64(mut pool, add_fwd64, 0.0 - c64)?
+
+            // mul_scalar inverse: mul_scalar(mul_scalar(x, c), 1 / c) ~= x
+            let mul_fwd32 = bloodspark.mul_scalar_f32(mut pool, x32, c32)?
+            let mul_rt32 = bloodspark.mul_scalar_f32(mut pool, mul_fwd32, 1.0 / c32)?
+            let mul_fwd64 = bloodspark.mul_scalar_f64(mut pool, x64, c64)?
+            let mul_rt64 = bloodspark.mul_scalar_f64(mut pool, mul_fwd64, 1.0 / c64)?
+
+            // affine composition: mul_scalar(add_scalar(x, a), b) ~= add_scalar(mul_scalar(x, b), a * b)
+            let lhs32 = bloodspark.mul_scalar_f32(mut pool, bloodspark.add_scalar_f32(mut pool, x32, a32)?, b32)?
+            let rhs32 = bloodspark.add_scalar_f32(mut pool, bloodspark.mul_scalar_f32(mut pool, x32, b32)?, a32 * b32)?
+            let lhs64 = bloodspark.mul_scalar_f64(mut pool, bloodspark.add_scalar_f64(mut pool, x64, a64)?, b64)?
+            let rhs64 = bloodspark.add_scalar_f64(mut pool, bloodspark.mul_scalar_f64(mut pool, x64, b64)?, a64 * b64)?
+
+            let valid = true
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, add_rt32, x32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, add_rt64, x64, 1e-12)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, mul_rt32, x32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, mul_rt64, x64, 1e-12)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f32(mut pool, lhs32, rhs32, 1e-5)? {
+                valid = false
+            }
+            if !bloodspark.invariants.helpers.tensors_close_f64(mut pool, lhs64, rhs64, 1e-12)? {
+                valid = false
+            }
+            valid
+        } catch {
+            bloodspark.layout.RankOverflow { .. } => false
+            bloodspark.layout.AxisOutOfBounds { .. } => false
+            bloodspark.layout.NonContiguousView { .. } => false
+            bloodspark.tensor.DataLengthMismatch { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+        bloodspark.pool_reset(mut pool, mark)
+        trials_done += 1
+        ok
+    }
+    assert trials_done == 100
+}

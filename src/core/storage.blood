@@ -30,6 +30,7 @@ pub struct StorageMark {
     pub entries_used: u64
     pub f32_used: u64
     pub f64_used: u64
+    pub epoch: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -97,21 +98,38 @@ pub fn pool_with_capacity(entries_cap: u64, f32_cap: u64, f64_cap: u64) -> Stora
 }
 
 pub fn pool_mark(pool: StoragePool) -> StorageMark {
+    let anchor_epoch = if pool.entries_used > 0 {
+        pool.entries[pool.entries_used - 1].gen
+    } else {
+        0
+    }
     StorageMark {
         entries_used: pool.entries_used,
         f32_used: pool.f32_used,
         f64_used: pool.f64_used,
+        epoch: anchor_epoch,
     }
 }
 
-// O(1) atomic bulk wipe of everything allocated after `mark`.
-// Guards all three cursors together so an out-of-order or foreign mark can never
-// partially desync metadata from slabs, and increments `epoch` only when state rewinds.
-pub fn pool_reset(mut pool: StoragePool, mark: StorageMark) {
-    if mark.entries_used <= pool.entries_used
-        && mark.f32_used <= pool.f32_used
-        && mark.f64_used <= pool.f64_used
+priv fn mark_is_valid(pool: StoragePool, mark: StorageMark) -> bool {
+    if mark.entries_used > pool.entries_used
+        || mark.f32_used > pool.f32_used
+        || mark.f64_used > pool.f64_used
     {
+        return false
+    }
+    if mark.entries_used == 0 {
+        return mark.epoch == 0
+    }
+    pool.entries[mark.entries_used - 1].gen == mark.epoch
+}
+
+// O(1) atomic bulk wipe of everything allocated after `mark`.
+// Guards all three cursors and the mark's anchor generation together so an
+// out-of-order, foreign, or stale-epoch mark can never partially desync metadata
+// from slabs, and increments `epoch` only when state rewinds.
+pub fn pool_reset(mut pool: StoragePool, mark: StorageMark) {
+    if mark_is_valid(pool, mark) {
         let rewound = mark.entries_used < pool.entries_used
             || mark.f32_used < pool.f32_used
             || mark.f64_used < pool.f64_used
@@ -125,15 +143,13 @@ pub fn pool_reset(mut pool: StoragePool, mark: StorageMark) {
 }
 
 // Strict variant of `pool_reset` that fails with `InvalidStorageMark` if any cursor
-// in `mark` exceeds the pool's current high-water mark.
+// in `mark` exceeds the pool's current high-water mark or if `mark` is stale from
+// an earlier epoch.
 pub fn pool_reset_checked(
     mut pool: StoragePool,
     mark: StorageMark,
 ) fails { InvalidStorageMark } {
-    if mark.entries_used > pool.entries_used
-        || mark.f32_used > pool.f32_used
-        || mark.f64_used > pool.f64_used
-    {
+    if !mark_is_valid(pool, mark) {
         fail InvalidStorageMark {
             mark_entries: mark.entries_used,
             pool_entries: pool.entries_used,

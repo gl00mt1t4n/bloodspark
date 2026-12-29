@@ -301,8 +301,8 @@ pub fn mse_loss(
                 bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
             },
         }
-        let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad }
-        let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad }
+        let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad, epoch: pred.epoch }
+        let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad, epoch: target.epoch }
         return bloodspark.autograd.tape_push_binary(mut tape, .MseLoss, pc_var, tc_var, out_t)
     }
     let diff = bloodspark.autograd.var_sub(mut pool, mut tape, pred, target)?
@@ -654,8 +654,8 @@ priv fn fused_elem_loss(
             bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_from_shape_arr(pc.layout.rank, pc.layout.shape) }
         },
     }
-    let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad }
-    let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad }
+    let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad, epoch: pred.epoch }
+    let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad, epoch: target.epoch }
     bloodspark.autograd.tape_push_binary_scalar(mut tape, op, pc_var, tc_var, out_t, scalar)
 }
 
@@ -703,8 +703,8 @@ priv fn fused_mean_loss(
             bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: scalar_layout() }
         },
     }
-    let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad }
-    let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad }
+    let pc_var = bloodspark.autograd.Var { tensor: pc, node: pred.node, requires_grad: pred.requires_grad, epoch: pred.epoch }
+    let tc_var = bloodspark.autograd.Var { tensor: tc, node: target.node, requires_grad: target.requires_grad, epoch: target.epoch }
     bloodspark.autograd.tape_push_binary_scalar(mut tape, op, pc_var, tc_var, out_t, scalar)
 }
 
@@ -1077,7 +1077,7 @@ pub fn cross_entropy_indices(
             pool.f32_slab[out_alloc.base] = loss_sum / batch_size.to_f32()
             let out_t = bloodspark.tensor.Tensor { id: out_alloc.id, dtype: .F32, layout: scalar_layout() }
             if !need_grad {
-                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false }
+                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false, epoch: 0 }
             }
             let tgt_alloc = bloodspark.storage.pool_alloc_f64(mut pool, batch_size)
             let ti: u64 = 0
@@ -1166,7 +1166,7 @@ pub fn cross_entropy_indices(
             pool.f64_slab[out_alloc.base] = loss_sum / batch_size.to_f64()
             let out_t = bloodspark.tensor.Tensor { id: out_alloc.id, dtype: .F64, layout: scalar_layout() }
             if !need_grad {
-                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false }
+                return bloodspark.autograd.Var { tensor: out_t, node: 0, requires_grad: false, epoch: 0 }
             }
             let tgt_alloc = bloodspark.storage.pool_alloc_f64(mut pool, batch_size)
             let ti: u64 = 0
