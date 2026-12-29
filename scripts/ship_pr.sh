@@ -5,7 +5,7 @@
 #   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]
 #
 # Env:
-#   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before fail-open auto-merge (default: 60).
+#   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before fail-open auto-merge (default: 120).
 #
 # Steps:
 #   1. Refuse to run on main/master or with uncommitted changes.
@@ -35,7 +35,7 @@ BODY_FILE=""
 NO_WATCH=0
 SKIP_LOCAL_GATE=0
 APPROVE_MERGE=0
-SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-60}"
+SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-120}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -127,16 +127,12 @@ HEAD_REPO="$(gh pr view "$PR_NUM" --json headRepositoryOwner,headRepository --jq
 
 if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
   if [[ "$APPROVE_MERGE" -eq 0 ]]; then
-    elapsed=0
-    review_count=0
-    while [[ "$elapsed" -lt "$SOURCERY_WAIT_SECS" ]]; do
+    review_count="$(gh api "repos/$REPO/pulls/$PR_NUM/reviews" --jq '[.[] | select(.user.login == "sourcery-ai[bot]")] | length' 2>/dev/null || echo 0)"
+    if [[ "${review_count:-0}" -eq 0 ]]; then
+      PR_URL="https://github.com/${REPO}/pull/${PR_NUM}"
+      gh event listen --resource "$PR_URL" --event com.github.pull_request.review.submitted.v1 --timeout "${SOURCERY_WAIT_SECS}s" >/dev/null 2>&1 || true
       review_count="$(gh api "repos/$REPO/pulls/$PR_NUM/reviews" --jq '[.[] | select(.user.login == "sourcery-ai[bot]")] | length' 2>/dev/null || echo 0)"
-      if [[ "${review_count:-0}" -gt 0 ]]; then
-        break
-      fi
-      sleep 5
-      elapsed=$((elapsed + 5))
-    done
+    fi
 
     if [[ "${review_count:-0}" -gt 0 ]]; then
       sourcery_comments="$(gh api "repos/$REPO/pulls/$PR_NUM/comments" --jq '.[] | select(.user.login == "sourcery-ai[bot]") | "- \(.path):\(.line // .original_line) — \(.body | split("\n")[0])"' 2>/dev/null || true)"
