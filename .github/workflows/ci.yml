@@ -119,3 +119,27 @@ jobs:
           npx -y @informalsystems/quint@0.35.1 typecheck formal/tape.qnt
           npx -y @informalsystems/quint@0.35.1 run formal/storage_pool.qnt --seed=42 --max-samples=2000 --max-steps=20 --invariant=allCoreInvariants --verbosity=1
           npx -y @informalsystems/quint@0.35.1 run formal/tape.qnt --seed=42 --max-samples=2000 --max-steps=20 --invariant=allCoreInvariants --verbosity=1
+
+  pytorch-parity:
+    name: Live PyTorch Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23
+        run: |
+          mkdir -p "$HOME/.blood-ci"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.blood-ci"
+          echo "$HOME/.blood-ci" >> "$GITHUB_PATH"
+          "$HOME/.blood-ci/blood" -V
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch CPU
+        run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run live PyTorch differential suite (568 cases)
+        run: BLOOD_BIN="$HOME/.blood-ci/blood" python3 scripts/parity/diff_pytorch.py
