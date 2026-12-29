@@ -3,6 +3,13 @@
 All notable changes to **BloodSpark** are documented in this file.
 This project follows pre-`1.0` [Semantic Versioning](https://semver.org/) (`0.MINOR.PATCH`).
 
+## [0.1.2](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.1...v0.1.2) (2026-12-29)
+
+
+### Performance Improvements
+
+* **losses:** fuse Huber, SmoothL1, and L1 losses and lean up core hot paths ([#13](https://github.com/gl00mt1t4n/bloodspark/issues/13)) ([b681e64](https://github.com/gl00mt1t4n/bloodspark/commit/b681e6432ed01ec7ea06478dd7b38d69bce3e078))
+
 ## [0.1.1](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.0...v0.1.1) (2026-12-29)
 
 

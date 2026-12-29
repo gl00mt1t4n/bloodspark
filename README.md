@@ -20,7 +20,7 @@ A tensor, autograd, and neural network library written in [Blood](https://github
 Install [Blood `0.0.23`](https://blood-lang.org) (requires Clang 16+), then add BloodSpark to a Blood project:
 
 ```sh
-blood pkg add github:gl00mt1t4n/bloodspark@v0.1.1 --caps Fs,Random # x-release-please-version
+blood pkg add github:gl00mt1t4n/bloodspark@v0.1.2 --caps Fs,Random # x-release-please-version
 ```
 
 `--caps Fs,Random` grants file and RNG access when calling checkpoint I/O or random weight initialization; pure tensor compute and autograd use neither.
