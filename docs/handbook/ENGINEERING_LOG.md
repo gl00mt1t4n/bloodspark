@@ -6,8 +6,10 @@
 
 ## Log
 
-### 2026-12-29 — BloodSpark Sourcery Review Configuration (`.sourcery.yaml` & `SOURCERY.md`)
-- Added `.sourcery.yaml` (verified v1 schema: `ignore` list for generated/auto-managed files, `rule_settings`, and `github` config) and `SOURCERY.md` encoding BloodSpark's 6 domain review-rule packs (core/memory invariants, external `.Git` consumer hygiene, numerical/testing, formal spec sync, governance/packaging/Release-Please changelog, and benchmarks/scripts).
+### 2026-12-29 — BloodSpark Sourcery Review Configuration & Governance CI Hardening
+- Added `.sourcery.yaml` (verified v1 schema: `ignore` list for generated/auto-managed files, `rule_settings`, and `github` config) and `SOURCERY.md` encoding BloodSpark's domain review-rule packs (core/memory invariants, external `.Git` consumer hygiene, numerical/testing, formal spec sync, governance/packaging/Release-Please changelog, and benchmarks/scripts).
+- Added `scripts/check_toolchain_sync.py` and wired it into `scripts/verify_release.sh` step `[6/7]` alongside `scripts/check_version_sync.py`; tightened step `[7/7]` private-path guard to catch any `/home/<user>/` or `/Users/<user>/` paths in tracked files without flagging generic doc placeholders like `/home/...`.
+- Hardened `scripts/check_pr_protocol.py` with unit tests in `scripts/test_governance_checks.py`, expanded `.github/CODEOWNERS` to cover governance/release scripts and formal specs (`/scripts/check_pr_protocol.py`, `/scripts/check_toolchain_sync.py`, `/scripts/check_version_sync.py`, `/scripts/ship_pr.sh`, `/scripts/formal/`, `/formal/`), and added `PR Protocol & Governance` and `Formal Verification (Z3 + Quint)` jobs to `.github/workflows/ci.yml`.
 
 ### 2026-12-29 — Formal Verification Suite (`pkg/verify`, Z3, Quint), Generational Fixes & PR Protocol Gate
 - Added 5 deterministic `pkg/verify` op-law property suites (500 trials, `f32`/`f64`, contiguous + transposed 2D views) in `tests/invariants/op_laws_tests.blood` covering `sigmoid`, `log_softmax`, `sub`, `div`, and `add_scalar`/`mul_scalar`.

@@ -6,10 +6,16 @@
 /tests/invariants/api.golden    @gl00mt1t4n
 
 # Governance, CI, and release verification
-/scripts/verify_release.sh      @gl00mt1t4n
-/scripts/check_api_golden.py    @gl00mt1t4n
-/.github/                       @gl00mt1t4n
-/docs/adr/                      @gl00mt1t4n
-/docs/handbook/                 @gl00mt1t4n
-/.sourcery.yaml                 @gl00mt1t4n
-/SOURCERY.md                    @gl00mt1t4n
+/scripts/verify_release.sh       @gl00mt1t4n
+/scripts/check_api_golden.py     @gl00mt1t4n
+/scripts/check_pr_protocol.py    @gl00mt1t4n
+/scripts/check_toolchain_sync.py @gl00mt1t4n
+/scripts/check_version_sync.py   @gl00mt1t4n
+/scripts/ship_pr.sh              @gl00mt1t4n
+/scripts/formal/                 @gl00mt1t4n
+/formal/                         @gl00mt1t4n
+/.github/                        @gl00mt1t4n
+/docs/adr/                       @gl00mt1t4n
+/docs/handbook/                  @gl00mt1t4n
+/.sourcery.yaml                  @gl00mt1t4n
+/SOURCERY.md                     @gl00mt1t4n

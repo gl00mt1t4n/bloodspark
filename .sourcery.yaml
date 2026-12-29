@@ -7,16 +7,13 @@ version: '1'
 ignore:
   # Auto-generated / snapshot files
   - CHANGELOG.md
-  - BLUEPRINT.html
-  - '*_BLUEPRINT.html'
   # Generated benchmark artifacts & toolchains
   - benchmarks/results.jsonl
   - benchmarks/mnist/results.json
   - benchmarks/neural_shaders/results.json
   - 'benchmarks/.venv/**'
   - 'benchmarks/candle/target/**'
-  # VCS & local environments
-  - .git
+  # Local environments & caches
   - '.venv/**'
   - '__pycache__/**'
 

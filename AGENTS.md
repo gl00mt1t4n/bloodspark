@@ -38,6 +38,7 @@ Instructions for coding agents working in **BloodSpark**.
 ## Engineering Handbook
 
 - Before editing APIs, kernels, tests, or toolchains, follow [`docs/handbook/CHANGE_PLAYBOOK.md`](./docs/handbook/CHANGE_PLAYBOOK.md) ("if you change X, update Y").
-- Append a concise entry at the top of [`docs/handbook/ENGINEERING_LOG.md`](./docs/handbook/ENGINEERING_LOG.md) on every notable PR.
-- For major, hard-to-reverse architectural decisions (e.g. arena/storage model, threading/backend seams, checkpoint format), add an ADR under [`docs/adr/`](./docs/adr/README.md) (enforced mechanically by `scripts/check_pr_protocol.py` inside `scripts/ship_pr.sh`).
+- Append a concise entry at the top of [`docs/handbook/ENGINEERING_LOG.md`](./docs/handbook/ENGINEERING_LOG.md) for any PR modifying `src/`, `lib.blood`, or `formal/` (enforced mechanically by `scripts/check_pr_protocol.py` in CI and `scripts/ship_pr.sh`).
+- For major, hard-to-reverse architectural decisions (e.g. arena/storage model, threading/backend seams, checkpoint format), add an ADR under [`docs/adr/`](./docs/adr/README.md) (enforced mechanically by `scripts/check_pr_protocol.py` inside CI and `scripts/ship_pr.sh`).
+- Automated PR review rules live in [`SOURCERY.md`](./SOURCERY.md) (configured via `.sourcery.yaml`), backed by CI checks for PR protocol (`scripts/check_pr_protocol.py`), toolchain sync (`scripts/check_toolchain_sync.py`), and formal verification (Z3 layout SMT + Quint state-machine specs).
 - Every coding subagent's `# Acceptance` contract must verify `docs/handbook/CHANGE_PLAYBOOK.md` and explicitly report `ENGINEERING_LOG` / `ADR` / `api.golden` status before returning.

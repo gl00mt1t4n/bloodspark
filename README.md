@@ -20,7 +20,7 @@ A tensor, autograd, and neural network library written in [Blood](https://github
 Install [Blood `0.0.23`](https://blood-lang.org) (requires Clang 16+), then add BloodSpark to a Blood project:
 
 ```sh
-blood pkg add github:gl00mt1t4n/bloodspark@v0.1.1 --caps Fs,Random # x-release-please-version
+blood pkg add github:gl00mt1t4n/bloodspark@v0.1.2 --caps Fs,Random # x-release-please-version
 ```
 
 `--caps Fs,Random` grants file and RNG access when calling checkpoint I/O or random weight initialization; pure tensor compute and autograd use neither.
@@ -100,7 +100,7 @@ NumPy runs a handwritten backward pass over OpenBLAS (`1T`); PyTorch uses MKL (`
 - [`benchmarks/`](./benchmarks/README.md) — reproducible benchmarks across Blood, C, Rust, `candle`, NumPy, and PyTorch
 - [`scripts/`](./scripts/) — `verify_release.sh` release gate and `parity/` live PyTorch differential harness
 - [`docs/handbook/README.md`](./docs/handbook/README.md) — Engineering Handbook (architecture, change playbook, governance, engineering log)
-- [`docs/adr/README.md`](./docs/adr/README.md) — Architecture Decision Records (`0001`–`0004`)
+- [`docs/adr/README.md`](./docs/adr/README.md) — Architecture Decision Records (`0001`–`0005`)
 - [`docs/roadmap.md`](./docs/roadmap.md) — current boundaries, remaining kernel gaps, and planned milestones
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`AGENTS.md`](./AGENTS.md) & [`SOURCERY.md`](./SOURCERY.md) — contributor workflow, coding-agent rules, and automated review guide
 

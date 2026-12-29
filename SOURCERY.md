@@ -4,6 +4,7 @@ Authoritative review checklist for `sourcery-ai[bot]` on BloodSpark pull request
 
 ## 1. Security & Supply-Chain Hygiene
 - **Security review:** Flag injection vectors (shell/command/path traversal), access-control or authentication weaknesses, hardcoded credentials or secret exposure, and risky dependency or lockfile changes (`package.lock`, `benchmarks/candle/Cargo.lock`, `.github/workflows/`).
+- **Governance protection:** Governance and review files (`.sourcery.yaml`, `SOURCERY.md`, `scripts/check_pr_protocol.py`, `scripts/verify_release.sh`, `.github/`) are `CODEOWNERS`-protected (`@gl00mt1t4n`) and must not be weakened or bypassed in PRs.
 - **Public repo hygiene:** Preserve `LICENSE` and never commit local-only files, secrets, or machine-specific absolute paths (`/home/...`).
 
 ## 2. Core & Memory Invariants (`src/core/`, `src/autograd/`, `src/nn/`)
@@ -26,10 +27,10 @@ Authoritative review checklist for `sourcery-ai[bot]` on BloodSpark pull request
 - **State-machine sync:** Changes to `src/core/storage.blood` or `src/autograd/tape.blood` lifecycle transitions must stay in sync with `formal/storage_pool.qnt` and `formal/tape.qnt`.
 
 ## 6. Governance, Docs, Packaging & Versioning
-- **Engineering log:** Any PR modifying `src/`, `lib.blood`, or `formal/` must append a concise entry at the top of `docs/handbook/ENGINEERING_LOG.md`.
-- **ADRs:** Any PR changing load-bearing core invariants (`storage.blood`, `layout.blood`, `tape.blood`, `src/io/`, threading/backend seams) must add/update a numbered ADR (`docs/adr/[0-9]*.md`, not just `docs/adr/README.md`) plus `docs/adr/README.md`, or include an explicit `ADR-Exempt: <reason>` **commit-message trailer** (not PR body).
+- **Engineering log:** Any PR modifying `src/`, `lib.blood`, or `formal/` must append a concise entry at the top of `docs/handbook/ENGINEERING_LOG.md` (enforced mechanically by `scripts/check_pr_protocol.py` in CI and `scripts/ship_pr.sh`).
+- **ADRs:** Any PR changing load-bearing core invariants (`storage.blood`, `layout.blood`, `tape.blood`, `src/io/`, threading/backend seams) must add/update a numbered ADR (`docs/adr/NNNN-*.md`, not just `docs/adr/README.md`) plus `docs/adr/README.md` (and `docs/handbook/README.md` / `docs/handbook/ARCHITECTURE.md` where applicable), or include an explicit `ADR-Exempt: <reason>` **commit-message trailer** (not PR body).
 - **Changelog:** `CHANGELOG.md` is **auto-managed by Release Please** from Conventional Commits — **do NOT flag missing manual `CHANGELOG.md` edits**.
-- **Version sync & toolchain pinning:** `package.blood` version must match `lib.blood` (`scripts/check_version_sync.py`). Blood toolchain version bumps must stay synchronized across `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `benchmarks/README.md`, `docs/handbook/ARCHITECTURE.md`, `docs/handbook/GOVERNANCE.md`, and required CI check `Verify (Blood 0.0.23)`.
+- **Version sync & toolchain pinning:** `package.blood` version must match `lib.blood` (`scripts/check_version_sync.py`). Blood toolchain version bumps must stay synchronized across `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `benchmarks/README.md`, `docs/handbook/ARCHITECTURE.md`, `docs/handbook/GOVERNANCE.md`, and required CI check `Verify (Blood 0.0.23)` (enforced mechanically by `scripts/check_toolchain_sync.py`).
 
 ## 7. Benchmarks & Automation Scripts (`benchmarks/`, `scripts/`, `.github/`)
 - **Benchmark fairness:** Benchmarks must remain `1T`, strict IEEE-754 (`-ffp-contract=off` / equivalent), and parity-gated against live PyTorch/NumPy.

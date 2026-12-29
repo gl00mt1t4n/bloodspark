@@ -69,3 +69,53 @@ jobs:
             echo "Example:  feat(ops): add fused gelu kernel"
             exit 1
           fi
+
+  pr-protocol:
+    name: PR Protocol & Governance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check PR protocol
+        run: python3 scripts/check_pr_protocol.py --base "origin/${{ github.base_ref }}"
+
+      - name: Run governance check self-tests
+        run: python3 scripts/test_governance_checks.py
+
+      - name: Validate .sourcery.yaml syntax
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 -c "import yaml; d = yaml.safe_load(open('.sourcery.yaml', encoding='utf-8')); assert isinstance(d, dict) and set(d.keys()) <= {'version', 'ignore', 'rule_settings', 'github'}, f'Unexpected .sourcery.yaml keys: {sorted(d.keys())}'"
+
+  formal-verification:
+    name: Formal Verification (Z3 + Quint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Layout SMT proofs (Z3)
+        run: |
+          python3 -m pip install --quiet z3-solver
+          python3 scripts/formal/verify_layout_z3.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify StoragePool & Tape state machines (Quint)
+        run: |
+          npx -y @informalsystems/quint@0.35.1 typecheck formal/storage_pool.qnt
+          npx -y @informalsystems/quint@0.35.1 typecheck formal/tape.qnt
+          npx -y @informalsystems/quint@0.35.1 run formal/storage_pool.qnt --seed=42 --max-samples=2000 --max-steps=20 --invariant=allCoreInvariants --verbosity=1
+          npx -y @informalsystems/quint@0.35.1 run formal/tape.qnt --seed=42 --max-samples=2000 --max-steps=20 --invariant=allCoreInvariants --verbosity=1

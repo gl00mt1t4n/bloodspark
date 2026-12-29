@@ -14,7 +14,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 | Autograd, `nn`, or `io` (`src/{autograd,nn,io}/`) | Sibling `*_tests.blood`, `@budget(max_heap_allocs: 0)` check, `BSPK` round-trip tests (if `io`), `examples/` smoke check |
 | Test files (`tests/` or `src/**/*_tests.blood`) | `tests/invariants/manifest.blood` (`test_file` paths if moved/renamed), `src/README.md` or `README.md` if directory layout changes |
 | Scripts, benchmarks, or docs | Relevant index (`docs/handbook/README.md`, `benchmarks/README.md`, `docs/adr/README.md`, `workspace.blood` if new Blood package) |
-| Blood toolchain version | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `docs/handbook/GOVERNANCE.md` |
+| Blood toolchain version | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `benchmarks/README.md`, `docs/handbook/ARCHITECTURE.md`, `docs/handbook/GOVERNANCE.md` (verified by `scripts/check_toolchain_sync.py`) |
 | Architecture / core invariant | New ADR in `docs/adr/NNNN-slug.md` + `docs/adr/README.md` + `docs/handbook/README.md` / `ARCHITECTURE.md` |
 | Any notable PR | Append an entry at the top of `docs/handbook/ENGINEERING_LOG.md` (`CHANGELOG.md` is auto-managed by Release Please from Conventional Commits) |
 
@@ -54,7 +54,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
    - Run `benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step` and include the `1T` latency delta and `max_abs_diff` in the PR description.
 
 ### 3. Modifying Autograd, `nn`, or `io` (`src/autograd/`, `src/nn/`, `src/io/`)
-1. **Zero-allocation budget:** Verify steady-state forward + backward + optimizer step remains `@budget(max_heap_allocs: 0)` inside `pool_mark` / `pool_reset` (checked by `examples/regression.blood`, `tests/integration/`, and `verify_release.sh` `[4/6]`).
+1. **Zero-allocation budget:** Verify steady-state forward + backward + optimizer step remains `@budget(max_heap_allocs: 0)` inside `pool_mark` / `pool_reset` (checked by `examples/regression.blood`, `tests/integration/`, and `verify_release.sh` `[4/7]`).
 2. **Weight-tying & views:** When editing `src/autograd/`, verify multi-use leaf gradient accumulation and non-contiguous view VJPs in `src/autograd/*_tests.blood` and `tests/integration/autograd_tests.blood`. Keep zero-copy view ops (`var_transpose`, `var_permute`, `var_slice`, `var_broadcast_to`, `var_unsqueeze`, `var_squeeze`) free of `StoragePool` parameters so zero-allocation/zero-mutation stays type-enforced.
 3. **Checkpoint compatibility (`src/io/checkpoint.blood`):**
    - Preserve `BSPK` v1 binary compatibility and SHA-256 integrity checks.
@@ -67,10 +67,11 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 3. **Adding/renaming scripts, benchmarks, or docs:** Update the relevant index:
    - Handbook docs: [`docs/handbook/README.md`](./README.md)
    - ADRs: [`docs/adr/README.md`](../adr/README.md)
+   - Automated review rules & ignore config: [`SOURCERY.md`](../../SOURCERY.md) / [`.sourcery.yaml`](../../.sourcery.yaml)
    - Benchmarks: [`benchmarks/README.md`](../../benchmarks/README.md)
    - Examples: [`examples/README.md`](../../examples/README.md)
    - Top-level layout: [`README.md`](../../README.md)
-4. **Public repo hygiene:** Never introduce private filesystem paths or untracked local workflow filenames in tracked docs or scripts (`verify_release.sh` `[6/6]` rejects them).
+4. **Public repo hygiene:** Never introduce private filesystem paths or untracked local workflow filenames in tracked docs or scripts (`verify_release.sh` `[7/7]` rejects them).
 
 ### 5. Upgrading the Blood Toolchain Version
 When bumping Blood (e.g., `0.0.23` → `0.0.24`):
@@ -84,8 +85,8 @@ When bumping Blood (e.g., `0.0.23` → `0.0.24`):
    - [`AGENTS.md`](../../AGENTS.md)
    - [`benchmarks/README.md`](../../benchmarks/README.md)
    - [`docs/handbook/ARCHITECTURE.md`](./ARCHITECTURE.md) and [`docs/handbook/GOVERNANCE.md`](./GOVERNANCE.md)
-4. Run `./scripts/verify_release.sh` end-to-end on the new compiler and confirm `0` lint findings, all release tests pass, and `.Git` consumer smoke passes.
-5. Append the upgrade outcome to [`docs/handbook/ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) and [`CHANGELOG.md`](../../CHANGELOG.md).
+4. Run `python3 scripts/check_toolchain_sync.py` and `./scripts/verify_release.sh` end-to-end on the new compiler and confirm `0` lint findings, all release tests pass, and `.Git` consumer smoke passes.
+5. Append the upgrade outcome to [`docs/handbook/ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) (`CHANGELOG.md` is auto-managed by Release Please from Conventional Commits; do not edit it manually).
 
 ### 6. Making an Architectural Decision
 1. Create `docs/adr/NNNN-short-kebab-title.md` using the template in [`docs/adr/README.md`](../adr/README.md).
@@ -93,9 +94,8 @@ When bumping Blood (e.g., `0.0.23` → `0.0.24`):
 3. Add the new row to the index table in [`docs/adr/README.md`](../adr/README.md) and [`docs/handbook/README.md`](./README.md).
 
 ### 7. Closing Out Any Notable PR
-1. Append a concise entry at the **top** of [`docs/handbook/ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) under `## Log`.
-2. Add a bullet under `## [Unreleased]` in [`CHANGELOG.md`](../../CHANGELOG.md) if the change affects external users.
-3. Run the full release gate before pushing:
+1. Append a concise entry at the **top** of [`docs/handbook/ENGINEERING_LOG.md`](./ENGINEERING_LOG.md) under `## Log` (required for any PR modifying `src/`, `lib.blood`, or `formal/`). Do **not** edit `CHANGELOG.md` manually — Release Please manages it automatically from Conventional Commits.
+2. Run the full release gate before pushing:
    ```sh
    ./scripts/verify_release.sh
    ```

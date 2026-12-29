@@ -7,7 +7,7 @@
 #   [3/7] runnable example smoke (examples/regression.blood)
 #   [4/7] external consumer smoke test (fresh temp Blood package depending on bloodspark)
 #   [5/7] public API golden snapshot (tests/invariants/api.golden)
-#   [6/7] version sync (package.blood == lib.blood)
+#   [6/7] version & toolchain sync (package.blood == lib.blood, pinned Blood toolchain)
 #   [7/7] public repo hygiene & private-leak guard
 #
 # Optional flags:
@@ -147,8 +147,9 @@ echo "[5/7] Public API golden snapshot (tests/invariants/api.golden) ..."
 python3 "$ROOT/scripts/check_api_golden.py"
 
 echo ""
-echo "[6/7] Version sync (package.blood == lib.blood) ..."
+echo "[6/7] Version & toolchain sync ..."
 python3 "$ROOT/scripts/check_version_sync.py"
+python3 "$ROOT/scripts/check_toolchain_sync.py"
 
 echo ""
 if [ "$SKIP_HYGIENE" -eq 1 ]; then
@@ -162,9 +163,10 @@ else
       BAD=1
     fi
   done
-  if git grep -En '/home/[a-zA-Z0-9._-]+/(dev|Users|Documents)' -- ':!scripts/verify_release.sh' >/dev/null 2>&1; then
+  PRIVATE_PATH_RE='/(home|Users)/[a-zA-Z0-9_][a-zA-Z0-9._-]*/'
+  if git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >/dev/null 2>&1; then
     echo "ERROR: private local path found in tracked files:" >&2
-    git grep -En '/home/[a-zA-Z0-9._-]+/(dev|Users|Documents)' -- ':!scripts/verify_release.sh' >&2
+    git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >&2
     BAD=1
   fi
   if [ "$BAD" -ne 0 ]; then
