@@ -114,6 +114,8 @@ jobs:
           node-version: "22"
 
       - name: Verify StoragePool & Tape state machines (Quint)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npx -y @informalsystems/quint@0.35.1 typecheck formal/storage_pool.qnt
           npx -y @informalsystems/quint@0.35.1 typecheck formal/tape.qnt
@@ -142,4 +144,6 @@ jobs:
         run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Run live PyTorch differential suite (568 cases)
-        run: BLOOD_BIN="$HOME/.blood-ci/blood" python3 scripts/parity/diff_pytorch.py
+        run: |
+          "$HOME/.blood-ci/blood" pkg fetch
+          BLOOD_BIN="$HOME/.blood-ci/blood" python3 scripts/parity/diff_pytorch.py
