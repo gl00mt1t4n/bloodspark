@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify version strings stay synchronized across package.blood, lib.blood,
-and .release-please-manifest.json (when present).
+README.md, and .release-please-manifest.json (when present).
 """
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ LIB_VER_RE = re.compile(
     r'pub\s+fn\s+version\s*\(\s*\)\s*->\s*str\s*\{[^}]*"([^"]+)"[^}]*\}',
     re.DOTALL,
 )
+README_VER_RE = re.compile(r"blood pkg add github:gl00mt1t4n/bloodspark@v([^\s]+)")
 
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     package_path = root / "package.blood"
     lib_path = root / "lib.blood"
+    readme_path = root / "README.md"
     manifest_path = root / ".release-please-manifest.json"
 
     versions: dict[str, str] = {}
@@ -44,6 +46,15 @@ def main() -> int:
             errors.append("could not extract version string from pub fn version() -> str in lib.blood")
         else:
             versions["lib.blood"] = match.group(1)
+
+    if not readme_path.is_file():
+        errors.append("missing README.md")
+    else:
+        match = README_VER_RE.search(readme_path.read_text(encoding="utf-8"))
+        if not match:
+            errors.append("could not extract bloodspark@vX.Y.Z install version from README.md")
+        else:
+            versions["README.md"] = match.group(1)
 
     if manifest_path.is_file():
         try:

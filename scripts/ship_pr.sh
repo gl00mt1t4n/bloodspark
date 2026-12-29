@@ -2,14 +2,17 @@
 # ship_pr.sh — Validate, verify, open/update, and optionally auto-merge a PR.
 #
 # Usage:
-#   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate]
+#   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]
+#
+# Env:
+#   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before fail-open auto-merge (default: 60).
 #
 # Steps:
 #   1. Refuse to run on main/master or with uncommitted changes.
 #   2. Validate PR title against Conventional Commits (matching .github/workflows/ci.yml).
 #   3. Run scripts/verify_release.sh locally unless --skip-local-gate is set.
 #   4. If title starts with feat, nudge when a pending patch Release PR is open.
-#   5. Push current branch, create or update the PR, and arm owner-only auto-merge.
+#   5. Push current branch, create or update the PR, triage Sourcery review (unless --approve-merge), and arm owner-only auto-merge.
 #   6. Watch required CI checks unless --no-watch is set.
 set -euo pipefail
 
@@ -17,7 +20,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONVENTIONAL_RE='^(feat|fix|refactor|perf|test|docs|chore|ci|build|revert)(\([a-z0-9,._/-]+\))?(!)?: .+'
 
 usage() {
-  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate]" >&2
+  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]" >&2
   exit 1
 }
 
@@ -31,6 +34,8 @@ shift
 BODY_FILE=""
 NO_WATCH=0
 SKIP_LOCAL_GATE=0
+APPROVE_MERGE=0
+SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-60}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -45,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-local-gate)
       SKIP_LOCAL_GATE=1
+      shift
+      ;;
+    --approve-merge)
+      APPROVE_MERGE=1
       shift
       ;;
     -h|--help)
@@ -117,6 +126,32 @@ REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 HEAD_REPO="$(gh pr view "$PR_NUM" --json headRepositoryOwner,headRepository --jq '"\(.headRepositoryOwner.login)/\(.headRepository.name)"')"
 
 if [[ "$ACTOR" == "gl00mt1t4n" && "$HEAD_REPO" == "$REPO" ]]; then
+  if [[ "$APPROVE_MERGE" -eq 0 ]]; then
+    elapsed=0
+    review_count=0
+    while [[ "$elapsed" -lt "$SOURCERY_WAIT_SECS" ]]; do
+      review_count="$(gh api "repos/$REPO/pulls/$PR_NUM/reviews" --jq '[.[] | select(.user.login == "sourcery-ai[bot]")] | length' 2>/dev/null || echo 0)"
+      if [[ "${review_count:-0}" -gt 0 ]]; then
+        break
+      fi
+      sleep 5
+      elapsed=$((elapsed + 5))
+    done
+
+    if [[ "${review_count:-0}" -gt 0 ]]; then
+      sourcery_comments="$(gh api "repos/$REPO/pulls/$PR_NUM/comments" --jq '.[] | select(.user.login == "sourcery-ai[bot]") | "- \(.path):\(.line // .original_line) — \(.body | split("\n")[0])"' 2>/dev/null || true)"
+      if [[ -n "$sourcery_comments" ]]; then
+        echo "Sourcery inline review comments on PR #$PR_NUM:"
+        echo "$sourcery_comments"
+        echo "Triage Sourcery comments above: fix real issues and re-run ship_pr.sh, or re-run with --approve-merge to arm auto-merge."
+        exit 2
+      else
+        echo "ok: sourcery review clean (0 inline comments)"
+      fi
+    else
+      echo "note: sourcery did not respond within ${SOURCERY_WAIT_SECS}s; proceeding to auto-merge (fail-open)"
+    fi
+  fi
   gh pr merge "$PR_NUM" --auto --squash --delete-branch
 else
   echo "Auto-merge skipped (owner-only; actor='$ACTOR', head_repo='$HEAD_REPO', repo='$REPO')."

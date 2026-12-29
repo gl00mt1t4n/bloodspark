@@ -15,6 +15,10 @@
         {
           "type": "generic",
           "path": "lib.blood"
+        },
+        {
+          "type": "generic",
+          "path": "README.md"
         }
       ]
     }
