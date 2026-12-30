@@ -148,4 +148,50 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     }
     let us4 = median_ns(mut samples4).to_f64() / 20000.0
     emit_row("layernorm_512x512", "512x512 f32", us4, cs4)?
+
+    // 5. gelu_exact_262k & gelu_tanh_262k (same 512x512 input as the Python baseline)
+    let pool5 = bloodspark.storage.pool_with_capacity(64, 4 * 1024 * 1024, 1024)
+    let x5_data = make_f32(512 * 512)
+    let x5 = bloodspark.tensor.tensor_from_slice_f32(mut pool5, [512, 512], x5_data.view_of())?
+
+    let mark5 = bloodspark.storage.pool_mark(pool5)
+    let y5 = bloodspark.ops.activation.tensor_gelu(mut pool5, x5)?
+    let cs5 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool5, y5)?)
+    bloodspark.storage.pool_reset(mut pool5, mark5)
+
+    let samples5 = Vec.with_capacity<u64>(11)
+    let s5: u64 = 0
+    while s5 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.ops.activation.tensor_gelu(mut pool5, x5)?
+            bloodspark.storage.pool_reset(mut pool5, mark5)
+            inner += 1
+        }
+        samples5.push(std.sys.Clock.now() - t0)
+        s5 += 1
+    }
+    let us5 = median_ns(mut samples5).to_f64() / 20000.0
+    emit_row("gelu_exact_262k", "512x512 f32", us5, cs5)?
+
+    let y6 = bloodspark.ops.activation.tensor_gelu_tanh(mut pool5, x5)?
+    let cs6 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool5, y6)?)
+    bloodspark.storage.pool_reset(mut pool5, mark5)
+
+    let samples6 = Vec.with_capacity<u64>(11)
+    let s6: u64 = 0
+    while s6 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.ops.activation.tensor_gelu_tanh(mut pool5, x5)?
+            bloodspark.storage.pool_reset(mut pool5, mark5)
+            inner += 1
+        }
+        samples6.push(std.sys.Clock.now() - t0)
+        s6 += 1
+    }
+    let us6 = median_ns(mut samples6).to_f64() / 20000.0
+    emit_row("gelu_tanh_262k", "512x512 f32", us6, cs6)?
 }
