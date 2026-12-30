@@ -59,14 +59,14 @@ blood run bloodspark_examples.regression.main --release
 
 Single-threaded (`1T`) 5-epoch MNIST training (`60,000` train / `10,000` test):
 
-| Engine | 5-epoch time | Time / epoch | Relative time | Test accuracy |
+| Metric | [BloodSpark](./examples/mnist.blood) | [NumPy](./benchmarks/mnist/bench_pytorch_numpy.py) | [PyTorch](./benchmarks/mnist/bench_pytorch_numpy.py) | [Rust `candle`](./benchmarks/candle/src/bin/mnist.rs) |
 | :--- | ---: | ---: | ---: | ---: |
-| [**BloodSpark**](./examples/mnist.blood) | **5.21 s** | **1,041 ms** | **1.00x** | 97.26% |
-| [NumPy](./benchmarks/mnist/bench_pytorch_numpy.py) (OpenBLAS, handwritten backward) | 5.40 s | 1,080 ms | 1.04x | 97.46% |
-| [PyTorch](./benchmarks/mnist/bench_pytorch_numpy.py) (MKL) | 6.89 s | 1,379 ms | 1.32x | 97.70% |
-| [Rust `candle`](./benchmarks/candle/src/bin/mnist.rs) (`gemm`) | 8.70 s | 1,741 ms | 1.67x | 97.36% |
+| **5-epoch time** | **5.21 s** | 5.40 s | 6.89 s | 8.70 s |
+| **Time / epoch** | **1,041 ms** | 1,080 ms | 1,379 ms | 1,741 ms |
+| **Relative time** | **1.00x** | 1.04x | 1.32x | 1.67x |
+| **Test accuracy** | 97.26% | 97.46% | 97.70% | 97.36% |
 
-<sub>`784 -> 128 -> 10` ReLU MLP, cross-entropy, AdamW, `batch_size = 64`, strict IEEE-754 on `x86_64` Linux.</sub>
+<sub>`784 -> 128 -> 10` ReLU MLP, cross-entropy, AdamW, `batch_size = 64`, strict IEEE-754 on `x86_64` Linux. NumPy uses OpenBLAS (handwritten backward); PyTorch uses MKL; `candle` uses `gemm`.</sub>
 
 This is one workload, and BloodSpark is not fastest everywhere — see [`benchmarks/`](./benchmarks/README.md) for operator micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`) and [`docs/roadmap.md`](./docs/roadmap.md) for remaining kernel gaps.
 
