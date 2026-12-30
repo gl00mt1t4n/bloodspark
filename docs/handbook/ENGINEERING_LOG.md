@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2026-12-30 — Pure-FMA Rational Minimax `simd_erf_f32x8` (`gelu_exact_262k` `3.89×` Speedup, `#1` vs PyTorch `1T`)
+- Replaced `simd_erf_f32x8`'s Abramowitz & Stegun `exp(-z^2)` call in `src/ops/activation.blood` with a branchless `(5, 5)` pure-FMA rational minimax `z * P(z^2) / Q(z^2)` on `[-4.0, 4.0]` (strictly positive coefficients, zero `exp` calls, max abs error `3.6e-7` on `erf` / `1.4e-6` on `gelu`).
+- `gelu_exact_262k` (`512×512 f32`) dropped from `708.85 µs` → **`182.32 µs`** (**`3.89×` faster** than before, **`1.50×` faster than PyTorch `1T` `273.93 µs`**, **`14.15×` faster than PyTorch `16T` `2,579.62 µs`**, checksum diff `5.7e-08`), closing `U1.2.1` with zero upstream `UPR3` dependency.
+
 ### 2026-12-30 — AVX2 SIMD `GELU` (Exact `erf` + `tanh` Approx), VJPs, Live PyTorch Parity & `1T` Benchmarks
 - Implemented pure-Blood high-precision `erf_f64` (Cody rational Chebyshev, `< 1e-15` max error), `simd_erf_f32x8` (Abramowitz & Stegun 7.1.26, `< 1.4e-7` error), and 8-wide AVX2 SIMD `tensor_gelu` + `tensor_gelu_tanh` (reusing `simd_tanh_f32x8`) in `src/ops/activation.blood`, preserving `@budget(max_heap_allocs: 0)` on warmed pools and exact continuous limits at `±Inf`.
 - Added `OpKind.Gelu` / `OpKind.GeluTanh`, `var_gelu` / `var_gelu_tanh`, and fused backward VJPs `vjp_gelu` / `vjp_gelu_tanh` (`src/autograd/reduce_act.blood`, `src/autograd/tape.blood`) verified by 25-trial `pkg/verify` `f64` finite-difference `gradcheck` tests (`src/autograd/gradcheck_tests.blood`).

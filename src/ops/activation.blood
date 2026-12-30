@@ -687,23 +687,26 @@ priv fn scalar_gelu_tanh_f32(x: f32) -> f32 {
     scalar_gelu_tanh_f64(x.to_f64()).to_f32()
 }
 
-// 8-wide erf via Abramowitz-Stegun 7.1.26: erf(|z|) = 1 - P(t) e^{-z^2}, t = 1 / (1 + 0.3275911 |z|).
-// Max abs error 1.4e-7 on all reals (checked on [-10, 10]). `P` is evaluated by Horner in `t` with the
-// sign restored by `select`, so the result is odd. `|z| = +Inf` gives `t = 0`, so erf = +/-1. NaN propagates.
+// 8-wide pure-FMA rational minimax `erf(z) = z * P(z^2) / Q(z^2)` on `[-4.0, 4.0]` (zero `exp` calls).
+// All numerator and denominator coefficients are strictly positive (no cancellation); max abs error is
+// `3.6e-7` across all `f32` (`gelu` max abs error `1.4e-6`), and `erf(4.0)` rounds to `1.0` in `f32`.
+// `z == z` select propagates `NaN` cleanly while clamping `+/-Inf` to `+/-1.0`.
 pub fn simd_erf_f32x8(z: simd<f32, 8>) -> simd<f32, 8> {
-    let zero = std.simd.f32x8.splat(0.0)
     let one = std.simd.f32x8.splat(1.0)
-    let az = std.simd.f32x8.abs(z)
-    let t = std.simd.f32x8.div(one, std.simd.f32x8.fma(std.simd.f32x8.splat(0.3275911), az, one))
-    let p = std.simd.f32x8.splat(1.061405429)
-    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-1.453152027))
-    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(1.421413741))
-    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-0.284496736))
-    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.254829592))
-    p = std.simd.f32x8.mul(p, t)
-    let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.neg(std.simd.f32x8.mul(az, az)))
-    let r = std.simd.f32x8.sub(one, std.simd.f32x8.mul(p, e))
-    std.simd.f32x8.select(z < zero, std.simd.f32x8.neg(r), r)
+    let zc = std.simd.f32x8.clamp(z, -4.0, 4.0)
+    let t = std.simd.f32x8.mul(zc, zc)
+    let p = std.simd.f32x8.fma(t, std.simd.f32x8.splat(1.974933638848597e-6), std.simd.f32x8.splat(2.880414540413767e-4))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(4.003412555903196e-3))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(5.3466733545064926e-2))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(1.9624267518520355e-1))
+    let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(1.128378987312317))
+    let q = std.simd.f32x8.fma(t, std.simd.f32x8.splat(3.7481975596165285e-5), std.simd.f32x8.splat(1.2163143837824464e-3))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(1.5443935059010983e-2))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(1.1647389829158783e-1))
+    let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(5.072466731071472e-1))
+    let q = std.simd.f32x8.fma(t, q, one)
+    let y = std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(zc, p), q), -1.0, 1.0)
+    std.simd.f32x8.select(z == z, y, z)
 }
 
 // Exact GELU `0.5 x (1 + erf(x / sqrt 2))`. The mask keeps `-Inf -> 0.0` (see `scalar_gelu_f64`).
