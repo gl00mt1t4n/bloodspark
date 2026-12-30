@@ -76,6 +76,8 @@ pub enum OpKind {
     HuberLossMean
     SmoothL1LossElem
     SmoothL1LossMean
+    // Fused normalization layers
+    RmsNorm
 }
 
 @derive(Eq, Show)
@@ -1185,6 +1187,22 @@ pub fn tape_backward_into(
                             tape.nodes[idx].axis2,
                         )?
                         accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .RmsNorm => {
+                    let grads = bloodspark.nn.vjp_rmsnorm(
+                        mut pool,
+                        tape.nodes[idx].saved0,
+                        tape.nodes[idx].saved1,
+                        dout,
+                        tape.nodes[idx].scalar_f64,
+                        bloodspark.nn.RmsNormGradMask { need_dx: in0_rg, need_dw: in1_rg },
+                    )?
+                    if in0_rg {
+                        accumulate_grad(mut pool, mut store, in0, grads.dx)?
+                    }
+                    if in1_rg {
+                        accumulate_grad(mut pool, mut store, in1, grads.dw)?
                     }
                 },
             }

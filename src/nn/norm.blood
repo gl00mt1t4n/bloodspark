@@ -1,0 +1,789 @@
+namespace bloodspark.nn
+
+// ---------------------------------------------------------------------------
+// Neural Network Layers — Fused AVX2 SIMD Normalization (`RmsNorm`, f32 + f64)
+//
+// Blood-native design choices:
+//   - Fused 2-pass L1-resident AVX2 SIMD forward (`f32x8` / `f64x4`) with
+//     `f64` reduction/reciprocal precision and <= 8 live YMM registers (zero
+//     register spills, 1 output tensor allocated in `StoragePool`).
+//   - Fused 2-pass L1-resident AVX2 SIMD backward (`vjp_rmsnorm`) computing
+//     `dx` and `dw` simultaneously with zero intermediate tensors.
+//   - Preserves `@budget(max_heap_allocs: 0)` on warmed `StoragePool`, `Tape`,
+//     and `GradStore` via `pool_mark` / `pool_reset`.
+//   - Zero host capabilities (`needs {}`): deterministic init (`weight = 1.0`).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidNormDim {
+    pub normalized_dim: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidNormEps {
+    pub eps: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidNormShape {
+    pub input_rank: u64
+    pub last_dim: u64
+    pub expected_dim: u64
+}
+
+priv fn validate_eps(eps: f64) fails { InvalidNormEps } {
+    if !(eps >= 0.0) || eps == std.f64.INFINITY {
+        fail InvalidNormEps { eps }
+    }
+}
+
+priv fn norm_sentinel_tensor(dtype: bloodspark.storage.DType) -> bloodspark.tensor.Tensor {
+    let layout = bloodspark.layout.Layout {
+        rank: 1,
+        offset: 0,
+        numel: 0,
+        shape: [0; 8],
+        strides: [1, 0, 0, 0, 0, 0, 0, 0],
+        contiguous: true,
+    }
+    bloodspark.tensor.Tensor {
+        id: bloodspark.storage.StorageId { index: 0, gen: 0 },
+        dtype,
+        layout,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused AVX2 SIMD Kernels: RMSNorm Forward (f32 / f64)
+// ---------------------------------------------------------------------------
+
+priv fn cpu_rmsnorm_fwd_f32(
+    mut slab: [f32],
+    x_off: u64,
+    w_off: u64,
+    y_off: u64,
+    rows: u64,
+    d: u64,
+    eps: f64,
+    has_weight: bool,
+) {
+    let d_f64 = d.to_f64()
+    let r: u64 = 0
+    while r < rows {
+        let rx = x_off + r * d
+        let ry = y_off + r * d
+
+        // Pass 1: 2x-unrolled AVX2 FMA sum of squares (4 live YMM regs)
+        let acc0 = std.simd.f32x8.splat(0.0)
+        let acc1 = std.simd.f32x8.splat(0.0)
+        let j: u64 = 0
+        while j + 16 <= d {
+            let v0 = std.simd.f32x8.load_slice(slab, rx + j)
+            let v1 = std.simd.f32x8.load_slice(slab, rx + j + 8)
+            acc0 = std.simd.f32x8.fma(v0, v0, acc0)
+            acc1 = std.simd.f32x8.fma(v1, v1, acc1)
+            j += 16
+        }
+        while j + 8 <= d {
+            let v0 = std.simd.f32x8.load_slice(slab, rx + j)
+            acc0 = std.simd.f32x8.fma(v0, v0, acc0)
+            j += 8
+        }
+        let sum_sq: f64 = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1)).to_f64()
+        while j < d {
+            let xv = slab[rx + j].to_f64()
+            sum_sq += xv * xv
+            j += 1
+        }
+
+        let inv_rms: f32 = (1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)).to_f32()
+        let v_inv = std.simd.f32x8.splat(inv_rms)
+
+        // Pass 2: L1-hot normalize + affine scale
+        let k: u64 = 0
+        if has_weight {
+            while k + 16 <= d {
+                let x0 = std.simd.f32x8.load_slice(slab, rx + k)
+                let x1 = std.simd.f32x8.load_slice(slab, rx + k + 8)
+                let w0 = std.simd.f32x8.load_slice(slab, w_off + k)
+                let w1 = std.simd.f32x8.load_slice(slab, w_off + k + 8)
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.mul(std.simd.f32x8.mul(x0, v_inv), w0),
+                    mut slab,
+                    ry + k,
+                )
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.mul(std.simd.f32x8.mul(x1, v_inv), w1),
+                    mut slab,
+                    ry + k + 8,
+                )
+                k += 16
+            }
+            while k + 8 <= d {
+                let x0 = std.simd.f32x8.load_slice(slab, rx + k)
+                let w0 = std.simd.f32x8.load_slice(slab, w_off + k)
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.mul(std.simd.f32x8.mul(x0, v_inv), w0),
+                    mut slab,
+                    ry + k,
+                )
+                k += 8
+            }
+            while k < d {
+                slab[ry + k] = (slab[rx + k] * inv_rms) * slab[w_off + k]
+                k += 1
+            }
+        } else {
+            while k + 16 <= d {
+                let x0 = std.simd.f32x8.load_slice(slab, rx + k)
+                let x1 = std.simd.f32x8.load_slice(slab, rx + k + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(x0, v_inv), mut slab, ry + k)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(x1, v_inv), mut slab, ry + k + 8)
+                k += 16
+            }
+            while k + 8 <= d {
+                let x0 = std.simd.f32x8.load_slice(slab, rx + k)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(x0, v_inv), mut slab, ry + k)
+                k += 8
+            }
+            while k < d {
+                slab[ry + k] = slab[rx + k] * inv_rms
+                k += 1
+            }
+        }
+        r += 1
+    }
+}
+
+priv fn cpu_rmsnorm_fwd_f64(
+    mut slab: [f64],
+    x_off: u64,
+    w_off: u64,
+    y_off: u64,
+    rows: u64,
+    d: u64,
+    eps: f64,
+    has_weight: bool,
+) {
+    let d_f64 = d.to_f64()
+    let r: u64 = 0
+    while r < rows {
+        let rx = x_off + r * d
+        let ry = y_off + r * d
+
+        let acc0 = std.simd.f64x4.splat(0.0)
+        let acc1 = std.simd.f64x4.splat(0.0)
+        let j: u64 = 0
+        while j + 8 <= d {
+            let v0 = std.simd.f64x4.load_slice(slab, rx + j)
+            let v1 = std.simd.f64x4.load_slice(slab, rx + j + 4)
+            acc0 = std.simd.f64x4.fma(v0, v0, acc0)
+            acc1 = std.simd.f64x4.fma(v1, v1, acc1)
+            j += 8
+        }
+        while j + 4 <= d {
+            let v0 = std.simd.f64x4.load_slice(slab, rx + j)
+            acc0 = std.simd.f64x4.fma(v0, v0, acc0)
+            j += 4
+        }
+        let sum_sq: f64 = std.simd.f64x4.reduce_add(std.simd.f64x4.add(acc0, acc1))
+        while j < d {
+            let xv = slab[rx + j]
+            sum_sq += xv * xv
+            j += 1
+        }
+
+        let inv_rms: f64 = 1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)
+        let v_inv = std.simd.f64x4.splat(inv_rms)
+
+        let k: u64 = 0
+        if has_weight {
+            while k + 8 <= d {
+                let x0 = std.simd.f64x4.load_slice(slab, rx + k)
+                let x1 = std.simd.f64x4.load_slice(slab, rx + k + 4)
+                let w0 = std.simd.f64x4.load_slice(slab, w_off + k)
+                let w1 = std.simd.f64x4.load_slice(slab, w_off + k + 4)
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.mul(std.simd.f64x4.mul(x0, v_inv), w0),
+                    mut slab,
+                    ry + k,
+                )
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.mul(std.simd.f64x4.mul(x1, v_inv), w1),
+                    mut slab,
+                    ry + k + 4,
+                )
+                k += 8
+            }
+            while k + 4 <= d {
+                let x0 = std.simd.f64x4.load_slice(slab, rx + k)
+                let w0 = std.simd.f64x4.load_slice(slab, w_off + k)
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.mul(std.simd.f64x4.mul(x0, v_inv), w0),
+                    mut slab,
+                    ry + k,
+                )
+                k += 4
+            }
+            while k < d {
+                slab[ry + k] = (slab[rx + k] * inv_rms) * slab[w_off + k]
+                k += 1
+            }
+        } else {
+            while k + 8 <= d {
+                let x0 = std.simd.f64x4.load_slice(slab, rx + k)
+                let x1 = std.simd.f64x4.load_slice(slab, rx + k + 4)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(x0, v_inv), mut slab, ry + k)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(x1, v_inv), mut slab, ry + k + 4)
+                k += 8
+            }
+            while k + 4 <= d {
+                let x0 = std.simd.f64x4.load_slice(slab, rx + k)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(x0, v_inv), mut slab, ry + k)
+                k += 4
+            }
+            while k < d {
+                slab[ry + k] = slab[rx + k] * inv_rms
+                k += 1
+            }
+        }
+        r += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused AVX2 SIMD Kernels: RMSNorm Backward (f32 / f64)
+// ---------------------------------------------------------------------------
+
+priv fn cpu_rmsnorm_bwd_f32(
+    mut slab: [f32],
+    x_off: u64,
+    w_off: u64,
+    dy_off: u64,
+    dx_off: u64,
+    dw_off: u64,
+    rows: u64,
+    d: u64,
+    eps: f64,
+    has_weight: bool,
+    need_dx: bool,
+    need_dw: bool,
+) {
+    let d_f64 = d.to_f64()
+    let r: u64 = 0
+    while r < rows {
+        let rx = x_off + r * d
+        let rdy = dy_off + r * d
+        let rdx = dx_off + r * d
+
+        // Pass 1: fused sum(x^2) + dot(dy * w, x)
+        let acc_sq = std.simd.f32x8.splat(0.0)
+        let acc_dot = std.simd.f32x8.splat(0.0)
+        let j: u64 = 0
+        if has_weight {
+            while j + 8 <= d {
+                let vx = std.simd.f32x8.load_slice(slab, rx + j)
+                let vdy = std.simd.f32x8.load_slice(slab, rdy + j)
+                let vw = std.simd.f32x8.load_slice(slab, w_off + j)
+                acc_sq = std.simd.f32x8.fma(vx, vx, acc_sq)
+                acc_dot = std.simd.f32x8.fma(std.simd.f32x8.mul(vdy, vw), vx, acc_dot)
+                j += 8
+            }
+        } else {
+            while j + 8 <= d {
+                let vx = std.simd.f32x8.load_slice(slab, rx + j)
+                let vdy = std.simd.f32x8.load_slice(slab, rdy + j)
+                acc_sq = std.simd.f32x8.fma(vx, vx, acc_sq)
+                acc_dot = std.simd.f32x8.fma(vdy, vx, acc_dot)
+                j += 8
+            }
+        }
+        let sum_sq: f64 = std.simd.f32x8.reduce_add(acc_sq).to_f64()
+        let dot: f64 = std.simd.f32x8.reduce_add(acc_dot).to_f64()
+        while j < d {
+            let xv = slab[rx + j].to_f64()
+            let dyv = slab[rdy + j].to_f64()
+            let uv = if has_weight { dyv * slab[w_off + j].to_f64() } else { dyv }
+            sum_sq += xv * xv
+            dot += uv * xv
+            j += 1
+        }
+
+        let inv_rms_f64 = 1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)
+        let c_f64 = (inv_rms_f64 * inv_rms_f64 / d_f64) * dot
+        let inv_rms: f32 = inv_rms_f64.to_f32()
+        let neg_c: f32 = (-c_f64).to_f32()
+        let v_inv = std.simd.f32x8.splat(inv_rms)
+        let v_neg_c = std.simd.f32x8.splat(neg_c)
+
+        // Pass 2: L1-hot write dx and/or accumulate dw
+        let k: u64 = 0
+        while k + 8 <= d {
+            let vx = std.simd.f32x8.load_slice(slab, rx + k)
+            let vdy = std.simd.f32x8.load_slice(slab, rdy + k)
+            if need_dx {
+                let vu = if has_weight {
+                    std.simd.f32x8.mul(vdy, std.simd.f32x8.load_slice(slab, w_off + k))
+                } else {
+                    vdy
+                }
+                let vdx = std.simd.f32x8.mul(std.simd.f32x8.fma(v_neg_c, vx, vu), v_inv)
+                std.simd.f32x8.store_slice(vdx, mut slab, rdx + k)
+            }
+            if need_dw {
+                let vdw = std.simd.f32x8.load_slice(slab, dw_off + k)
+                let vdw_new = std.simd.f32x8.fma(std.simd.f32x8.mul(vdy, v_inv), vx, vdw)
+                std.simd.f32x8.store_slice(vdw_new, mut slab, dw_off + k)
+            }
+            k += 8
+        }
+        while k < d {
+            let xv = slab[rx + k]
+            let dyv = slab[rdy + k]
+            if need_dx {
+                let uv = if has_weight { dyv * slab[w_off + k] } else { dyv }
+                slab[rdx + k] = (uv + neg_c * xv) * inv_rms
+            }
+            if need_dw {
+                slab[dw_off + k] = slab[dw_off + k] + (dyv * inv_rms) * xv
+            }
+            k += 1
+        }
+        r += 1
+    }
+}
+
+priv fn cpu_rmsnorm_bwd_f64(
+    mut slab: [f64],
+    x_off: u64,
+    w_off: u64,
+    dy_off: u64,
+    dx_off: u64,
+    dw_off: u64,
+    rows: u64,
+    d: u64,
+    eps: f64,
+    has_weight: bool,
+    need_dx: bool,
+    need_dw: bool,
+) {
+    let d_f64 = d.to_f64()
+    let r: u64 = 0
+    while r < rows {
+        let rx = x_off + r * d
+        let rdy = dy_off + r * d
+        let rdx = dx_off + r * d
+
+        let acc_sq = std.simd.f64x4.splat(0.0)
+        let acc_dot = std.simd.f64x4.splat(0.0)
+        let j: u64 = 0
+        if has_weight {
+            while j + 4 <= d {
+                let vx = std.simd.f64x4.load_slice(slab, rx + j)
+                let vdy = std.simd.f64x4.load_slice(slab, rdy + j)
+                let vw = std.simd.f64x4.load_slice(slab, w_off + j)
+                acc_sq = std.simd.f64x4.fma(vx, vx, acc_sq)
+                acc_dot = std.simd.f64x4.fma(std.simd.f64x4.mul(vdy, vw), vx, acc_dot)
+                j += 4
+            }
+        } else {
+            while j + 4 <= d {
+                let vx = std.simd.f64x4.load_slice(slab, rx + j)
+                let vdy = std.simd.f64x4.load_slice(slab, rdy + j)
+                acc_sq = std.simd.f64x4.fma(vx, vx, acc_sq)
+                acc_dot = std.simd.f64x4.fma(vdy, vx, acc_dot)
+                j += 4
+            }
+        }
+        let sum_sq: f64 = std.simd.f64x4.reduce_add(acc_sq)
+        let dot: f64 = std.simd.f64x4.reduce_add(acc_dot)
+        while j < d {
+            let xv = slab[rx + j]
+            let dyv = slab[rdy + j]
+            let uv = if has_weight { dyv * slab[w_off + j] } else { dyv }
+            sum_sq += xv * xv
+            dot += uv * xv
+            j += 1
+        }
+
+        let inv_rms = 1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)
+        let neg_c = -((inv_rms * inv_rms / d_f64) * dot)
+        let v_inv = std.simd.f64x4.splat(inv_rms)
+        let v_neg_c = std.simd.f64x4.splat(neg_c)
+
+        let k: u64 = 0
+        while k + 4 <= d {
+            let vx = std.simd.f64x4.load_slice(slab, rx + k)
+            let vdy = std.simd.f64x4.load_slice(slab, rdy + k)
+            if need_dx {
+                let vu = if has_weight {
+                    std.simd.f64x4.mul(vdy, std.simd.f64x4.load_slice(slab, w_off + k))
+                } else {
+                    vdy
+                }
+                let vdx = std.simd.f64x4.mul(std.simd.f64x4.fma(v_neg_c, vx, vu), v_inv)
+                std.simd.f64x4.store_slice(vdx, mut slab, rdx + k)
+            }
+            if need_dw {
+                let vdw = std.simd.f64x4.load_slice(slab, dw_off + k)
+                let vdw_new = std.simd.f64x4.fma(std.simd.f64x4.mul(vdy, v_inv), vx, vdw)
+                std.simd.f64x4.store_slice(vdw_new, mut slab, dw_off + k)
+            }
+            k += 4
+        }
+        while k < d {
+            let xv = slab[rx + k]
+            let dyv = slab[rdy + k]
+            if need_dx {
+                let uv = if has_weight { dyv * slab[w_off + k] } else { dyv }
+                slab[rdx + k] = (uv + neg_c * xv) * inv_rms
+            }
+            if need_dw {
+                slab[dw_off + k] = slab[dw_off + k] + (dyv * inv_rms) * xv
+            }
+            k += 1
+        }
+        r += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RMSNorm Public Layer & Autograd API
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RmsNorm {
+    pub weight: bloodspark.tensor.Tensor
+    pub normalized_dim: u64
+    pub eps: f64
+    pub has_weight: bool
+}
+
+@derive(Eq, Show)
+pub struct RmsNormVars {
+    pub w: bloodspark.autograd.Var
+    pub normalized_dim: u64
+    pub eps: f64
+    pub has_weight: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct RmsNormGradMask {
+    pub need_dx: bool
+    pub need_dw: bool
+}
+
+@derive(Eq, Show)
+pub struct RmsNormGrads {
+    pub dx: bloodspark.tensor.Tensor
+    pub dw: bloodspark.tensor.Tensor
+}
+
+pub fn rmsnorm_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> RmsNorm fails {
+    InvalidNormDim,
+    InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    if normalized_dim == 0 {
+        fail InvalidNormDim { normalized_dim }
+    }
+    validate_eps(eps)?
+    let weight = bloodspark.tensor.tensor_ones_f32(mut pool, [normalized_dim])?
+    RmsNorm {
+        weight,
+        normalized_dim,
+        eps,
+        has_weight: true,
+    }
+}
+
+pub fn rmsnorm_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> RmsNorm fails {
+    InvalidNormDim,
+    InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    if normalized_dim == 0 {
+        fail InvalidNormDim { normalized_dim }
+    }
+    validate_eps(eps)?
+    let weight = bloodspark.tensor.tensor_ones_f64(mut pool, [normalized_dim])?
+    RmsNorm {
+        weight,
+        normalized_dim,
+        eps,
+        has_weight: true,
+    }
+}
+
+pub fn rmsnorm_from_weight(
+    weight: bloodspark.tensor.Tensor,
+    eps: f64,
+) -> RmsNorm fails {
+    InvalidNormDim,
+    InvalidNormEps,
+    InvalidNormShape,
+} {
+    validate_eps(eps)?
+    let d = if weight.layout.rank >= 1 { weight.layout.shape[0] } else { 0 }
+    if weight.layout.rank != 1 {
+        fail InvalidNormShape {
+            input_rank: weight.layout.rank,
+            last_dim: d,
+            expected_dim: 0,
+        }
+    }
+    if d == 0 {
+        fail InvalidNormDim { normalized_dim: 0 }
+    }
+    RmsNorm {
+        weight: bloodspark.tensor.tensor_clone(weight),
+        normalized_dim: d,
+        eps,
+        has_weight: true,
+    }
+}
+
+pub fn rmsnorm_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: RmsNorm,
+) -> RmsNormVars {
+    let w = if layer.has_weight {
+        bloodspark.autograd.tape_param(mut tape, layer.weight)
+    } else {
+        bloodspark.autograd.tape_const(mut tape, layer.weight)
+    }
+    RmsNormVars {
+        w,
+        normalized_dim: layer.normalized_dim,
+        eps: layer.eps,
+        has_weight: layer.has_weight,
+    }
+}
+
+priv fn rmsnorm_exec(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    w: bloodspark.tensor.Tensor,
+    normalized_dim: u64,
+    eps: f64,
+    has_weight: bool,
+) -> bloodspark.tensor.Tensor fails {
+    InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let rank = x.layout.rank
+    if rank == 0 {
+        fail InvalidNormShape {
+            input_rank: 0,
+            last_dim: 0,
+            expected_dim: normalized_dim,
+        }
+    }
+    let last_dim = x.layout.shape[rank - 1]
+    if last_dim != normalized_dim {
+        fail InvalidNormShape {
+            input_rank: rank,
+            last_dim,
+            expected_dim: normalized_dim,
+        }
+    }
+    if has_weight && x.dtype != w.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: x.dtype, got: w.dtype }
+    }
+
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let wc = if has_weight {
+        bloodspark.tensor.tensor_contiguous(mut pool, w)?
+    } else {
+        norm_sentinel_tensor(xc.dtype)
+    }
+
+    let out_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    let numel = out_layout.numel
+    let rows = if normalized_dim > 0 { numel / normalized_dim } else { 0 }
+
+    match xc.dtype {
+        .F32 => {
+            let xm = bloodspark.storage.pool_resolve_f32(pool, xc.id)?
+            let x_off = xm.base + xc.layout.offset
+            let w_off: u64 = if has_weight {
+                let wm = bloodspark.storage.pool_resolve_f32(pool, wc.id)?
+                wm.base + wc.layout.offset
+            } else {
+                0
+            }
+            let y_span = bloodspark.storage.pool_alloc_f32(mut pool, numel)
+            if rows > 0 {
+                cpu_rmsnorm_fwd_f32(mut pool.f32_slab, x_off, w_off, y_span.base, rows, normalized_dim, eps, has_weight)
+            }
+            bloodspark.tensor.Tensor { id: y_span.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let xm = bloodspark.storage.pool_resolve_f64(pool, xc.id)?
+            let x_off = xm.base + xc.layout.offset
+            let w_off: u64 = if has_weight {
+                let wm = bloodspark.storage.pool_resolve_f64(pool, wc.id)?
+                wm.base + wc.layout.offset
+            } else {
+                0
+            }
+            let y_span = bloodspark.storage.pool_alloc_f64(mut pool, numel)
+            if rows > 0 {
+                cpu_rmsnorm_fwd_f64(mut pool.f64_slab, x_off, w_off, y_span.base, rows, normalized_dim, eps, has_weight)
+            }
+            bloodspark.tensor.Tensor { id: y_span.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+pub fn rmsnorm_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: RmsNorm,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    rmsnorm_exec(mut pool, x, layer.weight, layer.normalized_dim, layer.eps, layer.has_weight)?
+}
+
+pub fn rmsnorm_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    rv: RmsNormVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = rmsnorm_exec(mut pool, x.tensor, rv.w.tensor, rv.normalized_dim, rv.eps, rv.has_weight)?
+    bloodspark.autograd.tape_push_binary_scalar(mut tape, .RmsNorm, x, rv.w, out, rv.eps)
+}
+
+pub fn vjp_rmsnorm(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    w: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    eps: f64,
+    mask: RmsNormGradMask,
+) -> RmsNormGrads fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let need_dx = mask.need_dx
+    let has_weight = w.id.gen != 0
+    let do_dw = mask.need_dw && has_weight
+    let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
+    let dyc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    let wc = if has_weight {
+        bloodspark.tensor.tensor_contiguous(mut pool, w)?
+    } else {
+        norm_sentinel_tensor(xc.dtype)
+    }
+
+    let d = xc.layout.shape[xc.layout.rank - 1]
+    let numel = xc.layout.numel
+    let rows = if d > 0 { numel / d } else { 0 }
+
+    let dx_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
+    let dw_layout = if do_dw {
+        bloodspark.layout.layout_from_shape_arr(wc.layout.rank, wc.layout.shape)
+    } else {
+        norm_sentinel_tensor(xc.dtype).layout
+    }
+
+    match xc.dtype {
+        .F32 => {
+            let xm = bloodspark.storage.pool_resolve_f32(pool, xc.id)?
+            let dym = bloodspark.storage.pool_resolve_f32(pool, dyc.id)?
+            let x_off = xm.base + xc.layout.offset
+            let dy_off = dym.base + dyc.layout.offset
+            let w_off: u64 = if has_weight {
+                let wm = bloodspark.storage.pool_resolve_f32(pool, wc.id)?
+                wm.base + wc.layout.offset
+            } else {
+                0
+            }
+            let dx_t = if need_dx {
+                let sp = bloodspark.storage.pool_alloc_f32(mut pool, numel)
+                bloodspark.tensor.Tensor { id: sp.id, dtype: .F32, layout: dx_layout }
+            } else {
+                norm_sentinel_tensor(.F32)
+            }
+            let dw_t = if do_dw {
+                let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, d, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F32, layout: dw_layout }
+            } else {
+                norm_sentinel_tensor(.F32)
+            }
+            let dx_off: u64 = if need_dx {
+                let m = bloodspark.storage.pool_resolve_f32(pool, dx_t.id)?
+                m.base
+            } else {
+                0
+            }
+            let dw_off: u64 = if do_dw {
+                let m = bloodspark.storage.pool_resolve_f32(pool, dw_t.id)?
+                m.base
+            } else {
+                0
+            }
+            if rows > 0 && (need_dx || do_dw) {
+                cpu_rmsnorm_bwd_f32(mut pool.f32_slab, x_off, w_off, dy_off, dx_off, dw_off, rows, d, eps, has_weight, need_dx, do_dw)
+            }
+            RmsNormGrads { dx: dx_t, dw: dw_t }
+        },
+        .F64 => {
+            let xm = bloodspark.storage.pool_resolve_f64(pool, xc.id)?
+            let dym = bloodspark.storage.pool_resolve_f64(pool, dyc.id)?
+            let x_off = xm.base + xc.layout.offset
+            let dy_off = dym.base + dyc.layout.offset
+            let w_off: u64 = if has_weight {
+                let wm = bloodspark.storage.pool_resolve_f64(pool, wc.id)?
+                wm.base + wc.layout.offset
+            } else {
+                0
+            }
+            let dx_t = if need_dx {
+                let sp = bloodspark.storage.pool_alloc_f64(mut pool, numel)
+                bloodspark.tensor.Tensor { id: sp.id, dtype: .F64, layout: dx_layout }
+            } else {
+                norm_sentinel_tensor(.F64)
+            }
+            let dw_t = if do_dw {
+                let id = bloodspark.storage.pool_alloc_fill_f64(mut pool, d, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F64, layout: dw_layout }
+            } else {
+                norm_sentinel_tensor(.F64)
+            }
+            let dx_off: u64 = if need_dx {
+                let m = bloodspark.storage.pool_resolve_f64(pool, dx_t.id)?
+                m.base
+            } else {
+                0
+            }
+            let dw_off: u64 = if do_dw {
+                let m = bloodspark.storage.pool_resolve_f64(pool, dw_t.id)?
+                m.base
+            } else {
+                0
+            }
+            if rows > 0 && (need_dx || do_dw) {
+                cpu_rmsnorm_bwd_f64(mut pool.f64_slab, x_off, w_off, dy_off, dx_off, dw_off, rows, d, eps, has_weight, need_dx, do_dw)
+            }
+            RmsNormGrads { dx: dx_t, dw: dw_t }
+        },
+    }
+}

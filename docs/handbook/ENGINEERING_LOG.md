@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — Fused AVX2 SIMD `RMSNorm` (Forward + VJP)
+- Added `src/nn/norm.blood` and `src/nn/norm_tests.blood` implementing 2-pass L1-resident AVX2 SIMD `RMSNorm` forward (`f32x8` / `f64x4`, `2x`-unrolled `fma`, `f64` variance accumulation) and fused 2-pass VJP (`vjp_rmsnorm`) computing `dx` and `dw` simultaneously with zero intermediate tensors, wired into `src/autograd/tape.blood` (`.RmsNorm`).
+- Added `benchmarks/blood/transformer_ops.blood`; `1T` strict IEEE-754 benchmarks beat PyTorch `1T` on both shapes (`rmsnorm_64x64x128`: `459.35 µs` vs PyTorch `713.27 µs`, `1.55x`; `rmsnorm_512x512`: `125.72 µs` vs PyTorch `306.56 µs`, `2.44x`, max checksum diff `<= 8.7e-10`).
+- Verified `f64` central finite-difference `gradcheck` on both `x` and `weight` (SIMD + scalar tail), `@budget(max_heap_allocs: 0)` steady-state forward + backward loop, typed error paths (`InvalidNormDim`, `InvalidNormEps`, `InvalidNormShape`), and refreshed `tests/invariants/api.golden` (`492 pub fns`).
+
 ### 2026-12-30 — Live PyTorch Backward Parity Harness (168 cases) & VJP `NaN`/Tie Fixes
 - Extended `scripts/parity/diff_pytorch.py` and `scripts/parity/runner.blood` with live PyTorch `.backward()` parity across all 24 differentiable core ops (`168` backward cases using deterministic weighted-sum loss, bringing the CI parity gate to `736` total cases).
 - Fixed 4 real VJP divergences vs. PyTorch (`12 FAIL -> 0 FAIL`): `vjp_abs` `sign(NaN) = 0.0` (`src/autograd/tape.blood`), `vjp_relu` `NaN` passthrough via `!(x <= 0.0)`, `vjp_max` `NaN` winner routing, and `vjp_max_axis` first-winner tie & `NaN` routing (`src/autograd/reduce_act.blood`).
