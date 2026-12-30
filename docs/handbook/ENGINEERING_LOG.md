@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — `AdamW` Per-Param No-Decay Mask, Norm Optim/Checkpoint Helpers & Root `lib.blood` Exports
+- Added per-parameter `decay_mask: Vec<bool>` and `adamw_add_param_no_decay` to `AdamW` (`src/nn/optim.blood`) so normalization scales, biases, and embeddings skip decoupled weight decay while preserving `@budget(max_heap_allocs: 0)`.
+- Added `adamw_add_rmsnorm`, `adamw_add_layernorm` (auto-registering with `no_decay`), `sgd_add_rmsnorm`, `sgd_add_layernorm`, and `BSPK` checkpoint helpers `checkpoint_add_rmsnorm`, `checkpoint_get_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_get_layernorm` (`src/io/checkpoint.blood`).
+- Exported all 21 new `RMSNorm`, `LayerNorm`, optimizer, and checkpoint functions on the flat root `bloodspark.*` API (`lib.blood`), registered them in `tests/invariants/manifest.blood`, added root-API and no-decay verification tests in `tests/api/public_surface_tests.blood`, refreshed `tests/invariants/api.golden` (`530 pub fns`), and synced `docs/COVERAGE.md` (`189` root `pub fn`s, `check_coverage.py` 3/3 green).
+
 ### 2026-12-30 — Fused AVX2 SIMD `LayerNorm` (Forward + VJP) & Lightweight 3-Input Tape Edge
 - Added fused 2-pass L1-hot AVX2 SIMD `LayerNorm` forward (`f32x8` `4x`-unrolled Pass 1 + centered Pass 2, `f64x4`) with cold-path `f64` centered-variance guard (catastrophic cancellation & extreme finite `f32` overflow/underflow) and fused VJP (`vjp_layernorm`) computing `dx`, `dw`, and `db` simultaneously with zero intermediate tensors in `src/nn/norm.blood`.
 - Added lightweight `+16B` `in2`/`has_in2`/`in2_rg` fields (without `saved2`) and `tape_push_ternary_scalar` / `.LayerNorm` dispatch in `src/autograd/tape.blood`.

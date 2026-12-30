@@ -841,6 +841,33 @@ pub fn sgd_add_linear(
     }
 }
 
+pub fn sgd_add_rmsnorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    layer: bloodspark.nn.RmsNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if layer.has_weight {
+        sgd_add_param(mut pool, mut opt, layer.weight)?
+    }
+}
+
+pub fn sgd_add_layernorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    layer: bloodspark.nn.LayerNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if layer.has_affine {
+        sgd_add_param(mut pool, mut opt, layer.weight)?
+        sgd_add_param(mut pool, mut opt, layer.bias)?
+    }
+}
+
 pub fn sgd_bind_param_with_state(
     mut opt: Sgd,
     param: bloodspark.tensor.Tensor,
@@ -902,6 +929,7 @@ pub fn sgd_step_tape(
 pub struct AdamW {
     pub params: Vec<bloodspark.tensor.Tensor>
     pub states: Vec<AdamWParamState>
+    pub decay_mask: Vec<bool>
     pub cfg: AdamWConfig
 }
 
@@ -913,6 +941,7 @@ pub fn adamw_with_capacity(cfg: AdamWConfig, cap: u64) -> AdamW {
     AdamW {
         params: Vec.with_capacity<bloodspark.tensor.Tensor>(cap),
         states: Vec.with_capacity<AdamWParamState>(cap),
+        decay_mask: Vec.with_capacity<bool>(cap),
         cfg,
     }
 }
@@ -931,6 +960,24 @@ pub fn adamw_add_param(
     let st = adamw_param_state_new(mut pool, param)?
     opt.params.push(bloodspark.tensor.tensor_clone(param))
     opt.states.push(move st)
+    opt.decay_mask.push(true)
+}
+
+pub fn adamw_add_param_no_decay(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if !param.layout.contiguous {
+        fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
+    }
+    let st = adamw_param_state_new(mut pool, param)?
+    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.states.push(move st)
+    opt.decay_mask.push(false)
 }
 
 pub fn adamw_add_linear(
@@ -944,6 +991,33 @@ pub fn adamw_add_linear(
     adamw_add_param(mut pool, mut opt, layer.weight)?
     if layer.has_bias {
         adamw_add_param(mut pool, mut opt, layer.bias)?
+    }
+}
+
+pub fn adamw_add_rmsnorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    layer: bloodspark.nn.RmsNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if layer.has_weight {
+        adamw_add_param_no_decay(mut pool, mut opt, layer.weight)?
+    }
+}
+
+pub fn adamw_add_layernorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    layer: bloodspark.nn.LayerNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    if layer.has_affine {
+        adamw_add_param_no_decay(mut pool, mut opt, layer.weight)?
+        adamw_add_param_no_decay(mut pool, mut opt, layer.bias)?
     }
 }
 
@@ -979,6 +1053,7 @@ pub fn adamw_bind_param_with_state(
     }
     opt.params.push(bloodspark.tensor.tensor_clone(param))
     opt.states.push(move state)
+    opt.decay_mask.push(true)
 }
 
 pub fn adamw_step_tape(
@@ -1005,7 +1080,18 @@ pub fn adamw_step_tape(
                     v: bloodspark.tensor.tensor_clone(opt.states[i].v),
                     step: opt.states[i].step,
                 }
-                adamw_step_param(mut pool, p, g, mut st, opt.cfg)?
+                let step_cfg = if opt.decay_mask[i] {
+                    opt.cfg
+                } else {
+                    AdamWConfig {
+                        lr: opt.cfg.lr,
+                        beta1: opt.cfg.beta1,
+                        beta2: opt.cfg.beta2,
+                        eps: opt.cfg.eps,
+                        weight_decay: 0.0,
+                    }
+                }
+                adamw_step_param(mut pool, p, g, mut st, step_cfg)?
                 opt.states[i].step = st.step
                 stepped += 1
             }

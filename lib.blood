@@ -1341,6 +1341,146 @@ pub fn cross_entropy_indices(
 }
 
 // ---------------------------------------------------------------------------
+// Normalization Layers (`RMSNorm` & `LayerNorm`)
+// ---------------------------------------------------------------------------
+
+pub fn rmsnorm_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> bloodspark.nn.RmsNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.nn.rmsnorm_init_f32(mut pool, normalized_dim, eps)?
+}
+
+pub fn rmsnorm_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> bloodspark.nn.RmsNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.nn.rmsnorm_init_f64(mut pool, normalized_dim, eps)?
+}
+
+pub fn rmsnorm_from_weight(
+    weight: bloodspark.tensor.Tensor,
+    eps: f64,
+) -> bloodspark.nn.RmsNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+} {
+    bloodspark.nn.rmsnorm_from_weight(weight, eps)?
+}
+
+pub fn rmsnorm_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: bloodspark.nn.RmsNorm,
+) -> bloodspark.nn.RmsNormVars {
+    bloodspark.nn.rmsnorm_bind(mut tape, layer)
+}
+
+pub fn rmsnorm_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: bloodspark.nn.RmsNorm,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.rmsnorm_eval(mut pool, layer, x)?
+}
+
+pub fn rmsnorm_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    rv: bloodspark.nn.RmsNormVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.rmsnorm_forward(mut pool, mut tape, rv, x)?
+}
+
+pub fn layernorm_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> bloodspark.nn.LayerNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.nn.layernorm_init_f32(mut pool, normalized_dim, eps)?
+}
+
+pub fn layernorm_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    normalized_dim: u64,
+    eps: f64,
+) -> bloodspark.nn.LayerNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.nn.layernorm_init_f64(mut pool, normalized_dim, eps)?
+}
+
+pub fn layernorm_from_params(
+    weight: bloodspark.tensor.Tensor,
+    bias: bloodspark.tensor.Tensor,
+    eps: f64,
+) -> bloodspark.nn.LayerNorm fails {
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.layernorm_from_params(weight, bias, eps)?
+}
+
+pub fn layernorm_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: bloodspark.nn.LayerNorm,
+) -> bloodspark.nn.LayerNormVars {
+    bloodspark.nn.layernorm_bind(mut tape, layer)
+}
+
+pub fn layernorm_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: bloodspark.nn.LayerNorm,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.layernorm_eval(mut pool, layer, x)?
+}
+
+pub fn layernorm_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    lv: bloodspark.nn.LayerNormVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.layernorm_forward(mut pool, mut tape, lv, x)?
+}
+
+// ---------------------------------------------------------------------------
 // Optimizers
 // ---------------------------------------------------------------------------
 
@@ -1376,6 +1516,28 @@ pub fn sgd_add_linear(
     bloodspark.layout.NonContiguousView,
 } {
     bloodspark.optim.sgd_add_linear(mut pool, mut opt, layer)?
+}
+
+pub fn sgd_add_rmsnorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.Sgd,
+    layer: bloodspark.nn.RmsNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.sgd_add_rmsnorm(mut pool, mut opt, layer)?
+}
+
+pub fn sgd_add_layernorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.Sgd,
+    layer: bloodspark.nn.LayerNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.sgd_add_layernorm(mut pool, mut opt, layer)?
 }
 
 pub fn sgd_step_tape(
@@ -1415,6 +1577,17 @@ pub fn adamw_add_param(
     bloodspark.optim.adamw_add_param(mut pool, mut opt, param)?
 }
 
+pub fn adamw_add_param_no_decay(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    param: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_param_no_decay(mut pool, mut opt, param)?
+}
+
 pub fn adamw_add_linear(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: bloodspark.optim.AdamW,
@@ -1424,6 +1597,28 @@ pub fn adamw_add_linear(
     bloodspark.layout.NonContiguousView,
 } {
     bloodspark.optim.adamw_add_linear(mut pool, mut opt, layer)?
+}
+
+pub fn adamw_add_rmsnorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.RmsNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_rmsnorm(mut pool, mut opt, layer)?
+}
+
+pub fn adamw_add_layernorm(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.LayerNorm,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_layernorm(mut pool, mut opt, layer)?
 }
 
 pub fn adamw_step_tape(
@@ -1458,6 +1653,41 @@ pub fn checkpoint_add_meta_u64(mut ckpt: bloodspark.io.Checkpoint, key: str, val
 
 pub fn checkpoint_add_linear(mut ckpt: bloodspark.io.Checkpoint, prefix: str, layer: bloodspark.nn.Linear) {
     bloodspark.io.checkpoint_add_linear(mut ckpt, prefix, layer)
+}
+
+pub fn checkpoint_add_rmsnorm(mut ckpt: bloodspark.io.Checkpoint, prefix: str, layer: bloodspark.nn.RmsNorm) {
+    bloodspark.io.checkpoint_add_rmsnorm(mut ckpt, prefix, layer)
+}
+
+pub fn checkpoint_add_layernorm(mut ckpt: bloodspark.io.Checkpoint, prefix: str, layer: bloodspark.nn.LayerNorm) {
+    bloodspark.io.checkpoint_add_layernorm(mut ckpt, prefix, layer)
+}
+
+pub fn checkpoint_get_rmsnorm(
+    ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+    eps: f64,
+) -> bloodspark.nn.RmsNorm fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+} {
+    bloodspark.io.checkpoint_get_rmsnorm(ckpt, prefix, eps)?
+}
+
+pub fn checkpoint_get_layernorm(
+    ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+    eps: f64,
+) -> bloodspark.nn.LayerNorm fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.io.checkpoint_get_layernorm(ckpt, prefix, eps)?
 }
 
 pub fn checkpoint_add_adamw(mut ckpt: bloodspark.io.Checkpoint, prefix: str, opt: bloodspark.optim.AdamW) {

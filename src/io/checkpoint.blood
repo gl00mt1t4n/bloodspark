@@ -150,6 +150,27 @@ pub fn checkpoint_add_linear(
     }
 }
 
+pub fn checkpoint_add_rmsnorm(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    layer: bloodspark.nn.RmsNorm,
+) {
+    if layer.has_weight {
+        ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: bloodspark.tensor.tensor_clone(layer.weight) })
+    }
+}
+
+pub fn checkpoint_add_layernorm(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    layer: bloodspark.nn.LayerNorm,
+) {
+    if layer.has_affine {
+        ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: bloodspark.tensor.tensor_clone(layer.weight) })
+        ckpt.tensors.push(NamedTensor { name: "$prefix.bias", tensor: bloodspark.tensor.tensor_clone(layer.bias) })
+    }
+}
+
 pub fn checkpoint_add_adamw_state(
     mut ckpt: Checkpoint,
     prefix: str,
@@ -229,6 +250,36 @@ pub fn checkpoint_get_linear(
         fail InvalidLinearCheckpoint { prefix: prefix.clone() }
     }
     bloodspark.nn.Linear { weight, bias, in_features, out_features, has_bias: true }
+}
+
+pub fn checkpoint_get_rmsnorm(
+    ckpt: Checkpoint,
+    prefix: str,
+    eps: f64,
+) -> bloodspark.nn.RmsNorm fails {
+    MissingTensor,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+} {
+    let weight = checkpoint_get_tensor(ckpt, "$prefix.weight")?
+    bloodspark.nn.rmsnorm_from_weight(weight, eps)?
+}
+
+pub fn checkpoint_get_layernorm(
+    ckpt: Checkpoint,
+    prefix: str,
+    eps: f64,
+) -> bloodspark.nn.LayerNorm fails {
+    MissingTensor,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let weight = checkpoint_get_tensor(ckpt, "$prefix.weight")?
+    let bias = checkpoint_get_tensor(ckpt, "$prefix.bias")?
+    bloodspark.nn.layernorm_from_params(weight, bias, eps)?
 }
 
 pub fn checkpoint_get_adamw_state(
