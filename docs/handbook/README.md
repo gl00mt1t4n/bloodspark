@@ -22,7 +22,7 @@ Start here to navigate the BloodSpark repository, understand its architecture an
 | `examples/` | Standalone runnable pure-Blood programs (`regression`, `mnist`) | [`../../examples/README.md`](../../examples/README.md) |
 | `benchmarks/` | Reproducible `1T` & end-to-end benchmarks (Blood, C, Rust, `candle`, NumPy, PyTorch) | [`../../benchmarks/README.md`](../../benchmarks/README.md) |
 | `scripts/` | Release gate (`verify_release.sh`), API golden check, PyTorch coverage check (`check_coverage.py`), live PyTorch differential harness | [`../../scripts/verify_release.sh`](../../scripts/verify_release.sh) |
-| `docs/` | Engineering Handbook (`handbook/`), Architecture Decision Records (`adr/`), PyTorch coverage ledger ([`COVERAGE.md`](../COVERAGE.md)), roadmap | [`../COVERAGE.md`](../COVERAGE.md) |
+| `docs/` | User docs ([`README.md`](../README.md), [`getting-started.md`](../getting-started.md), [`api-reference.md`](../api-reference.md)), Engineering Handbook (`handbook/`), ADRs (`adr/`), PyTorch coverage ledger ([`COVERAGE.md`](../COVERAGE.md)), roadmap | [`../README.md`](../README.md) |
 | `.github/` | CI/release workflows, `CODEOWNERS`, issue & PR templates | [`../../.github/CODEOWNERS`](../../.github/CODEOWNERS) |
 
 ## Architecture Decision Records (`docs/adr/`)
@@ -35,14 +35,15 @@ Index: [`../adr/README.md`](../adr/README.md)
 | [`0002`](../adr/0002-pure-blood-zero-ffi-runtime.md) | Pure Blood, zero-FFI runtime with explicit capabilities | Accepted |
 | [`0003`](../adr/0003-strict-typed-errors-over-silent-nan.md) | IEEE-754 `NaN` propagation with strict typed errors on invalid reductions | Accepted |
 | [`0004`](../adr/0004-flat-root-api-and-manifest-enforcement.md) | Flat `bloodspark.*` root API with manifest and golden-file enforcement | Accepted |
+| [`0005`](../adr/0005-epoch-guarded-storage-marks-and-tape-vars.md) | Epoch-guarded `StorageMark` and `Var` handles | Accepted |
 
 ## Registries, Manifests & Golden Files
 
 | File | Enforced By | What It Tracks |
 | :--- | :--- | :--- |
 | [`tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) | `blood test` (`api_manifest_tests.blood`) | Every `pub fn` in `lib.blood`, its category, test file wiring, tier, and `diff` (`var_<name>`) symmetry |
-| [`tests/invariants/api.golden`](../../tests/invariants/api.golden) | `scripts/check_api_golden.py` & `verify_release.sh` `[5/6]` | Normalized signatures of all `pub fn`s across `lib.blood` and non-test `src/**/*.blood` |
-| [`package.blood`](../../package.blood) & [`package.lock`](../../package.lock) | `blood pkg` / `blood check` | Package version (`0.1.0`) and `test_deps` (`verify`) |
+| [`tests/invariants/api.golden`](../../tests/invariants/api.golden) | `scripts/check_api_golden.py` & `verify_release.sh` `[5/7]` | Normalized signatures of all `pub fn`s across `lib.blood` and non-test `src/**/*.blood` |
+| [`package.blood`](../../package.blood) & [`package.lock`](../../package.lock) | `blood pkg` / `blood check` | Package version (`0.1.2`) and `test_deps` (`verify`) |
 | [`workspace.blood`](../../workspace.blood) | `blood` workspace commands | Workspace members (`.`, `benchmarks/blood`, `benchmarks/neural_shaders`, `examples`, `scripts/parity`) |
 | [`.github/CODEOWNERS`](../../.github/CODEOWNERS) | GitHub PR review routing | Ownership of public API, invariants, governance, CI, ADRs, and handbook |
 | [`CHANGELOG.md`](../../CHANGELOG.md) | Maintainer release checklist | User-facing release history (pre-`1.0` SemVer) |
@@ -56,10 +57,10 @@ blood check && blood lint && blood test
 # Release-mode test suite
 blood test --release
 
-# Full 6-step deterministic release gate (required before every PR)
+# Full 7-step deterministic release gate (required before every PR)
 ./scripts/verify_release.sh
 # Optional flags: --with-bench (also runs mlp_step micro-benchmark),
-# --skip-hygiene (skips step [6/6] for pre-untrack local runs)
+# --skip-hygiene (skips step [7/7] for pre-untrack local runs)
 
 # Verify or regenerate the public API golden snapshot
 python3 scripts/check_api_golden.py

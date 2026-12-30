@@ -8,12 +8,25 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
+> [!WARNING]
+> **Work in progress (pre-`1.0`).** BloodSpark is early, experimental software under active development. Public APIs, internal kernels, and binary checkpoint formats may change between minor versions. **Do not use BloodSpark in production applications.**
+
 A tensor, autograd, and neural network library written in [Blood](https://github.com/anomalyco/blood), with no Python, C, or external BLAS dependencies.
 
 - **Arena memory.** Tensors allocate from a flat `StoragePool`. Model weights persist below a mark while per-step activations and gradients reset in `O(1)`, enabling `@budget(max_heap_allocs: 0)` training steps.
 - **Strided N-D tensors.** Unified `shape` / `strides` / `offset` layout (`f32` and `f64`) with zero-copy `transpose`, `permute`, `slice`, `view`, `unsqueeze`, `squeeze`, and `broadcast_to`.
 - **Reverse-mode autograd & SIMD.** Pre-allocated Wengert tape and gradient store backed by `std.simd` AVX2 kernels (`6x16` FMA matrix multiplication with L1 panel packing, 8-wide `exp` / `softmax`, and fused cross-entropy and MSE).
 - **Explicit capabilities.** Tensor math and autograd take no host permissions. Weight initialization requests `std.sys.Random` (replaceable with deterministic `SeededRandom`), and SHA-256 `BSPK` checkpoints request `std.sys.Fs`.
+
+## Status & What's In Progress
+
+BloodSpark is currently at **`v0.1.2`** (pre-`1.0`):
+
+- **Working today:** Single-threaded CPU (`f32` / `f64`) N-D tensors, reverse-mode autograd, `Linear`, fused losses (`mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_indices`), `Sgd` & `AdamW`, deterministic `SeededRandom`, and SHA-256 `BSPK` checkpoints.
+- **In progress (`v0.2` — Attention & Transformers):** Fused AVX2 `RMSNorm` and `LayerNorm` kernels have landed under `src/nn/`; `GELU`, `Embedding`, causal masking, `MultiHeadAttention`, `TransformerBlock`, ViT/Tiny-GPT examples, multi-core CPU dispatch, and `safetensors` I/O are actively being built.
+- **Not yet supported:** `Conv2d` / CNN layers, GPU backends, and low-precision or integer tensor dtypes (`f16`, `bf16`, `int64`, `bool`).
+
+For an exact, CI-verified breakdown of every op and missing PyTorch option, see [`docs/COVERAGE.md`](./docs/COVERAGE.md) and [`docs/roadmap.md`](./docs/roadmap.md).
 
 ## Get started
 
@@ -32,6 +45,15 @@ git clone https://github.com/gl00mt1t4n/bloodspark.git
 cd bloodspark
 ./scripts/verify_release.sh
 ```
+
+## Documentation
+
+- [**Documentation Hub**](./docs/README.md) — overview of all user and contributor guides
+- [**Getting Started**](./docs/getting-started.md) — `StoragePool` arena model, views, autograd `Tape`, capabilities, and common errors
+- [**API Reference**](./docs/api-reference.md) — task-grouped quick reference for `bloodspark.*`
+- [**PyTorch Coverage Ledger**](./docs/COVERAGE.md) — exact `SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED` parity matrix
+- [**Roadmap & Limitations**](./docs/roadmap.md) — remaining kernel gaps and planned milestones
+- [**Engineering Handbook**](./docs/handbook/README.md) & [**ADRs**](./docs/adr/README.md) — architecture, change playbook, governance, and design decisions
 
 ## Example
 
@@ -99,14 +121,9 @@ NumPy runs a handwritten backward pass over OpenBLAS (`1T`); PyTorch uses MKL (`
 - [`tests/`](./tests/) — PyTorch/NumPy numerical parity, `pkg/verify` finite-difference gradient checks, and integration suites
 - [`benchmarks/`](./benchmarks/README.md) — reproducible benchmarks across Blood, C, Rust, `candle`, NumPy, and PyTorch
 - [`scripts/`](./scripts/) — `verify_release.sh` release gate and `parity/` live PyTorch differential harness
-- [`docs/handbook/README.md`](./docs/handbook/README.md) — Engineering Handbook (architecture, change playbook, governance, engineering log)
-- [`docs/adr/README.md`](./docs/adr/README.md) — Architecture Decision Records (`0001`–`0005`)
-- [`docs/COVERAGE.md`](./docs/COVERAGE.md) — CI-enforced PyTorch surface & parity ledger (`SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED` + exact missing kwargs)
-- [`docs/roadmap.md`](./docs/roadmap.md) — current boundaries, remaining kernel gaps, and planned milestones
+- [`docs/`](./docs/README.md) — user guides, API reference, PyTorch coverage ledger, Engineering Handbook, ADRs, and roadmap
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`AGENTS.md`](./AGENTS.md) & [`SOURCERY.md`](./SOURCERY.md) — contributor workflow, coding-agent rules, and automated review guide
 
-## Status & License
-
-`v0.1.0` covers single-threaded CPU (`f32` / `f64`) dense tensor operations and MLPs. It does not yet include `Conv2d`, normalization or attention layers, `f16` / `bf16`, multi-threaded execution, or GPU backends; see [`docs/roadmap.md`](./docs/roadmap.md).
+## License
 
 Licensed under [MIT](./LICENSE).
