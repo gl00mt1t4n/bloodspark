@@ -67,7 +67,7 @@ All eager ops take `mut pool: StoragePool` (except `argmax` / `argmax_axis*`, wh
 | **`Sgd` Optimizer** | `sgd_default(lr)`, `sgd_new`, `sgd_with_capacity`, `sgd_add_param`, `sgd_add_linear`, `sgd_step_tape` |
 | **`AdamW` Optimizer** | `adamw_default(lr)`, `adamw_new`, `adamw_with_capacity`, `adamw_add_param`, `adamw_add_linear`, `adamw_step_tape` |
 
-*(Note: `RMSNorm` and `LayerNorm` kernels are currently being built under `src/nn/norm.blood` as part of `v0.2` and will be exposed in `lib.blood` once the normalization gate completes.)*
+*(Note: `RMSNorm` and `LayerNorm` — along with `adamw_add_param_no_decay`, norm optimizer helpers, and norm checkpoint helpers — are now exported in [`lib.blood`](../lib.blood) on `main` for the upcoming `v0.2` release.)*
 
 ---
 
