@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/gl00mt1t4n/bloodspark.svg)](https://bloodpkg.org/pkg/gl00mt1t4n/bloodspark/)
+
 <p align="center">
   <img src="./docs/assets/banner.png" alt="BloodSpark — 0 heap allocs / step · AVX2 SIMD · pure Blood" width="100%" />
 </p>
