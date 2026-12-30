@@ -227,3 +227,84 @@ test "public bloodspark.* pool_dtype, pool_len, sgd_with_capacity, and adamw_wit
     bloodspark.adamw_add_param(mut pool, mut adamw, t64)?
     assert adamw.params.len() == 1
 }
+
+test "public bloodspark.* RMSNorm, LayerNorm, AdamW no-decay, Sgd norm, and checkpoint helpers" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let grads = bloodspark.grad_store_new()
+
+    // 1. RMSNorm root API (f32 + f64 + from_weight + eval + forward)
+    let rn32 = bloodspark.rmsnorm_init_f32(mut pool, 4, 1e-5)?
+    let rn64 = bloodspark.rmsnorm_init_f64(mut pool, 4, 1e-5)?
+    let rn_custom = bloodspark.rmsnorm_from_weight(rn64.weight, 1e-5)?
+    let x32 = bloodspark.from_slice_f32(mut pool, [2, 4], [1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5])?
+    let x64 = bloodspark.from_slice_f64(mut pool, [1, 4], [1.0, 2.0, 3.0, 4.0])?
+    let y_rn_ev = bloodspark.rmsnorm_eval(mut pool, rn_custom, x64)?
+    assert y_rn_ev.layout.numel == 4
+
+    // 2. LayerNorm root API (f32 + f64 + from_params + eval + forward)
+    let ln32 = bloodspark.layernorm_init_f32(mut pool, 4, 1e-5)?
+    let ln64 = bloodspark.layernorm_init_f64(mut pool, 4, 1e-5)?
+    let ln_custom = bloodspark.layernorm_from_params(ln64.weight, ln64.bias, 1e-5)?
+    let y_ln_ev = bloodspark.layernorm_eval(mut pool, ln_custom, x64)?
+    assert y_ln_ev.layout.numel == 4
+
+    // 3. AdamW per-param no-decay verification: zero gradient on both decay & no-decay params
+    //    decay param shrinks by (1 - lr * wd), no-decay param stays bit-identical!
+    let p_decay = bloodspark.ones_f64(mut pool, [4])?
+    let p_nodecay = bloodspark.ones_f64(mut pool, [4])?
+    let cfg = bloodspark.optim.AdamWConfig { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.5 }
+    let opt = bloodspark.adamw_new(cfg)
+    bloodspark.adamw_add_param(mut pool, mut opt, p_decay)?
+    bloodspark.adamw_add_param_no_decay(mut pool, mut opt, p_nodecay)?
+    bloodspark.adamw_add_rmsnorm(mut pool, mut opt, rn32)?
+    bloodspark.adamw_add_layernorm(mut pool, mut opt, ln32)?
+    assert opt.decay_mask[0]
+    assert !opt.decay_mask[1]
+    assert !opt.decay_mask[2]
+    assert !opt.decay_mask[3]
+    assert !opt.decay_mask[4]
+
+    // Step with zero-grad path on p_decay & p_nodecay (multiply by 0.0 -> grad == 0.0)
+    bloodspark.tape_reset(mut tape)
+    let vd = bloodspark.tape_param(mut tape, p_decay)
+    let vnd = bloodspark.tape_param(mut tape, p_nodecay)
+    let z = bloodspark.zeros_f64(mut pool, [4])?
+    let vz = bloodspark.tape_const(mut tape, z)
+    let s0 = bloodspark.var_add(mut pool, mut tape, vd, vnd)?
+    let m0 = bloodspark.var_mul(mut pool, mut tape, s0, vz)?
+    let l0 = bloodspark.var_sum(mut pool, mut tape, m0)?
+    bloodspark.tape_backward_into(mut pool, tape, l0, mut grads)?
+    let stepped = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 2
+    let pd_after = bloodspark.data_f64(pool, p_decay)?
+    let pnd_after = bloodspark.data_f64(pool, p_nodecay)?
+    // With lr=0.1, wd=0.5, grad=0: decay param becomes 1.0 * (1 - 0.05) = 0.95; no-decay stays 1.0
+    assert std.f64.abs(pd_after[0] - 0.95) < 1e-12
+    assert std.f64.abs(pnd_after[0] - 1.0) < 1e-12
+
+    // 4. Forward + backward + Sgd norm registration
+    let sgd = bloodspark.sgd_new(bloodspark.sgd_default(0.01))
+    bloodspark.sgd_add_rmsnorm(mut pool, mut sgd, rn32)?
+    bloodspark.sgd_add_layernorm(mut pool, mut sgd, ln32)?
+    bloodspark.tape_reset(mut tape)
+    let rv = bloodspark.rmsnorm_bind(mut tape, rn32)
+    let lv = bloodspark.layernorm_bind(mut tape, ln32)
+    let xv = bloodspark.tape_const(mut tape, x32)
+    let h = bloodspark.rmsnorm_forward(mut pool, mut tape, rv, xv)?
+    let out = bloodspark.layernorm_forward(mut pool, mut tape, lv, h)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, out)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    assert bloodspark.sgd_step_tape(mut pool, mut sgd, tape, grads)? == 3
+
+    // 5. BSPK checkpoint round-trip for RMSNorm and LayerNorm
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_rmsnorm(mut ckpt, "rn", rn32)
+    bloodspark.checkpoint_add_layernorm(mut ckpt, "ln", ln32)
+    let raw = bloodspark.encode_checkpoint(pool, ckpt)?
+    let dec = bloodspark.decode_checkpoint(mut pool, raw)?
+    let rn_restored = bloodspark.checkpoint_get_rmsnorm(dec, "rn", 1e-5)?
+    let ln_restored = bloodspark.checkpoint_get_layernorm(dec, "ln", 1e-5)?
+    assert rn_restored.normalized_dim == 4
+    assert ln_restored.normalized_dim == 4
+}
