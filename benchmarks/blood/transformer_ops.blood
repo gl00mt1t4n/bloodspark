@@ -1,0 +1,105 @@
+namespace bloodspark_bench.transformer_ops
+
+// ---------------------------------------------------------------------------
+// Transformer Op Benchmarks (BloodSpark, 1T strict IEEE-754)
+// Matches `benchmarks/python/transformer_ops.py` shapes, inputs & checksums.
+// ---------------------------------------------------------------------------
+
+priv fn median_ns(mut samples: Vec<u64>) -> u64 {
+    std.slice.sort_u64(mut samples)
+    samples[samples.len() / 2]
+}
+
+priv fn checksum_slice(s: [f32]) -> f64 {
+    if s.len() == 0 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        acc += s[i].to_f64() * (((i % 17) + 1).to_f64())
+        i += 1
+    }
+    acc / s.len().to_f64()
+}
+
+priv fn make_f32(len: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(len)
+    let i: u64 = 0
+    while i < len {
+        v.push((((i * 31 + 7) % 1024).to_f32() - 512.0) * 0.001)
+        i += 1
+    }
+    v
+}
+
+priv fn emit_row(op: str, shape: str, us: f64, cs: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out(
+        "{\"op\":\"${op}\",\"shape\":\"${shape}\",\"blood_us\":${us},\"blood_checksum\":${cs}}\n"
+    )?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.layout.NonContiguousView,
+    std.sys.IoError,
+} {
+    let pool = bloodspark.storage.pool_with_capacity(64, 2 * 1024 * 1024, 1024)
+
+    // 1. rmsnorm_64x64x128
+    let x1_data = make_f32(64 * 64 * 128)
+    let x1 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [64, 64, 128], x1_data.view_of())?
+    let rn1 = bloodspark.nn.rmsnorm_init_f32(mut pool, 128, 1e-5)?
+    let mark1 = bloodspark.storage.pool_mark(pool)
+    let y1 = bloodspark.nn.rmsnorm_eval(mut pool, rn1, x1)?
+    let cs1 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool, y1)?)
+    bloodspark.storage.pool_reset(mut pool, mark1)
+
+    let samples1 = Vec.with_capacity<u64>(11)
+    let s1: u64 = 0
+    while s1 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.nn.rmsnorm_eval(mut pool, rn1, x1)?
+            bloodspark.storage.pool_reset(mut pool, mark1)
+            inner += 1
+        }
+        samples1.push(std.sys.Clock.now() - t0)
+        s1 += 1
+    }
+    let us1 = median_ns(mut samples1).to_f64() / 20000.0
+    emit_row("rmsnorm_64x64x128", "64x64x128 f32", us1, cs1)?
+
+    // 2. rmsnorm_512x512
+    let pool2 = bloodspark.storage.pool_with_capacity(64, 2 * 1024 * 1024, 1024)
+    let x2_data = make_f32(512 * 512)
+    let x2 = bloodspark.tensor.tensor_from_slice_f32(mut pool2, [512, 512], x2_data.view_of())?
+    let rn2 = bloodspark.nn.rmsnorm_init_f32(mut pool2, 512, 1e-5)?
+    let mark2 = bloodspark.storage.pool_mark(pool2)
+    let y2 = bloodspark.nn.rmsnorm_eval(mut pool2, rn2, x2)?
+    let cs2 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool2, y2)?)
+    bloodspark.storage.pool_reset(mut pool2, mark2)
+
+    let samples2 = Vec.with_capacity<u64>(11)
+    let s2: u64 = 0
+    while s2 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.nn.rmsnorm_eval(mut pool2, rn2, x2)?
+            bloodspark.storage.pool_reset(mut pool2, mark2)
+            inner += 1
+        }
+        samples2.push(std.sys.Clock.now() - t0)
+        s2 += 1
+    }
+    let us2 = median_ns(mut samples2).to_f64() / 20000.0
+    emit_row("rmsnorm_512x512", "512x512 f32", us2, cs2)?
+}

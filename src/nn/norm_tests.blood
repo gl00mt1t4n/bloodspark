@@ -1,0 +1,200 @@
+namespace bloodspark.nn
+
+priv fn norm_abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn norm_abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+test "RmsNorm forward and eval match exact hand-computed values (f32 and f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(32)
+
+    // 2-number example: x = [2.0, 6.0], eps = 1e-5
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 2], [2.0, 6.0])?
+    let w64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [1.5, 0.5])?
+    let layer64 = rmsnorm_from_weight(w64, 1e-5)?
+
+    let rv64 = rmsnorm_bind(mut tape, layer64)
+    let xv64 = bloodspark.autograd.tape_param(mut tape, x64)
+    let yv64 = rmsnorm_forward(mut pool, mut tape, rv64, xv64)?
+    let ye64 = rmsnorm_eval(mut pool, layer64, x64)?
+
+    let rms_exp = std.f64.sqrt((4.0 + 36.0) / 2.0 + 1e-5)
+    let exp0 = (2.0 / rms_exp) * 1.5
+    let exp1 = (6.0 / rms_exp) * 0.5
+
+    let d_fwd = bloodspark.tensor.tensor_data_f64(pool, yv64.tensor)?
+    let d_eval = bloodspark.tensor.tensor_data_f64(pool, ye64)?
+    assert norm_abs_diff_f64(d_fwd[0], exp0) < 1e-12
+    assert norm_abs_diff_f64(d_fwd[1], exp1) < 1e-12
+    assert norm_abs_diff_f64(d_eval[0], exp0) < 1e-12
+    assert norm_abs_diff_f64(d_eval[1], exp1) < 1e-12
+
+    // f32 SIMD path (D = 19 exercises 16-wide + tail)
+    let x32_data: Vec<f32> = Vec.with_capacity<f32>(38)
+    let idx: u64 = 0
+    while idx < 38 {
+        x32_data.push((((idx * 13 + 5) % 23).to_f32() - 11.0) * 0.25)
+        idx += 1
+    }
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 19], x32_data.view_of())?
+    let layer32 = rmsnorm_init_f32(mut pool, 19, 1e-5)?
+    bloodspark.autograd.tape_reset(mut tape)
+    let rv32 = rmsnorm_bind(mut tape, layer32)
+    let xv32 = bloodspark.autograd.tape_param(mut tape, x32)
+    let yv32 = rmsnorm_forward(mut pool, mut tape, rv32, xv32)?
+    let ye32 = rmsnorm_eval(mut pool, layer32, x32)?
+
+    let f32_fwd = bloodspark.tensor.tensor_data_f32(pool, yv32.tensor)?
+    let f32_eval = bloodspark.tensor.tensor_data_f32(pool, ye32)?
+    let sum_sq0: f64 = 0.0
+    let k: u64 = 0
+    while k < 19 {
+        let v = x32_data[k].to_f64()
+        sum_sq0 += v * v
+        k += 1
+    }
+    let inv0 = (1.0 / std.f64.sqrt(sum_sq0 / 19.0 + 1e-5)).to_f32()
+    let i: u64 = 0
+    while i < 38 {
+        assert norm_abs_diff_f32(f32_fwd[i], f32_eval[i]) < 1e-7
+        if i < 19 {
+            assert norm_abs_diff_f32(f32_fwd[i], x32_data[i] * inv0) < 1e-6
+        }
+        i += 1
+    }
+}
+
+test "RmsNorm f64 central finite-difference gradcheck for x and weight (SIMD + tail)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 64, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // Shape [2, 5] exercises f64x4 SIMD loop + scalar tail
+    let x_data = [0.7f64, -1.2, 0.4, -0.5, 1.8, -0.3, 1.1, 0.2, -0.9, 1.4]
+    let w_data = [1.2f64, 0.7, -0.9, 0.5, 1.6]
+    let coeff_data = [0.3f64, -0.7, 1.1, 0.5, -0.2, 0.8, -0.4, 0.9, 0.6, -1.0]
+
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5], w_data)?
+    let coeff_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 5], coeff_data)?
+    let layer = rmsnorm_from_weight(w_t, 1e-5)?
+
+    let rep_x = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 5], x_data, cfg) { mut p, mut t, xv =>
+        let rv = rmsnorm_bind(mut t, layer)
+        let y = rmsnorm_forward(mut p, mut t, rv, xv)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let weighted = bloodspark.autograd.var_mul(mut p, mut t, y, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, weighted)?
+    }?
+    assert rep_x.passed
+
+    let x_fixed = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 5], x_data)?
+    let rep_w = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [5], w_data, cfg) { mut p, mut t, wv =>
+        let rv = RmsNormVars { w: bloodspark.autograd.var_clone(wv), normalized_dim: 5, eps: 1e-5, has_weight: true }
+        let xv = bloodspark.autograd.tape_const(mut t, x_fixed)
+        let y = rmsnorm_forward(mut p, mut t, rv, xv)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let weighted = bloodspark.autograd.var_mul(mut p, mut t, y, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, weighted)?
+    }?
+    assert rep_w.passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rmsnorm_step_zero_alloc(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    layer: RmsNorm,
+    x: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.tensor.NonScalarTensor,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.RankOverflow,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let rv = rmsnorm_bind(mut tape, layer)
+    let xv = bloodspark.autograd.tape_param(mut tape, x)
+    let y = rmsnorm_forward(mut pool, mut tape, rv, xv)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let val = bloodspark.tensor.tensor_item_f32(pool, loss.tensor)?
+    bloodspark.storage.pool_reset(mut pool, mark)
+    val
+}
+
+test "RmsNorm steady-state forward+backward runs with 0 heap allocations" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 256)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+
+    let x = bloodspark.tensor.tensor_full_f32(mut pool, [4, 16], 1.5)?
+    let layer = rmsnorm_init_f32(mut pool, 16, 1e-5)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warmup once
+    let _ = rmsnorm_step_zero_alloc(mut pool, mut tape, mut grads, layer, x, mark)?
+
+    // Steady-state iterations verified under @budget(max_heap_allocs: 0)
+    let step: u64 = 0
+    while step < 5 {
+        let v = rmsnorm_step_zero_alloc(mut pool, mut tape, mut grads, layer, x, mark)?
+        assert v > 0.0
+        step += 1
+    }
+}
+
+test "RmsNorm rejects invalid dim, eps, and mismatched input shapes" {
+    let pool = bloodspark.storage.pool_with_capacity(32, 128, 128)
+    let tape = bloodspark.autograd.tape_with_capacity(16)
+
+    let bad_dim = try {
+        let _ = rmsnorm_init_f32(mut pool, 0, 1e-5)?
+        false
+    } catch {
+        InvalidNormDim { normalized_dim } => normalized_dim == 0
+        InvalidNormEps { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert bad_dim
+
+    let bad_eps = try {
+        let _ = rmsnorm_init_f64(mut pool, 4, -1e-5)?
+        false
+    } catch {
+        InvalidNormEps { eps } => eps < 0.0
+        InvalidNormDim { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert bad_eps
+
+    let layer = rmsnorm_init_f32(mut pool, 4, 1e-5)?
+    let bad_x = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 5])?
+    let bad_shape = try {
+        let rv = rmsnorm_bind(mut tape, layer)
+        let xv = bloodspark.autograd.tape_const(mut tape, bad_x)
+        let _ = rmsnorm_forward(mut pool, mut tape, rv, xv)?
+        false
+    } catch {
+        InvalidNormShape { input_rank, last_dim, expected_dim } =>
+            input_rank == 2 && last_dim == 5 && expected_dim == 4
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_shape
+}
