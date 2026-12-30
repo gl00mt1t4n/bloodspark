@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2026-12-30 — Fused AVX2 SIMD `LayerNorm` (Forward + VJP) & Lightweight 3-Input Tape Edge
+- Added fused 2-pass L1-hot AVX2 SIMD `LayerNorm` forward (`f32x8` `4x`-unrolled Pass 1 + centered Pass 2, `f64x4`) with cold-path `f64` centered-variance guard (catastrophic cancellation & extreme finite `f32` overflow/underflow) and fused VJP (`vjp_layernorm`) computing `dx`, `dw`, and `db` simultaneously with zero intermediate tensors in `src/nn/norm.blood`.
+- Added lightweight `+16B` `in2`/`has_in2`/`in2_rg` fields (without `saved2`) and `tape_push_ternary_scalar` / `.LayerNorm` dispatch in `src/autograd/tape.blood`.
+- Added unit, large-mean cancellation, `f64` central finite-difference `gradcheck` (`x`, `weight`, `bias`), `@budget(max_heap_allocs: 0)`, extreme `f32`, and malformed-VJP error tests in `src/nn/norm_tests.blood`.
+- Extended `benchmarks/blood/transformer_ops.blood`: `layernorm_64x64x128` hits `311.45 µs` (`1.16x` faster than same-run PyTorch `1T` `360.16 µs`, `7.38x` faster than NumPy `1T`); `layernorm_512x512` hits `117.13 µs` (`1.36x` faster than Day-1 PyTorch `1T` `159.17 µs`, `7.95x` faster than NumPy `1T`). Refreshed `tests/invariants/api.golden`.
+
 ### 2026-12-30 — Public PyTorch Coverage Matrix & Anti-Drift CI Gate
 - Added [`docs/COVERAGE.md`](../COVERAGE.md), a verified PyTorch vs. BloodSpark surface ledger covering `182` surfaces across `10` subsystems (`26 SHIPPED`, `48 PARTIAL`, `18 NEEDED-V0.2`, `90 DEFERRED`), explicitly documenting missing PyTorch kwargs, semantic divergences (Bucket 2 Fix Queue), and `v0.2` critical-path primitives.
 - Added [`scripts/check_coverage.py`](../../scripts/check_coverage.py) enforcing header version/count sync (`package.blood`, `lib.blood`, `api.golden`), 100% `lib.blood` API-cell coverage (`168` `pub fn`s), Top Summary Dashboard + Total row integrity (`0` mismatches), and `tests/invariants/manifest.blood` + `scripts/parity/diff_pytorch.py` live parity proof sync in `< 1s`.

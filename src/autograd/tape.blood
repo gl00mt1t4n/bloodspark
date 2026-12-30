@@ -78,6 +78,7 @@ pub enum OpKind {
     SmoothL1LossMean
     // Fused normalization layers
     RmsNorm
+    LayerNorm
 }
 
 @derive(Eq, Show)
@@ -96,6 +97,9 @@ pub struct TapeNode {
     pub in1: u64
     pub has_in1: bool
     pub in1_rg: bool
+    pub in2: u64
+    pub has_in2: bool
+    pub in2_rg: bool
     pub saved0: bloodspark.tensor.Tensor
     pub saved1: bloodspark.tensor.Tensor
     pub out: bloodspark.tensor.Tensor
@@ -225,6 +229,9 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
         in1: 0,
         has_in1: false,
         in1_rg: false,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
         saved0: tensor_clone(t),
         saved1: tensor_clone(t),
         out: tensor_clone(t),
@@ -300,6 +307,9 @@ pub fn tape_push_unary_ex(
         in1: 0,
         has_in1: false,
         in1_rg: false,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
         saved0: tensor_clone(a.tensor),
         saved1: tensor_clone(out),
         out: tensor_clone(out),
@@ -357,6 +367,9 @@ pub fn tape_push_unary_saved(
         in1: 0,
         has_in1: false,
         in1_rg: false,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
         saved0: tensor_clone(saved0),
         saved1: tensor_clone(saved1),
         out: tensor_clone(out),
@@ -411,6 +424,55 @@ pub fn tape_push_binary_scalar(
         in1: b.node,
         has_in1: true,
         in1_rg: b.requires_grad,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
+        saved0: tensor_clone(a.tensor),
+        saved1: tensor_clone(b.tensor),
+        out: tensor_clone(out),
+        axis0: 0,
+        axis1: 0,
+        axis2: 0,
+        keepdim: false,
+        scalar_f64,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+        epoch: tape.epoch,
+    }
+}
+
+pub fn tape_push_ternary_scalar(
+    mut tape: Tape,
+    op: OpKind,
+    a: Var,
+    b: Var,
+    c: Var,
+    out: bloodspark.tensor.Tensor,
+    scalar_f64: f64,
+) -> Var {
+    if !a.requires_grad && !b.requires_grad && !c.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+            epoch: 0,
+        }
+    }
+    let node = TapeNode {
+        op,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: a.requires_grad,
+        in1: b.node,
+        has_in1: true,
+        in1_rg: b.requires_grad,
+        in2: c.node,
+        has_in2: true,
+        in2_rg: c.requires_grad,
         saved0: tensor_clone(a.tensor),
         saved1: tensor_clone(b.tensor),
         out: tensor_clone(out),
@@ -879,6 +941,8 @@ pub fn tape_backward_into(
             let in0_rg = tape.nodes[idx].in0_rg
             let in1 = tape.nodes[idx].in1
             let in1_rg = tape.nodes[idx].in1_rg
+            let in2 = tape.nodes[idx].in2
+            let in2_rg = tape.nodes[idx].in2_rg
 
             match op {
                 .Leaf => {},
@@ -1203,6 +1267,29 @@ pub fn tape_backward_into(
                     }
                     if in1_rg {
                         accumulate_grad(mut pool, mut store, in1, grads.dw)?
+                    }
+                },
+                .LayerNorm => {
+                    let grads = bloodspark.nn.vjp_layernorm(
+                        mut pool,
+                        tape.nodes[idx].saved0,
+                        tape.nodes[idx].saved1,
+                        dout,
+                        tape.nodes[idx].scalar_f64,
+                        bloodspark.nn.LayerNormGradMask {
+                            need_dx: in0_rg,
+                            need_dw: in1_rg,
+                            need_db: in2_rg,
+                        },
+                    )?
+                    if in0_rg {
+                        accumulate_grad(mut pool, mut store, in0, grads.dx)?
+                    }
+                    if in1_rg {
+                        accumulate_grad(mut pool, mut store, in1, grads.dw)?
+                    }
+                    if in2_rg {
+                        accumulate_grad(mut pool, mut store, in2, grads.db)?
                     }
                 },
             }
