@@ -947,8 +947,10 @@ priv fn cpu_layernorm_fwd_f32(
         let var_f64 = mean_sq - mean_f64 * mean_f64
 
         // Cold-path f64 centered-variance guard: catches catastrophic cancellation (mean^2 >> var),
-        // f32 lane overflow (|x| > 1e19), and f32 lane underflow (|x| < 1e-19) with zero hot-path cost.
-        if !sum_x.is_finite() || !sum_sq.is_finite() || var_f64 < 1e-4 * mean_sq || var_f64 < 1e-12 {
+        // non-representable f32 large means, f32 lane overflow (|x| > 1e19), and underflow (|x| < 1e-19).
+        let use_f64_pass: bool = false
+        if !sum_x.is_finite() || !sum_sq.is_finite() || mean_sq > 1e35 || var_f64 < 1e-4 * mean_sq || var_f64 < 1e-12 {
+            use_f64_pass = true
             let exact_sum: f64 = 0.0
             let jj: u64 = 0
             while jj < d {
@@ -966,7 +968,24 @@ priv fn cpu_layernorm_fwd_f32(
             var_f64 = exact_sq * inv_d
         }
 
-        let inv_std: f32 = (1.0 / std.f64.sqrt(var_f64 + eps)).to_f32()
+        let inv_std_f64 = 1.0 / std.f64.sqrt(var_f64 + eps)
+        if use_f64_pass {
+            let k: u64 = 0
+            while k < d {
+                let xhat = (slab[rx + k].to_f64() - mean_f64) * inv_std_f64
+                let yv = if has_affine {
+                    xhat * slab[w_off + k].to_f64() + slab[b_off + k].to_f64()
+                } else {
+                    xhat
+                }
+                slab[ry + k] = yv.to_f32()
+                k += 1
+            }
+            r += 1
+            continue
+        }
+
+        let inv_std: f32 = inv_std_f64.to_f32()
         let mean_f32: f32 = mean_f64.to_f32()
         let v_inv = std.simd.f32x8.splat(inv_std)
         let v_mean = std.simd.f32x8.splat(mean_f32)
@@ -1231,7 +1250,10 @@ priv fn cpu_layernorm_bwd_f32(
             i += 1
         }
 
-        if !mean_sum.is_finite() || !sum_sq.is_finite() || sum_sq < 1e-12 || !sum_u.is_finite() || !sum_udx.is_finite() {
+        let use_f64_bwd: bool = false
+        let mean_abs_sq = mean_f64 * mean_f64
+        if !mean_sum.is_finite() || !sum_sq.is_finite() || sum_sq / d_f64 > 1e35 || sum_sq < 1e-12 || sum_sq / d_f64 < 1e-4 * mean_abs_sq || !sum_u.is_finite() || !sum_udx.is_finite() {
+            use_f64_bwd = true
             let exact_sum: f64 = 0.0
             let jj: u64 = 0
             while jj < d {
@@ -1239,8 +1261,6 @@ priv fn cpu_layernorm_bwd_f32(
                 jj += 1
             }
             mean_f64 = exact_sum / d_f64
-            mean_f32 = mean_f64.to_f32()
-            v_mean = std.simd.f32x8.splat(mean_f32)
             let exact_sq: f64 = 0.0
             let exact_u: f64 = 0.0
             let exact_udx: f64 = 0.0
@@ -1260,8 +1280,31 @@ priv fn cpu_layernorm_bwd_f32(
         }
 
         let inv_std_f64 = 1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)
-        let c1: f32 = (-sum_u / d_f64).to_f32()
-        let c2: f32 = (-(inv_std_f64 * inv_std_f64 / d_f64) * sum_udx).to_f32()
+        let c1_f64 = -sum_u / d_f64
+        let c2_f64 = -(inv_std_f64 * inv_std_f64 / d_f64) * sum_udx
+        if use_f64_bwd {
+            let k: u64 = 0
+            while k < d {
+                let dv = slab[rx + k].to_f64() - mean_f64
+                let dyv = slab[rdy + k].to_f64()
+                if need_dx {
+                    let uv = if has_weight { dyv * slab[w_off + k].to_f64() } else { dyv }
+                    slab[rdx + k] = ((uv + c1_f64 + c2_f64 * dv) * inv_std_f64).to_f32()
+                }
+                if need_dw {
+                    slab[dw_off + k] = (slab[dw_off + k].to_f64() + (dyv * inv_std_f64) * dv).to_f32()
+                }
+                if need_db {
+                    slab[db_off + k] = (slab[db_off + k].to_f64() + dyv).to_f32()
+                }
+                k += 1
+            }
+            r += 1
+            continue
+        }
+
+        let c1: f32 = c1_f64.to_f32()
+        let c2: f32 = c2_f64.to_f32()
         let inv_std: f32 = inv_std_f64.to_f32()
         let v_inv = std.simd.f32x8.splat(inv_std)
         let v_c1 = std.simd.f32x8.splat(c1)

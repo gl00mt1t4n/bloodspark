@@ -552,3 +552,42 @@ test "LayerNorm rejects invalid params and malformed vjp shapes" {
     }
     assert bad_dout
 }
+
+test "LayerNorm f32 non-representable large mean and extreme opposite-sign rows" {
+    let pool = bloodspark.storage.pool_new()
+
+    // Non-representable f32 mean: [1e7, 1e7, 1e7 + 1.0] -> exact mean = 1e7 + 1/3, std = sqrt(2)/3
+    // Normalized: [-1/sqrt(2), -1/sqrt(2), sqrt(2)]
+    let x_nr = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 3], [10000000.0, 10000000.0, 10000001.0])?
+    let ln3 = layernorm_init_f32(mut pool, 3, 0.0)?
+    let y_nr = layernorm_eval(mut pool, ln3, x_nr)?
+    let y_nrs = bloodspark.tensor.tensor_data_f32(pool, y_nr)?
+    let inv_s2: f32 = (1.0 / std.f64.sqrt(2.0)).to_f32()
+    let s2: f32 = std.f64.sqrt(2.0).to_f32()
+    assert std.f32.abs(y_nrs[0] - (-inv_s2)) < 1e-4
+    assert std.f32.abs(y_nrs[1] - (-inv_s2)) < 1e-4
+    assert std.f32.abs(y_nrs[2] - s2) < 1e-4
+
+    // Extreme opposite-sign values where |x - mean| > f32::MAX (3e38 - (-1e38) = 4e38 > 3.4e38)
+    let x_opp = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 3], [-3.0e38, -3.0e38, 3.0e38])?
+    let y_opp = layernorm_eval(mut pool, ln3, x_opp)?
+    let y_opps = bloodspark.tensor.tensor_data_f32(pool, y_opp)?
+    assert y_opps[0].is_finite() && std.f32.abs(y_opps[0] - (-inv_s2)) < 1e-4
+    assert y_opps[1].is_finite() && std.f32.abs(y_opps[1] - (-inv_s2)) < 1e-4
+    assert y_opps[2].is_finite() && std.f32.abs(y_opps[2] - s2) < 1e-4
+
+    let dy3 = bloodspark.tensor.tensor_ones_f32(mut pool, [1, 3])?
+    let g_opp = vjp_layernorm(
+        mut pool,
+        x_opp,
+        ln3.weight,
+        dy3,
+        0.0,
+        LayerNormGradMask { need_dx: true, need_dw: true, need_db: true },
+    )?
+    let g_dx = bloodspark.tensor.tensor_data_f32(pool, g_opp.dx)?
+    let g_dw = bloodspark.tensor.tensor_data_f32(pool, g_opp.dw)?
+    assert g_dx[0].is_finite() && g_dx[1].is_finite() && g_dx[2].is_finite()
+    assert std.f32.abs(g_dw[0] - (-inv_s2)) < 1e-4
+    assert std.f32.abs(g_dw[2] - s2) < 1e-4
+}
