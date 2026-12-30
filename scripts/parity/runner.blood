@@ -416,6 +416,12 @@ priv fn bwd_forward(
     if base == "silu" {
         return bloodspark.var_silu(mut pool, mut tape, va)?
     }
+    if base == "gelu" {
+        return bloodspark.var_gelu(mut pool, mut tape, va)?
+    }
+    if base == "gelu_tanh" {
+        return bloodspark.var_gelu_tanh(mut pool, mut tape, va)?
+    }
     if base == "softmax" {
         let axis = std.num.parse_u64(param)?
         return bloodspark.var_softmax(mut pool, mut tape, va, axis)?
@@ -696,7 +702,7 @@ priv fn run_case(
         return format_idx_vec_result(case_id, idxs)
     }
 
-    // --- Activation (6) ---
+    // --- Activation (8) ---
     if op == "relu" {
         let y = bloodspark.relu(mut pool, a)?
         return format_tensor_result(mut pool, case_id, y, is_f64)?
@@ -711,6 +717,14 @@ priv fn run_case(
     }
     if op == "silu" {
         let y = bloodspark.silu(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "gelu" {
+        let y = bloodspark.gelu(mut pool, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "gelu_tanh" {
+        let y = bloodspark.gelu_tanh(mut pool, a)?
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
     if op == "softmax" {

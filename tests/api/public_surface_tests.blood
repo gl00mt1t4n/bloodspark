@@ -308,3 +308,26 @@ test "public bloodspark.* RMSNorm, LayerNorm, AdamW no-decay, Sgd norm, and chec
     assert rn_restored.normalized_dim == 4
     assert ln_restored.normalized_dim == 4
 }
+
+test "public bloodspark.* gelu and gelu_tanh forward and autograd" {
+    let pool = bloodspark.pool_with_capacity(64, 4096, 4096)
+    let x = bloodspark.from_slice_f64(mut pool, [4], [-1.0, -0.5, 0.0, 1.0])?
+    let yg = bloodspark.gelu(mut pool, x)?
+    let yt = bloodspark.gelu_tanh(mut pool, x)?
+    let dg = bloodspark.data_f64(pool, yg)?
+    let dt = bloodspark.data_f64(pool, yt)?
+    assert std.f64.abs(dg[2]) < 1e-12
+    assert std.f64.abs(dt[2]) < 1e-12
+    assert std.f64.abs(dg[3] - 0.8413447460685429) < 1e-12
+    assert std.f64.abs(dt[3] - 0.8411919906082768) < 1e-12
+
+    let tape = bloodspark.tape_new()
+    let vx = bloodspark.tape_param(mut tape, x)
+    let vg = bloodspark.var_gelu(mut pool, mut tape, vx)?
+    let vt = bloodspark.var_gelu_tanh(mut pool, mut tape, vx)?
+    let vsum = bloodspark.var_add(mut pool, mut tape, vg, vt)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, vsum)?
+    let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+    let gx = bloodspark.grad_of(grads, vx)?
+    assert gx.layout.numel == 4
+}

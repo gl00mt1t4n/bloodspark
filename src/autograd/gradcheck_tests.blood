@@ -361,3 +361,58 @@ test "generic closure gradcheck_fn_f64 verifies arbitrary multi-op compositions"
     assert rep.passed == true
     assert rep.max_abs_diff < 1e-8
 }
+
+test "GELU + GELU-tanh VJPs (pkg/verify finite differences)" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 1024, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = default_config()
+
+    verify.property(verify.TrialOptions { trials: 25, name: "s1_2_gelu_fd" }) { mut r =>
+        let x_data = Vec.with_capacity<f64>(6)
+        let i: u64 = 0
+        while i < 6 {
+            x_data.push((r.uint_span(0, 400).to_f64() - 200.0) * 0.01)
+            i += 1
+        }
+
+        let rep_gelu = gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 3], x_data, cfg, |mut p, mut tp, x| {
+            let g = bloodspark.autograd.var_gelu(mut p, mut tp, x)?
+            bloodspark.autograd.var_sum(mut p, mut tp, g)?
+        })?
+        let rep_gelu_tanh = gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 3], x_data, cfg, |mut p, mut tp, x| {
+            let g = bloodspark.autograd.var_gelu_tanh(mut p, mut tp, x)?
+            bloodspark.autograd.var_sum(mut p, mut tp, g)?
+        })?
+
+        rep_gelu.passed && rep_gelu_tanh.passed
+    }
+}
+
+test "GELU VJPs: IEEE edges at +/-Inf, NaN, and 0" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 64, 4096)
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4],
+        [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.from_bits(0x7ff8_1234_5678_9abc), 0.0],
+    )?
+    let d_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [2.0, 2.0, 2.0, 2.0])?
+
+    // exact GELU: d/dx gelu(x) at +Inf -> 1, -Inf -> 0, NaN -> NaN, 0 -> 0.5
+    let g_exact = bloodspark.autograd.reduce_act.vjp_gelu(mut pool, x_t, d_t)?
+    let ge = bloodspark.tensor.tensor_contiguous(mut pool, g_exact)?
+    let se = bloodspark.tensor.tensor_data_f64(pool, ge)?
+    assert se[0] == 2.0
+    assert se[1] == 0.0
+    assert std.f64.is_nan(se[2])
+    assert se[3] == 1.0
+
+    // tanh form: same limits
+    let g_tanh = bloodspark.autograd.reduce_act.vjp_gelu_tanh(mut pool, x_t, d_t)?
+    let gt = bloodspark.tensor.tensor_contiguous(mut pool, g_tanh)?
+    let st = bloodspark.tensor.tensor_data_f64(pool, gt)?
+    assert st[0] == 2.0
+    assert st[1] == 0.0
+    assert std.f64.is_nan(st[2])
+    assert st[3] == 1.0
+}

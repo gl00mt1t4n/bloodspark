@@ -2,7 +2,7 @@
 """Live PyTorch differential test harness for BloodSpark.
 
 Compiles the Blood parity runner (`scripts/parity`), generates an adversarial
-test suite across all 28 core ops (plus 26 backward VJPs) in both `f32` and `f64`, executes the Blood
+test suite across all 30 core ops (plus 28 backward VJPs) in both `f32` and `f64`, executes the Blood
 runner and PyTorch on the exact same inputs, and diffs shapes, values, indices,
 and error conditions.
 
@@ -39,7 +39,7 @@ BWD_BASE_OPS: tuple[str, ...] = (
     "add", "sub", "mul", "div",
     "add_scalar", "mul_scalar",
     "sum", "mean", "max", "sum_axis", "mean_axis", "max_axis",
-    "relu", "sigmoid", "tanh", "silu", "softmax", "log_softmax",
+    "relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh", "softmax", "log_softmax",
     "matmul",
     "rmsnorm", "layernorm",
 )
@@ -69,11 +69,13 @@ ALL_OPS: tuple[str, ...] = (
     "mean_axis",
     "max_axis",
     "argmax_axis",
-    # Activation (6)
+    # Activation (8)
     "relu",
     "sigmoid",
     "tanh",
     "silu",
+    "gelu",
+    "gelu_tanh",
     "softmax",
     "log_softmax",
     # Matmul (1)
@@ -88,7 +90,7 @@ BINARY_OPS = {"add", "sub", "mul", "div"}
 SCALAR_OPS = {"add_scalar", "mul_scalar"}
 FULL_REDUCE_OPS = {"sum", "mean", "max", "argmax"}
 AXIS_REDUCE_OPS = {"sum_axis", "mean_axis", "max_axis", "argmax_axis"}
-SIMPLE_ACT_OPS = {"relu", "sigmoid", "tanh", "silu"}
+SIMPLE_ACT_OPS = {"relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh"}
 AXIS_ACT_OPS = {"softmax", "log_softmax"}
 
 TOLERANCES: dict[str, tuple[float, float]] = {
@@ -123,6 +125,16 @@ EXPECTED_DIFFS: dict[str, str] = {
     # Large-mean f32 cancellation: BloodSpark's cold-path f64 reduction computes the exact mean (1e7 + 0.25),
     # whereas PyTorch CPU f32 rounds mean to 1e7 (ULP=1.0) and collapses the first 3 centered elements to 0.
     "layernorm__f32__large_mean_cancel_1x4": "Higher precision: BloodSpark f64 cold-path avoids f32 mean-rounding cancellation (exact f64 case passes).",
+    # GELU +/-Inf continuous limits: BloodSpark returns exact limits (gelu(-Inf)=0, dgelu(+Inf)=1, dgelu(-Inf)=0)
+    # and avoids f32 x^3 overflow at +/-1e20, whereas PyTorch evaluates raw IEEE (+/-Inf)*0 -> NaN.
+    "gelu__f32__ieee_edges": "Continuous limit: gelu(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu__f64__ieee_edges": "Continuous limit: gelu(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_tanh__f32__ieee_edges": "Continuous limit: gelu_tanh(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_tanh__f64__ieee_edges": "Continuous limit: gelu_tanh(-Inf) returns 0.0 instead of PyTorch's raw IEEE (-Inf)*0 = NaN.",
+    "gelu_bwd__f32__ieee_vals": "Continuous limit: d/dx gelu(+/-Inf) returns 1.0/0.0 instead of PyTorch's raw IEEE (+/-Inf)*0 = NaN.",
+    "gelu_bwd__f64__ieee_vals": "Continuous limit: d/dx gelu(+/-Inf) returns 1.0/0.0 instead of PyTorch's raw IEEE (+/-Inf)*0 = NaN.",
+    "gelu_tanh_bwd__f32__ieee_vals": "Continuous limit: d/dx gelu_tanh(+/-Inf, +/-1e20) returns 1.0/0.0 instead of PyTorch's Inf*0 = NaN.",
+    "gelu_tanh_bwd__f64__ieee_vals": "Continuous limit: d/dx gelu_tanh(+/-Inf) returns 1.0/0.0 instead of PyTorch's Inf*0 = NaN.",
 }
 
 NAN = float("nan")
@@ -623,9 +635,9 @@ def build_test_suite(
         add("argmax_axis", dt, "err_axis_oob_5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
 
         # -------------------------------------------------------------------
-        # 7. Pointwise activations: relu, sigmoid, tanh, silu
+        # 7. Pointwise activations: relu, sigmoid, tanh, silu, gelu, gelu_tanh
         # -------------------------------------------------------------------
-        for op in ("relu", "sigmoid", "tanh", "silu"):
+        for op in ("relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh"):
             add(op, dt, "normal_2x3", [2, 3], [-3.0, -1.0, -0.25, 0.0, 0.5, 2.5])
             add(op, dt, "simd_tail_9", [9], simd_plus_tail_mix)
             add(op, dt, "scalar_pos", [], [1.5])
@@ -813,7 +825,7 @@ def build_test_suite(
     pos6 = [0.25, 0.5, 1.0, 2.0, 3.0, 4.5]
     bvals6 = [1.5, -2.0, 0.5, 3.0, -0.75, 2.0]
     for dt in dtypes:
-        for op in ("neg_bwd", "exp_bwd", "sigmoid_bwd", "tanh_bwd", "silu_bwd"):
+        for op in ("neg_bwd", "exp_bwd", "sigmoid_bwd", "tanh_bwd", "silu_bwd", "gelu_bwd", "gelu_tanh_bwd"):
             add(op, dt, "smooth_2x3", [2, 3], smooth6)
             add(op, dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
             add(op, dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
@@ -830,6 +842,8 @@ def build_test_suite(
         add("relu_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 1.0])
         add("tanh_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 0.0])
         add("silu_bwd", dt, "scalar_0d", [], [-4.5])
+        add("gelu_bwd", dt, "scalar_0d", [], [-4.5])
+        add("gelu_tanh_bwd", dt, "scalar_0d", [], [-4.5])
 
         for op in ("add_bwd", "sub_bwd", "mul_bwd", "div_bwd"):
             add(op, dt, "same_2x3", [2, 3], smooth6, [2, 3], bvals6)
@@ -1026,6 +1040,10 @@ def run_pytorch_case(c: TestCase) -> RunResult:
             out = torch.tanh(a)
         elif op == "silu":
             out = F.silu(a)
+        elif op == "gelu":
+            out = F.gelu(a, approximate="none")
+        elif op == "gelu_tanh":
+            out = F.gelu(a, approximate="tanh")
         elif op == "softmax":
             axis = int(c.param)
             out = torch.softmax(a, dim=axis)
