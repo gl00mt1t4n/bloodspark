@@ -7,9 +7,9 @@
 ## Log
 
 ### 2026-12-30 — Public PyTorch Coverage Matrix & Anti-Drift CI Gate
-- Added [`docs/COVERAGE.md`](../COVERAGE.md), a verified PyTorch vs. BloodSpark surface ledger covering `181` surfaces across `10` subsystems (`25 SHIPPED`, `48 PARTIAL`, `18 NEEDED-V0.2`, `90 DEFERRED`), explicitly documenting missing PyTorch kwargs, semantic divergences (Bucket 2 Fix Queue), and `v0.2` critical-path primitives.
-- Added [`scripts/check_coverage.py`](../../scripts/check_coverage.py) enforcing 3 invariants in `< 1s`: 100% `lib.blood` public API sync (`168` `pub fn`s), Top Summary Dashboard integrity (`0` mismatches), and `tests/invariants/manifest.blood` + `scripts/parity/diff_pytorch.py` live parity proof sync.
-- Wired `scripts/check_coverage.py` into `scripts/verify_release.sh` step `[5/7]` and `.github/workflows/ci.yml` (`PR Protocol & Governance`), added `blueprints` to the `[7/7]` public hygiene guard, and linked `docs/COVERAGE.md` from `README.md` and `docs/handbook/CHANGE_PLAYBOOK.md`.
+- Added [`docs/COVERAGE.md`](../COVERAGE.md), a verified PyTorch vs. BloodSpark surface ledger covering `182` surfaces across `10` subsystems (`26 SHIPPED`, `48 PARTIAL`, `18 NEEDED-V0.2`, `90 DEFERRED`), explicitly documenting missing PyTorch kwargs, semantic divergences (Bucket 2 Fix Queue), and `v0.2` critical-path primitives.
+- Added [`scripts/check_coverage.py`](../../scripts/check_coverage.py) enforcing header version/count sync (`package.blood`, `lib.blood`, `api.golden`), 100% `lib.blood` API-cell coverage (`168` `pub fn`s), Top Summary Dashboard + Total row integrity (`0` mismatches), and `tests/invariants/manifest.blood` + `scripts/parity/diff_pytorch.py` live parity proof sync in `< 1s`.
+- Wired `scripts/check_coverage.py` into `scripts/verify_release.sh` step `[5/7]` and `.github/workflows/ci.yml` (`PR Protocol & Governance`), reconciled `docs/roadmap.md` milestones with `v0.2` Transformers, added `blueprints` to the `[7/7]` public hygiene guard, and linked `docs/COVERAGE.md` / `scripts/check_coverage.py` from `README.md`, `docs/handbook/README.md`, and `docs/handbook/CHANGE_PLAYBOOK.md`.
 
 ### 2026-12-30 — Fused AVX2 SIMD `RMSNorm` (Forward + VJP)
 - Added `src/nn/norm.blood` and `src/nn/norm_tests.blood` implementing 2-pass L1-resident AVX2 SIMD `RMSNorm` forward (`f32x8` / `f64x4`, `2x`-unrolled `fma`, `f64` variance accumulation) and fused 2-pass VJP (`vjp_rmsnorm`) computing `dx` and `dw` simultaneously with zero intermediate tensors, wired into `src/autograd/tape.blood` (`.RmsNorm`).

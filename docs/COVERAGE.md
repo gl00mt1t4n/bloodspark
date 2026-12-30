@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`168` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`492` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`736` live PyTorch differential cases: `568` fwd + `168` bwd, `0` unexpected failures).
+> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`168` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`492` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`736` live PyTorch differential cases: `568` fwd + `168` bwd, `0` unexpected failures).
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -16,7 +16,7 @@
 
 ### Global Cross-Cutting Differences vs. PyTorch (Apply Across All Tables)
 
-To avoid repeating the same boilerplate on every row, these architectural constraints apply uniformly across `v0.1.3`:
+To avoid repeating the same boilerplate on every row, these architectural constraints apply uniformly across `v0.1.2`:
 
 1. **DTypes:** `DType.F32` and `DType.F64` only. No `f16`, `bf16`, `int64`, `int32`, `uint8`, `bool`, or complex tensors. No mixed-dtype auto-promotion (`a.dtype != b.dtype` fails with `DtypeMismatch`). Integer indices live in raw Blood slices (`[u64]`) or `Vec<u64>`.
 2. **Device & Threads:** Single-threaded CPU only (`v0.2` adds the device/multi-core seam). No `device=` argument.
@@ -39,8 +39,8 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 7 | `nn` Layers & Modules | 0 | 3 | 4 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 0 | 2 | 1 | 7 | 10 |
-| 10 | I/O, Data, Random & Hardware/DTypes | 2 | 2 | 4 | 8 | 16 |
-| | **Total** | **25** | **48** | **18** | **90** | **181** |
+| 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
+| | **Total** | **26** | **48** | **18** | **90** | **182** |
 
 ---
 
@@ -323,6 +323,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 
 | PyTorch Surface | Status | BloodSpark API / Module | Parity & Gradcheck | Missing vs. PyTorch / Target |
 | :--- | :---: | :--- | :--- | :--- |
+| `torch.__version__` | `SHIPPED` | `version` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns exact package version string matching `package.blood` |
 | Native Checkpoint Save/Load (`torch.save`/`load` equiv.) | `SHIPPED` | `checkpoint_new`, `checkpoint_add_tensor`, `checkpoint_add_meta_u64`, `checkpoint_add_linear`, `checkpoint_add_adamw`, `checkpoint_add_sgd`, `checkpoint_get_tensor`, `checkpoint_get_meta_u64`, `checkpoint_get_linear`, `checkpoint_restore_adamw_param`, `checkpoint_restore_adamw_linear`, `checkpoint_restore_sgd_param`, `checkpoint_restore_sgd_linear`, `encode_checkpoint`, `decode_checkpoint`, `save_checkpoint`, `load_checkpoint` (`lib.blood` -> `src/io/checkpoint.blood`) | Atomic `Fs.write_atomic`, SHA-256 trailer, `errdefer` pool rollback, bit-exact train->save->load->resume | Native `BSPK` v1 binary format (`meta_u64` only); positional optimizer state keys (`$prefix.0`, `$prefix.1`, ...) break if registration order changes; no `LayerNorm`/`RMSNorm`/`Embedding`/`MHA` helpers yet|
 | Deterministic Seeded RNG (`torch.manual_seed` / `Generator`) | `SHIPPED` | `bloodspark.rng.SeededRandom(seed)` (`src/core/rng.blood`) | Bit-exact replay via `provide SeededRandom(seed)` + `Atomic<u64>` SplitMix64 counter (`0` heap allocs) | Effect-scoped (`needs { std.sys.Random }`) rather than mutable global state |
 | Library Version | `PARTIAL` | `version()` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns `"0.1.2"`; no `torch.cuda.is_available()` / build-info introspection |

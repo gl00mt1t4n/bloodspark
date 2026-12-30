@@ -26,6 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COVERAGE_MD = ROOT / "docs" / "COVERAGE.md"
 LIB_BLOOD = ROOT / "lib.blood"
+PACKAGE_BLOOD = ROOT / "package.blood"
+API_GOLDEN = ROOT / "tests" / "invariants" / "api.golden"
 MANIFEST_BLOOD = ROOT / "tests" / "invariants" / "manifest.blood"
 DIFF_PYTORCH = ROOT / "scripts" / "parity" / "diff_pytorch.py"
 
@@ -87,8 +89,9 @@ def collect_diff_pytorch_ops() -> tuple[set[str], set[str]]:
 
 
 def parse_coverage_md(text: str):
-    """Parse Top Summary Dashboard and all Subsystem tables from docs/COVERAGE.md."""
+    """Parse Top Summary Dashboard (including Total row) and all Subsystem tables."""
     dashboard: dict[int, tuple[str, dict[str, int], int]] = {}
+    dashboard_total: tuple[dict[str, int], int] | None = None
     subsystems: dict[int, list[dict[str, str]]] = {}
 
     in_dashboard = False
@@ -122,6 +125,14 @@ def parse_coverage_md(text: str):
                     "DEFERRED": int(cols[5]),
                 }
                 dashboard[idx] = (cols[1], counts, int(cols[6]))
+            elif len(cols) >= 7 and cols[1].strip("*") == "Total":
+                t_counts = {
+                    "SHIPPED": int(cols[2].strip("*")),
+                    "PARTIAL": int(cols[3].strip("*")),
+                    "NEEDED-V0.2": int(cols[4].strip("*")),
+                    "DEFERRED": int(cols[5].strip("*")),
+                }
+                dashboard_total = (t_counts, int(cols[6].strip("*")))
 
         elif current_sub is not None and line.startswith("|"):
             cols = [c.strip() for c in line.strip("|").split("|")]
@@ -137,7 +148,7 @@ def parse_coverage_md(text: str):
                     }
                 )
 
-    return dashboard, subsystems
+    return dashboard, dashboard_total, subsystems
 
 
 def extract_backtick_tokens(cell: str) -> list[str]:
@@ -162,9 +173,27 @@ def check_all() -> int:
     manifest_syms = collect_manifest_symbols()
     diff_ops, diff_bwd_ops = collect_diff_pytorch_ops()
     cov_text = COVERAGE_MD.read_text(encoding="utf-8")
-    dashboard, subsystems = parse_coverage_md(cov_text)
+    dashboard, dashboard_total, subsystems = parse_coverage_md(cov_text)
 
-    # --- [1/3] 100% Public API Sync ---
+    # --- [0/3] Header Audit Metadata Sync ---
+    pkg_match = re.search(r'version:\s*"([^"]+)"', PACKAGE_BLOOD.read_text(encoding="utf-8"))
+    if pkg_match:
+        expected_ver = f"v{pkg_match.group(1)}"
+        m_hdr_ver = re.search(r"Audited against:\*\*\s*BloodSpark\s+`(v[^`]+)`", cov_text)
+        if not m_hdr_ver or m_hdr_ver.group(1) != expected_ver:
+            got_ver = m_hdr_ver.group(1) if m_hdr_ver else "<missing>"
+            errors.append(f"[header] Audited version `{got_ver}` != package.blood `{expected_ver}`")
+
+    m_hdr_lib = re.search(r"`lib\.blood`\s*\(`(\d+)`\s*root `pub fn`s", cov_text)
+    if not m_hdr_lib or int(m_hdr_lib.group(1)) != len(root_pub_fns):
+        errors.append(f"[header] Audited lib.blood count ({m_hdr_lib.group(1) if m_hdr_lib else 'missing'}) != actual ({len(root_pub_fns)})")
+
+    golden_count = sum(1 for ln in API_GOLDEN.read_text(encoding="utf-8").splitlines() if ":: pub fn " in ln)
+    m_hdr_gold = re.search(r"`tests/invariants/api\.golden`\s*\(`(\d+)`\s*total `pub fn`s", cov_text)
+    if not m_hdr_gold or int(m_hdr_gold.group(1)) != golden_count:
+        errors.append(f"[header] Audited api.golden count ({m_hdr_gold.group(1) if m_hdr_gold else 'missing'}) != actual ({golden_count})")
+
+    # --- [1/3] 100% Public API Sync (subsystem API cells only) ---
     cited_api_syms: set[str] = set()
     cited_shipped_or_partial_root_syms: set[str] = set()
     unknown_cited: list[tuple[str, str]] = []
@@ -179,8 +208,7 @@ def check_all() -> int:
                     if tok in root_pub_fns:
                         cited_shipped_or_partial_root_syms.add(tok)
 
-    all_backticks_in_cov = set(re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`", cov_text))
-    missing_from_cov = sorted(root_pub_fns - (cited_api_syms | all_backticks_in_cov))
+    missing_from_cov = sorted(root_pub_fns - cited_api_syms)
 
     if missing_from_cov:
         errors.append(
@@ -217,6 +245,18 @@ def check_all() -> int:
                     f"!= actual={counts} (total={len(rows)})"
                 )
 
+    extra_dash = sorted(set(dashboard.keys()) - set(subsystems.keys()))
+    if extra_dash:
+        dashboard_mismatches.append(f"Dashboard lists missing subsystem(s): {extra_dash}")
+    if dashboard_total is None:
+        dashboard_mismatches.append("Top Summary Dashboard is missing the aggregate Total row")
+    else:
+        dt_counts, dt_total = dashboard_total
+        if dt_counts != totals or dt_total != sum(totals.values()):
+            dashboard_mismatches.append(
+                f"Dashboard Total row={dt_counts} (total={dt_total}) != actual={totals} (total={sum(totals.values())})"
+            )
+
     if invalid_statuses:
         errors.append(f"[2/3] Invalid statuses in docs/COVERAGE.md: {invalid_statuses[:10]}")
     if dashboard_mismatches:
@@ -236,14 +276,21 @@ def check_all() -> int:
             parity = row["parity"]
             if "Live PT" not in parity:
                 continue
-            if "Live PT bwd" in parity and "fwd" not in parity:
-                if not diff_bwd_ops:
-                    parity_mismatches.append(
-                        f"Row '{row['surface']}' claims '{parity}' but diff_pytorch.py BWD_BASE_OPS is empty"
-                    )
-                continue
             tokens = extract_backtick_tokens(row["api"])
             norm_tokens = [re.sub(r"_(?:f32|f64)$", "", t) for t in tokens]
+            if "Live PT bwd" in parity and "fwd" not in parity:
+                if "tape_backward" in tokens or "tape_backward_into" in tokens:
+                    if not diff_bwd_ops:
+                        parity_mismatches.append(
+                            f"Row '{row['surface']}' claims '{parity}' but diff_pytorch.py BWD_BASE_OPS is empty"
+                        )
+                    continue
+                matched_bwd = [t for t in norm_tokens if t in diff_bwd_ops]
+                if not matched_bwd:
+                    parity_mismatches.append(
+                        f"Row '{row['surface']}' claims '{parity}' but none of {tokens} is in diff_pytorch.py BWD_BASE_OPS"
+                    )
+                continue
             matched_fwd = [t for t in norm_tokens if t in diff_ops]
             if not matched_fwd:
                 parity_mismatches.append(

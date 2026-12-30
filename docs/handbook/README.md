@@ -21,8 +21,8 @@ Start here to navigate the BloodSpark repository, understand its architecture an
 | `tests/` | Cross-module suites (`api/`, `integration/`, `invariants/`, `language/`, `parity/`) | [`../../tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) |
 | `examples/` | Standalone runnable pure-Blood programs (`regression`, `mnist`) | [`../../examples/README.md`](../../examples/README.md) |
 | `benchmarks/` | Reproducible `1T` & end-to-end benchmarks (Blood, C, Rust, `candle`, NumPy, PyTorch) | [`../../benchmarks/README.md`](../../benchmarks/README.md) |
-| `scripts/` | Release gate (`verify_release.sh`), API golden check, live PyTorch differential harness | [`../../scripts/verify_release.sh`](../../scripts/verify_release.sh) |
-| `docs/` | Engineering Handbook (`handbook/`), Architecture Decision Records (`adr/`), roadmap | [`../roadmap.md`](../roadmap.md) |
+| `scripts/` | Release gate (`verify_release.sh`), API golden check, PyTorch coverage check (`check_coverage.py`), live PyTorch differential harness | [`../../scripts/verify_release.sh`](../../scripts/verify_release.sh) |
+| `docs/` | Engineering Handbook (`handbook/`), Architecture Decision Records (`adr/`), PyTorch coverage ledger ([`COVERAGE.md`](../COVERAGE.md)), roadmap | [`../COVERAGE.md`](../COVERAGE.md) |
 | `.github/` | CI/release workflows, `CODEOWNERS`, issue & PR templates | [`../../.github/CODEOWNERS`](../../.github/CODEOWNERS) |
 
 ## Architecture Decision Records (`docs/adr/`)
@@ -64,6 +64,7 @@ blood test --release
 # Verify or regenerate the public API golden snapshot
 python3 scripts/check_api_golden.py
 python3 scripts/check_api_golden.py --update
+python3 scripts/check_coverage.py
 
 # Live PyTorch differential parity harness (26 core ops, f32 + f64)
 benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py
