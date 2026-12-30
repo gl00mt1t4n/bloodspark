@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — Pre-`1.0` README Warning & Basic User-Facing Docs
+- Updated `README.md` with a prominent top-level pre-`1.0` / non-production warning banner, a `v0.1.2` vs. `v0.2` in-progress status snapshot, and a dedicated Documentation section.
+- Added user-facing docs under `docs/`: `docs/README.md` (docs hub), `docs/getting-started.md` (`StoragePool`, `Tensor`, `Tape`/`GradStore`, capabilities, `BSPK` checkpoints, and PyTorch differences), and `docs/api-reference.md` (task-grouped `bloodspark.*` reference synced to `lib.blood`).
+- Reconciled stale `v0.1.0` / 6-step gate / ADR-list metadata in `docs/roadmap.md` and `docs/handbook/README.md`.
+
 ### 2026-12-30 — `AdamW` Per-Param No-Decay Mask, Norm Optim/Checkpoint Helpers & Root `lib.blood` Exports
 - Added per-parameter `decay_mask: Vec<bool>` and `adamw_add_param_no_decay` to `AdamW` (`src/nn/optim.blood`) so normalization scales, biases, and embeddings skip decoupled weight decay while preserving `@budget(max_heap_allocs: 0)`.
 - Added `adamw_add_rmsnorm`, `adamw_add_layernorm` (auto-registering with `no_decay`), `sgd_add_rmsnorm`, `sgd_add_layernorm`, and `BSPK` checkpoint helpers `checkpoint_add_rmsnorm`, `checkpoint_get_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_get_layernorm` (`src/io/checkpoint.blood`).

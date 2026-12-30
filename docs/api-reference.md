@@ -50,8 +50,8 @@ All eager ops take `mut pool: StoragePool` (except `argmax` / `argmax_axis*`, wh
 | **Tape Lifecycle** | `tape_new()`, `tape_with_capacity(cap)`, `tape_reset(mut tape)`, `tape_len(tape)` |
 | **Variables** | `tape_param(mut tape, t)`, `tape_const(mut tape, t)`, `var_clone(v)`, `var_detach(v)` |
 | **Backward & Gradients** | `grad_store_new()`, `grad_store_with_capacity(cap)`, `tape_backward(...)`, `tape_backward_into(...)`, `grad_has(store, v)`, `grad_of(store, v)` |
-| **Differentiable Ops (`var_*`)** | Every eager op above has a matching `var_<op>` wrapper (`var_add`, `var_matmul`, `var_relu`, `var_softmax`, `var_transpose`, `var_reshape`, etc. — see [`lib.blood`](../lib.blood)) |
-| **Gradient Checking** | `gradcheck_default()`, `gradcheck_fn_f64(...)` (`f64` central finite-difference verification) |
+| **Differentiable Ops (`var_*`)** | Differentiable eager ops (elementwise, unary, scalar, activations, `sum`/`mean`/`max` reductions, `matmul`, and view/reshape ops except `view`/`contiguous`) have matching `var_<op>` wrappers (`var_add`, `var_matmul`, `var_relu`, `var_softmax`, `var_transpose`, `var_reshape`, etc.; non-differentiable `argmax*` ops do not — see [`lib.blood`](../lib.blood)) |
+| **Gradient Checking** | `gradcheck_default_config()`, `gradcheck_fn_f64(...)` (`f64` central finite-difference verification) |
 
 > Zero-copy view ops (`var_transpose`, `var_permute`, `var_slice`, `var_broadcast_to`, `var_unsqueeze`, `var_squeeze`) take `mut tape` without `mut pool`, enforcing zero allocation at the type level.
 
@@ -62,7 +62,8 @@ All eager ops take `mut pool: StoragePool` (except `argmax` / `argmax_axis*`, wh
 | Group | Functions |
 | :--- | :--- |
 | **`Linear` Layer** | `linear_init_f32`, `linear_init_f64`, `linear_init_no_bias_f32`, `linear_init_no_bias_f64`, `linear_from_tensors`, `linear_from_weight`, `linear_bind`, `linear_forward`, `linear_eval` (tape-free inference) |
-| **Losses (return scalar `Var`)** | `mse_loss`, `l1_loss`, `huber_loss`, `huber_loss_elementwise`, `smooth_l1_loss`, `smooth_l1_loss_elementwise`, `cross_entropy_loss` (soft targets), `cross_entropy_indices` (class indices `[u64]`) |
+| **Losses (scalar-reduced `Var`)** | `mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_loss` (soft targets), `cross_entropy_indices` (class indices `[u64]`) |
+| **Losses (unreduced elementwise `Var`)** | `huber_loss_elementwise`, `smooth_l1_loss_elementwise` |
 | **`Sgd` Optimizer** | `sgd_default(lr)`, `sgd_new`, `sgd_with_capacity`, `sgd_add_param`, `sgd_add_linear`, `sgd_step_tape` |
 | **`AdamW` Optimizer** | `adamw_default(lr)`, `adamw_new`, `adamw_with_capacity`, `adamw_add_param`, `adamw_add_linear`, `adamw_step_tape` |
 
