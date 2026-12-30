@@ -32,6 +32,18 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent.parent
 PARITY_DIR = Path(__file__).resolve().parent
 
+# Backward cases are `<base>_bwd`: forward op `base`, loss = sum(out * w) (or out if scalar),
+# gradients w.r.t. every input. Deterministic w[i] = ((i % 7) + 1) * 0.5.
+BWD_BASE_OPS: tuple[str, ...] = (
+    "neg", "abs", "sqrt", "exp", "log",
+    "add", "sub", "mul", "div",
+    "add_scalar", "mul_scalar",
+    "sum", "mean", "max", "sum_axis", "mean_axis", "max_axis",
+    "relu", "sigmoid", "tanh", "silu", "softmax", "log_softmax",
+    "matmul",
+)
+BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
+
 ALL_OPS: tuple[str, ...] = (
     # Unary (5)
     "neg",
@@ -65,7 +77,7 @@ ALL_OPS: tuple[str, ...] = (
     "log_softmax",
     # Matmul (1)
     "matmul",
-)
+) + BWD_OPS
 
 UNARY_OPS = {"neg", "abs", "sqrt", "exp", "log"}
 BINARY_OPS = {"add", "sub", "mul", "div"}
@@ -131,6 +143,9 @@ class RunResult:
     indices: list[int] | None = None
     is_scalar_idx: bool = False
     error: str | None = None
+    # OK_GRAD only: grad w.r.t. the second input (None for unary ops).
+    shape_b: list[int] | None = None
+    vals_b: list[float] | None = None
 
     def summary(self) -> str:
         if self.kind == "OK":
@@ -147,6 +162,12 @@ class RunResult:
             if len(self.indices) > 12:
                 preview += f", ... ({len(self.indices)} total)"
             return f"OK_IDX len={len(self.indices)} vals=[{preview}]"
+        if self.kind == "OK_GRAD":
+            assert self.shape is not None and self.vals is not None
+            out = f"OK_GRAD grad_a shape={self.shape} vals={len(self.vals)}"
+            if self.shape_b is not None:
+                out += f" grad_b shape={self.shape_b} vals={len(self.vals_b or [])}"
+            return out
         if self.kind == "ERR":
             return f"ERR({self.error})"
         return f"MISSING({self.error})"
@@ -211,6 +232,12 @@ def parse_float_token(tok: str) -> float:
     return float(t)
 
 
+def parse_tensor_fields(shape_str: str, vals_str: str) -> tuple[list[int], list[float]]:
+    shape = [] if shape_str == "SCALAR" else [int(d) for d in shape_str.split(",")]
+    vals = [] if vals_str == "EMPTY" else [parse_float_token(x) for x in vals_str.split(",")]
+    return shape, vals
+
+
 def parse_output_file(path: Path) -> dict[str, RunResult]:
     results: dict[str, RunResult] = {}
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -231,6 +258,17 @@ def parse_output_file(path: Path) -> dict[str, RunResult]:
             shape = [] if shape_str == "SCALAR" else [int(d) for d in shape_str.split(",")]
             vals = [] if vals_str == "EMPTY" else [parse_float_token(x) for x in vals_str.split(",")]
             results[cid] = RunResult(kind="OK", shape=shape, vals=vals)
+        elif status == "OK_GRAD":
+            if len(parts) != 6:
+                raise ValueError(f"{path}:{lineno}: expected 6 fields for OK_GRAD, got {len(parts)}: {raw!r}")
+            shape_a, vals_a = parse_tensor_fields(parts[2], parts[3])
+            if parts[4] == "-" and parts[5] == "-":
+                results[cid] = RunResult(kind="OK_GRAD", shape=shape_a, vals=vals_a)
+            else:
+                shape_b, vals_b = parse_tensor_fields(parts[4], parts[5])
+                results[cid] = RunResult(
+                    kind="OK_GRAD", shape=shape_a, vals=vals_a, shape_b=shape_b, vals_b=vals_b
+                )
         elif status == "OK_IDX":
             if len(parts) != 4:
                 raise ValueError(f"{path}:{lineno}: expected 4 fields for OK_IDX, got {len(parts)}: {raw!r}")
@@ -691,6 +729,73 @@ def build_test_suite(
             [1.0] * 18,
         )
 
+    # -------------------------------------------------------------------
+    # Backward (S2.3.1): smooth interior, kinks, NaN/Inf, broadcasting.
+    # -------------------------------------------------------------------
+    smooth6 = [-2.0, -0.5, 0.25, 1.5, 2.0, 3.25]
+    smooth8 = [-1.5, -0.75, 0.5, 1.25, 2.0, -3.0, 0.125, 4.0]
+    pos6 = [0.25, 0.5, 1.0, 2.0, 3.0, 4.5]
+    bvals6 = [1.5, -2.0, 0.5, 3.0, -0.75, 2.0]
+    for dt in dtypes:
+        for op in ("neg_bwd", "exp_bwd", "sigmoid_bwd", "tanh_bwd", "silu_bwd"):
+            add(op, dt, "smooth_2x3", [2, 3], smooth6)
+            add(op, dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+            add(op, dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("neg_bwd", dt, "scalar_0d", [], [-4.5])
+        add("abs_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("abs_bwd", dt, "kink_zero", [4], [0.0, -0.0, 1.0, -2.0])
+        add("abs_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("sqrt_bwd", dt, "pos_2x3", [2, 3], pos6)
+        add("sqrt_bwd", dt, "kink_zero", [2], [0.0, 4.0])
+        add("log_bwd", dt, "pos_2x3", [2, 3], pos6)
+        add("log_bwd", dt, "nan_inf_zero", [4], [NAN, INF, 0.0, 2.0])
+        add("relu_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("relu_bwd", dt, "kink_zero", [4], [0.0, -0.0, 1.0, -1.0])
+        add("relu_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 1.0])
+        add("tanh_bwd", dt, "nan_inf", [4], [NAN, INF, NINF, 0.0])
+        add("silu_bwd", dt, "scalar_0d", [], [-4.5])
+
+        for op in ("add_bwd", "sub_bwd", "mul_bwd", "div_bwd"):
+            add(op, dt, "same_2x3", [2, 3], smooth6, [2, 3], bvals6)
+            add(op, dt, "bcast_2x3_3", [2, 3], smooth6, [3], [1.5, -2.0, 0.5])
+            add(op, dt, "bcast_2x3_21", [2, 3], smooth6, [2, 1], [1.5, -2.0])
+            add(op, dt, "bcast_3d_2x2x2_2x1x2", [2, 2, 2], smooth8, [2, 1, 2], [0.5, -1.0, 2.0, 3.0])
+            add(op, dt, "nan_inf_lhs", [3], [NAN, INF, -2.0], [3], [1.0, 2.0, -0.5])
+        add("div_bwd", dt, "zero_denominator", [3], [1.0, -2.0, 3.0], [3], [0.0, 2.0, -0.0])
+        add("mul_bwd", dt, "zero_operand", [3], [0.0, -0.0, 2.0], [3], [NAN, 3.0, INF])
+
+        add("add_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="2.5")
+        add("add_scalar_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges, param="Inf")
+        add("mul_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="-3.25")
+        add("mul_scalar_bwd", dt, "scalar_zero", [4], [-2.0, 0.0, INF, NAN], param="0.0")
+
+        add("sum_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        add("sum_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges)
+        add("mean_bwd", dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+        add("mean_bwd", dt, "scalar_0d", [], [-4.5])
+        add("max_bwd", dt, "tie_1d", [4], [1.0, 3.0, 3.0, 2.0])
+        add("max_bwd", dt, "nan_1d", [3], [1.0, NAN, 2.0])
+        add("max_bwd", dt, "smooth_2x3", [2, 3], smooth6)
+        for op in ("sum_axis_bwd", "mean_axis_bwd"):
+            add(op, dt, "2x3_ax0_kd0", [2, 3], smooth6, param="0,0")
+            add(op, dt, "2x3_ax1_kd1", [2, 3], smooth6, param="1,1")
+            add(op, dt, "3d_ax1_kd0", [2, 2, 2], smooth8, param="1,0")
+        add("max_axis_bwd", dt, "tie_ax1_kd0", [2, 3], [1.0, 3.0, 3.0, 2.0, 2.0, 0.0], param="1,0")
+        add("max_axis_bwd", dt, "tie_ax0_kd1", [2, 2], [1.0, 2.0, 1.0, 0.0], param="0,1")
+        add("max_axis_bwd", dt, "nan_ax1", [2, 2], [1.0, NAN, 2.0, 0.0], param="1,0")
+
+        add("relu_bwd", dt, "smooth_3d_2x2x2", [2, 2, 2], smooth8)
+        for op in ("softmax_bwd", "log_softmax_bwd"):
+            add(op, dt, "normal_2x3_ax0", [2, 3], smooth6, param="0")
+            add(op, dt, "normal_2x3_ax1", [2, 3], smooth6, param="1")
+            add(op, dt, "normal_3d_ax2", [2, 2, 2], smooth8, param="2")
+            add(op, dt, "stability_large_pos", [3], [1000.0, 1001.0, 999.0], param="0")
+            add(op, dt, "nan_1d", [3], [1.0, NAN, 2.0], param="0")
+
+        add("matmul_bwd", dt, "2x3_3x2", [2, 3], smooth6, [3, 2], bvals6)
+        add("matmul_bwd", dt, "batched_2x2x2_2x2x2", [2, 2, 2], smooth8, [2, 2, 2], [0.5, -1.0, 2.0, 3.0, 1.5, -0.25, 0.75, 2.5])
+        add("matmul_bwd", dt, "nan_lhs", [2, 2], [NAN, 1.0, 2.0, -1.0], [2, 2], [1.0, 0.5, -2.0, 3.0])
+
     return cases
 
 
@@ -711,13 +816,44 @@ def parse_axis_keepdim(param: str) -> tuple[int, bool]:
     return int(axis_s), bool(int(kd_s))
 
 
+def pytorch_backward_result(out: torch.Tensor, inputs: list[torch.Tensor]) -> RunResult:
+    if out.numel() == 1:
+        loss = out.reshape(())
+    else:
+        w_vals = [((i % 7) + 1) * 0.5 for i in range(out.numel())]
+        w = torch.tensor(w_vals, dtype=out.dtype).reshape(out.shape)
+        loss = (out * w).sum()
+    grads = torch.autograd.grad(loss, inputs)
+    g_a = grads[0]
+    res = RunResult(
+        kind="OK_GRAD",
+        shape=list(g_a.shape),
+        vals=[float(x) for x in g_a.reshape(-1).tolist()],
+    )
+    if len(grads) == 2:
+        g_b = grads[1]
+        res = RunResult(
+            kind="OK_GRAD",
+            shape=res.shape,
+            vals=res.vals,
+            shape_b=list(g_b.shape),
+            vals_b=[float(x) for x in g_b.reshape(-1).tolist()],
+        )
+    return res
+
+
 def run_pytorch_case(c: TestCase) -> RunResult:
     dt = torch.float32 if c.dtype == "f32" else torch.float64
+    is_bwd = c.op.endswith("_bwd")
     try:
         a = make_torch_tensor(c.shape_a, c.vals_a, dt)
         b = make_torch_tensor(c.shape_b, c.vals_b, dt) if c.shape_b is not None and c.vals_b is not None else None
+        if is_bwd:
+            a.requires_grad_(True)
+            if b is not None:
+                b.requires_grad_(True)
 
-        op = c.op
+        op = c.op[:-4] if is_bwd else c.op
         if op == "neg":
             out = torch.neg(a)
         elif op == "abs":
@@ -789,6 +925,8 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         else:
             raise ValueError(f"Unsupported op: {op}")
 
+        if is_bwd:
+            return pytorch_backward_result(out, [a] if b is None else [a, b])
         shape = list(out.shape)
         vals = [float(x) for x in out.reshape(-1).tolist()]
         return RunResult(kind="OK", shape=shape, vals=vals)
@@ -820,6 +958,26 @@ def compare_results(c: TestCase, blood: RunResult, pt: RunResult) -> tuple[bool,
 
     if blood.kind != pt.kind:
         return False, f"status mismatch: blood={blood.kind} ({blood.error or 'ok'}) vs pytorch={pt.kind} ({pt.error or 'ok'})"
+
+    if blood.kind == "OK_GRAD":
+        ok, reason = compare_results(
+            c,
+            RunResult(kind="OK", shape=blood.shape, vals=blood.vals),
+            RunResult(kind="OK", shape=pt.shape, vals=pt.vals),
+        )
+        if not ok:
+            return False, f"grad_a: {reason}"
+        if (blood.shape_b is None) != (pt.shape_b is None):
+            return False, "grad_b presence mismatch"
+        if blood.shape_b is not None:
+            ok, reason = compare_results(
+                c,
+                RunResult(kind="OK", shape=blood.shape_b, vals=blood.vals_b),
+                RunResult(kind="OK", shape=pt.shape_b, vals=pt.vals_b),
+            )
+            if not ok:
+                return False, f"grad_b: {reason}"
+        return True, ""
 
     if blood.kind == "OK_IDX":
         assert blood.indices is not None and pt.indices is not None

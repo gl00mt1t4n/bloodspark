@@ -158,7 +158,7 @@ test "Max, max_axis tie-splitting and mean_axis gradients" {
     assert abs_diff_f64(gx1[1], 0.5) < 1e-12
     assert abs_diff_f64(gx1[2], 0.0) < 1e-12
 
-    // 2. var_max_axis tie-splitting (keepdim=false and keepdim=true)
+    // 2. var_max_axis first-winner tie routing (matching PyTorch max(dim=axis))
     bloodspark.autograd.tape_reset(mut tape)
     let t2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [2.0, 2.0, 1.0, 3.0, 3.0, 3.0])?
     let x2 = bloodspark.autograd.tape_param(mut tape, t2)
@@ -168,12 +168,12 @@ test "Max, max_axis tie-splitting and mean_axis gradients" {
     let gx2_t = bloodspark.autograd.grad_of(g2, x2)?
     let gx2_c = bloodspark.tensor.tensor_contiguous(mut pool, gx2_t)?
     let gx2 = bloodspark.tensor.tensor_data_f64(pool, gx2_c)?
-    assert abs_diff_f64(gx2[0], 0.5) < 1e-12
-    assert abs_diff_f64(gx2[1], 0.5) < 1e-12
+    assert abs_diff_f64(gx2[0], 1.0) < 1e-12
+    assert abs_diff_f64(gx2[1], 0.0) < 1e-12
     assert abs_diff_f64(gx2[2], 0.0) < 1e-12
-    assert abs_diff_f64(gx2[3], 1.0 / 3.0) < 1e-12
-    assert abs_diff_f64(gx2[4], 1.0 / 3.0) < 1e-12
-    assert abs_diff_f64(gx2[5], 1.0 / 3.0) < 1e-12
+    assert abs_diff_f64(gx2[3], 1.0) < 1e-12
+    assert abs_diff_f64(gx2[4], 0.0) < 1e-12
+    assert abs_diff_f64(gx2[5], 0.0) < 1e-12
 
     // 3. var_mean_axis (keepdim=false)
     bloodspark.autograd.tape_reset(mut tape)

@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2026-12-30 — Live PyTorch Backward Parity Harness (168 cases) & VJP `NaN`/Tie Fixes
+- Extended `scripts/parity/diff_pytorch.py` and `scripts/parity/runner.blood` with live PyTorch `.backward()` parity across all 24 differentiable core ops (`168` backward cases using deterministic weighted-sum loss, bringing the CI parity gate to `736` total cases).
+- Fixed 4 real VJP divergences vs. PyTorch (`12 FAIL -> 0 FAIL`): `vjp_abs` `sign(NaN) = 0.0` (`src/autograd/tape.blood`), `vjp_relu` `NaN` passthrough via `!(x <= 0.0)`, `vjp_max` `NaN` winner routing, and `vjp_max_axis` first-winner tie & `NaN` routing (`src/autograd/reduce_act.blood`).
+
 ### 2026-12-29 — SIMD `f32` `tanh` Kernel
 - Added `simd_tanh_f32x8` (`src/ops/activation.blood`), an 8-wide rational kernel `x * P(x^2) / Q(x^2)`, and used it in `cpu_tanh_contig_f32`, which called the scalar `std.f32.tanh` for each element. Non-unit-stride views, scalar tails, and `f64` still use the `std` functions (unit-inner-stride rows route through `cpu_tanh_contig_f32`).
 - `tanh` on `256x128` `f32` went from `222 µs` to `18 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).

@@ -530,7 +530,7 @@ pub fn accumulate_grad(
 }
 
 // ---------------------------------------------------------------------------
-// Internal VJP kernel for Abs: dout * sign(x) (0 at x == 0, matching PyTorch)
+// Internal VJP kernel for Abs: dout * sign(x); sign is 0 at x == 0 and NaN (matching PyTorch)
 // ---------------------------------------------------------------------------
 
 priv fn abs_vjp_f32(
@@ -557,7 +557,7 @@ priv fn abs_vjp_f32(
         let r = std.simd.f32x8.select(
             zero < xv,
             dv,
-            std.simd.f32x8.select(xv < zero, std.simd.f32x8.neg(dv), std.simd.f32x8.select(xv == zero, zero, xv)),
+            std.simd.f32x8.select(xv < zero, std.simd.f32x8.neg(dv), zero),
         )
         std.simd.f32x8.store_slice(r, mut pool.f32_slab, dst.base + i)
         i += 8
@@ -569,10 +569,8 @@ priv fn abs_vjp_f32(
             pool.f32_slab[dst.base + i] = dv
         } else if xv < 0.0 {
             pool.f32_slab[dst.base + i] = -dv
-        } else if xv == 0.0 {
-            pool.f32_slab[dst.base + i] = 0.0
         } else {
-            pool.f32_slab[dst.base + i] = xv
+            pool.f32_slab[dst.base + i] = 0.0
         }
         i += 1
     }
@@ -604,7 +602,7 @@ priv fn abs_vjp_f64(
         let r = std.simd.f64x4.select(
             zero < xv,
             dv,
-            std.simd.f64x4.select(xv < zero, std.simd.f64x4.neg(dv), std.simd.f64x4.select(xv == zero, zero, xv)),
+            std.simd.f64x4.select(xv < zero, std.simd.f64x4.neg(dv), zero),
         )
         std.simd.f64x4.store_slice(r, mut pool.f64_slab, dst.base + i)
         i += 4
@@ -616,10 +614,8 @@ priv fn abs_vjp_f64(
             pool.f64_slab[dst.base + i] = dv
         } else if xv < 0.0 {
             pool.f64_slab[dst.base + i] = -dv
-        } else if xv == 0.0 {
-            pool.f64_slab[dst.base + i] = 0.0
         } else {
-            pool.f64_slab[dst.base + i] = xv
+            pool.f64_slab[dst.base + i] = 0.0
         }
         i += 1
     }
