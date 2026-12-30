@@ -9,12 +9,12 @@ namespace bloodspark_parity
 // Input (`cases.txt`, one case per line, `|`-separated, 8 fields):
 //   id|op|dtype|shape_a|vals_a|shape_b|vals_b|param
 //
-// Output (`out.txt`, one result per line, `|`-separated, 4 fields):
+// Output (`out.txt`, one result per line, `|`-separated):
 //   - Tensor ok:       id|OK|<shape>|<vals>
 //   - Scalar idx ok:   id|OK_IDX|SCALAR|<u64>
 //   - Vec idx ok:      id|OK_IDX|<len>|<i0,i1,...>  (or EMPTY if len 0)
 //   - Typed error:     id|ERR|<ErrorTypeName>
-//   - Backward ok:     id|OK_GRAD|<shape_a>|<vals_a>|<shape_b>|<vals_b>  (`-|-` for unary)
+//   - Backward ok:     id|OK_GRAD|<shape_a>|<vals_a>|<shape_b>|<vals_b>[|<shape_c>|<vals_c>]  (`-|-` for unary)
 //
 // Backward ops are named `<op>_bwd`. Loss = y when y is scalar, else
 // sum(y * w) with w[i] = ((i % 7) + 1) * 0.5 (exact in f32 and f64).
@@ -140,6 +140,27 @@ priv fn parse_tensor(
         let vals = parse_f32_vals(vals_s)?
         bloodspark.from_slice_f32(mut pool, dims.view_of(), vals.view_of())?
     }
+}
+
+priv fn parse_layernorm_param(
+    mut pool: bloodspark.storage.StoragePool,
+    is_f64: bool,
+    shape_b: str,
+    param: str,
+) -> (f64, bloodspark.tensor.Tensor) fails {
+    std.Malformed,
+    std.Overflow,
+    ProtocolError,
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let parts = std.text.split(param, ";")
+    if parts.len() != 2 {
+        fail ProtocolError { msg: "expected eps;bias_vals" }
+    }
+    let eps = parse_f64_val(parts[0])?
+    let bias = parse_tensor(mut pool, is_f64, shape_b, parts[1])?
+    (eps, bias)
 }
 
 priv fn parse_axis_keepdim(param: str) -> (u64, bool) fails {
@@ -432,13 +453,64 @@ priv fn run_bwd_case(
     bloodspark.storage.DtypeMismatch,
     bloodspark.ops.reduce.EmptyReduction,
     bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
     bloodspark.autograd.MissingGrad,
 } {
-    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul"
     let tape = bloodspark.tape_new()
     let va = bloodspark.tape_param(mut tape, a)
+    if base == "rmsnorm" {
+        let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let eps = parse_f64_val(param)?
+        let layer = bloodspark.rmsnorm_from_weight(weight, eps)?
+        let rv = bloodspark.rmsnorm_bind(mut tape, layer)
+        let y = bloodspark.rmsnorm_forward(mut pool, mut tape, rv, va)?
+        let loss = if y.tensor.layout.numel == 1 {
+            y
+        } else {
+            let w = bwd_weight(mut pool, tensor_dims(y.tensor), y.tensor.layout.numel, is_f64)?
+            let wv = bloodspark.tape_const(mut tape, w)
+            let yw = bloodspark.var_mul(mut pool, mut tape, y, wv)?
+            bloodspark.var_sum(mut pool, mut tape, yw)?
+        }
+        let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+        let out = std.text.with_capacity(128)
+        std.text.push(mut out, case_id)
+        std.text.push(mut out, "|OK_GRAD|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, va)?, is_f64)?)
+        std.text.push(mut out, "|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, rv.w)?, is_f64)?)
+        return out
+    }
+    if base == "layernorm" {
+        let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let (eps, bias) = parse_layernorm_param(mut pool, is_f64, shape_b, param)?
+        let layer = bloodspark.layernorm_from_params(weight, bias, eps)?
+        let lv = bloodspark.layernorm_bind(mut tape, layer)
+        let y = bloodspark.layernorm_forward(mut pool, mut tape, lv, va)?
+        let loss = if y.tensor.layout.numel == 1 {
+            y
+        } else {
+            let w = bwd_weight(mut pool, tensor_dims(y.tensor), y.tensor.layout.numel, is_f64)?
+            let wv = bloodspark.tape_const(mut tape, w)
+            let yw = bloodspark.var_mul(mut pool, mut tape, y, wv)?
+            bloodspark.var_sum(mut pool, mut tape, yw)?
+        }
+        let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+        let out = std.text.with_capacity(192)
+        std.text.push(mut out, case_id)
+        std.text.push(mut out, "|OK_GRAD|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, va)?, is_f64)?)
+        std.text.push(mut out, "|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, lv.w)?, is_f64)?)
+        std.text.push(mut out, "|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, lv.b)?, is_f64)?)
+        return out
+    }
+    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul"
     let vb = if binary {
         let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         bloodspark.tape_param(mut tape, b)
@@ -484,6 +556,9 @@ priv fn run_case(
     bloodspark.storage.DtypeMismatch,
     bloodspark.ops.reduce.EmptyReduction,
     bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
     bloodspark.layout.CannotSqueezeNonUnitDim,
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
@@ -656,6 +731,22 @@ priv fn run_case(
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
 
+    // --- Normalization (2) ---
+    if op == "rmsnorm" {
+        let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let eps = parse_f64_val(param)?
+        let layer = bloodspark.rmsnorm_from_weight(weight, eps)?
+        let y = bloodspark.rmsnorm_eval(mut pool, layer, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "layernorm" {
+        let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let (eps, bias) = parse_layernorm_param(mut pool, is_f64, shape_b, param)?
+        let layer = bloodspark.layernorm_from_params(weight, bias, eps)?
+        let y = bloodspark.layernorm_eval(mut pool, layer, a)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
     fail ProtocolError { msg: "unknown op" }
 }
 
@@ -678,6 +769,9 @@ priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> st
         bloodspark.storage.DtypeMismatch { .. } => "${case_id}|ERR|DtypeMismatch"
         bloodspark.ops.reduce.EmptyReduction { .. } => "${case_id}|ERR|EmptyReduction"
         bloodspark.ops.matmul.MatmulShapeMismatch { .. } => "${case_id}|ERR|MatmulShapeMismatch"
+        bloodspark.nn.InvalidNormDim { .. } => "${case_id}|ERR|InvalidNormDim"
+        bloodspark.nn.InvalidNormEps { .. } => "${case_id}|ERR|InvalidNormEps"
+        bloodspark.nn.InvalidNormShape { .. } => "${case_id}|ERR|InvalidNormShape"
         bloodspark.layout.CannotSqueezeNonUnitDim { .. } => "${case_id}|ERR|CannotSqueezeNonUnitDim"
         bloodspark.autograd.NonScalarBackward { .. } => "${case_id}|ERR|NonScalarBackward"
         bloodspark.autograd.InvalidNodeId { .. } => "${case_id}|ERR|InvalidNodeId"
