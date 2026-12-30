@@ -95,6 +95,18 @@ priv fn cpu_rmsnorm_fwd_f32(
             sum_sq += xv * xv
             j += 1
         }
+        // Guard against f32 lane overflow (|x| > ~1e19) or underflow (|x| < ~1e-19) in x^2:
+        // recompute the row reduction in f64 on the cold path, preserving 8-wide f32x8 speed.
+        if !sum_sq.is_finite() || sum_sq < 1e-12 {
+            let exact_sq: f64 = 0.0
+            let jj: u64 = 0
+            while jj < d {
+                let xv = slab[rx + jj].to_f64()
+                exact_sq += xv * xv
+                jj += 1
+            }
+            sum_sq = exact_sq
+        }
 
         let inv_rms: f32 = (1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)).to_f32()
         let v_inv = std.simd.f32x8.splat(inv_rms)
@@ -307,6 +319,21 @@ priv fn cpu_rmsnorm_bwd_f32(
             sum_sq += xv * xv
             dot += uv * xv
             j += 1
+        }
+        if !sum_sq.is_finite() || sum_sq < 1e-12 || !dot.is_finite() {
+            let exact_sq: f64 = 0.0
+            let exact_dot: f64 = 0.0
+            let jj: u64 = 0
+            while jj < d {
+                let xv = slab[rx + jj].to_f64()
+                let dyv = slab[rdy + jj].to_f64()
+                let uv = if has_weight { dyv * slab[w_off + jj].to_f64() } else { dyv }
+                exact_sq += xv * xv
+                exact_dot += uv * xv
+                jj += 1
+            }
+            sum_sq = exact_sq
+            dot = exact_dot
         }
 
         let inv_rms_f64 = 1.0 / std.f64.sqrt(sum_sq / d_f64 + eps)
@@ -681,10 +708,74 @@ pub fn vjp_rmsnorm(
 ) -> RmsNormGrads fails {
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
 } {
     let need_dx = mask.need_dx
     let has_weight = w.id.gen != 0
     let do_dw = mask.need_dw && has_weight
+
+    if x.layout.rank == 0 {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: 0,
+            dst_rank: 1,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 1,
+        }
+    }
+    if dout.layout.rank != x.layout.rank {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: dout.layout.rank,
+            dst_rank: x.layout.rank,
+            axis: 0,
+            src_dim: 0,
+            dst_dim: 0,
+        }
+    }
+    let ax: u64 = 0
+    while ax < x.layout.rank {
+        if dout.layout.shape[ax] != x.layout.shape[ax] {
+            fail bloodspark.layout.BroadcastIncompatible {
+                src_rank: dout.layout.rank,
+                dst_rank: x.layout.rank,
+                axis: ax,
+                src_dim: dout.layout.shape[ax],
+                dst_dim: x.layout.shape[ax],
+            }
+        }
+        ax += 1
+    }
+    let d = x.layout.shape[x.layout.rank - 1]
+    if d == 0 {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: x.layout.rank,
+            dst_rank: x.layout.rank,
+            axis: x.layout.rank - 1,
+            src_dim: 0,
+            dst_dim: 1,
+        }
+    }
+    if has_weight {
+        if w.layout.rank != 1 {
+            fail bloodspark.layout.BroadcastIncompatible {
+                src_rank: w.layout.rank,
+                dst_rank: 1,
+                axis: 0,
+                src_dim: 0,
+                dst_dim: d,
+            }
+        }
+        if w.layout.shape[0] != d {
+            fail bloodspark.layout.BroadcastIncompatible {
+                src_rank: 1,
+                dst_rank: 1,
+                axis: 0,
+                src_dim: w.layout.shape[0],
+                dst_dim: d,
+            }
+        }
+    }
+
     let xc = bloodspark.tensor.tensor_contiguous(mut pool, x)?
     let dyc = bloodspark.tensor.tensor_contiguous(mut pool, dout)?
     let wc = if has_weight {
@@ -693,9 +784,8 @@ pub fn vjp_rmsnorm(
         norm_sentinel_tensor(xc.dtype)
     }
 
-    let d = xc.layout.shape[xc.layout.rank - 1]
     let numel = xc.layout.numel
-    let rows = if d > 0 { numel / d } else { 0 }
+    let rows = numel / d
 
     let dx_layout = bloodspark.layout.layout_from_shape_arr(xc.layout.rank, xc.layout.shape)
     let dw_layout = if do_dw {

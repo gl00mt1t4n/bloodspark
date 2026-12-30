@@ -198,3 +198,94 @@ test "RmsNorm rejects invalid dim, eps, and mismatched input shapes" {
     }
     assert bad_shape
 }
+
+test "RmsNorm f32 extreme finite overflow and underflow (eps=0)" {
+    let pool = bloodspark.storage.pool_new()
+    let layer = rmsnorm_init_f32(mut pool, 16, 0.0)?
+    let dy = bloodspark.tensor.tensor_ones_f32(mut pool, [1, 16])?
+
+    // Large finite values whose f32 squares overflow (> 3.4e38)
+    let big_x = bloodspark.tensor.tensor_full_f32(mut pool, [1, 16], 1.0e20)?
+    let big_y = rmsnorm_eval(mut pool, layer, big_x)?
+    let big_ys = bloodspark.tensor.tensor_data_f32(pool, big_y)?
+    let i: u64 = 0
+    while i < 16 {
+        assert std.f32.abs(big_ys[i] - 1.0) < 1e-5
+        i += 1
+    }
+    let big_g = vjp_rmsnorm(mut pool, big_x, layer.weight, dy, 0.0, RmsNormGradMask { need_dx: true, need_dw: true })?
+    let big_dx = bloodspark.tensor.tensor_data_f32(pool, big_g.dx)?
+    let big_dw = bloodspark.tensor.tensor_data_f32(pool, big_g.dw)?
+    let j: u64 = 0
+    while j < 16 {
+        assert big_dx[j].is_finite() && std.f32.abs(big_dx[j]) < 1e-5
+        assert std.f32.abs(big_dw[j] - 1.0) < 1e-5
+        j += 1
+    }
+
+    // Tiny finite values whose f32 squares underflow (< 1.17e-38)
+    let tiny_x = bloodspark.tensor.tensor_full_f32(mut pool, [1, 16], 1.0e-25)?
+    let tiny_y = rmsnorm_eval(mut pool, layer, tiny_x)?
+    let tiny_ys = bloodspark.tensor.tensor_data_f32(pool, tiny_y)?
+    let k: u64 = 0
+    while k < 16 {
+        assert std.f32.abs(tiny_ys[k] - 1.0) < 1e-5
+        k += 1
+    }
+    let tiny_g = vjp_rmsnorm(mut pool, tiny_x, layer.weight, dy, 0.0, RmsNormGradMask { need_dx: true, need_dw: true })?
+    let tiny_dx = bloodspark.tensor.tensor_data_f32(pool, tiny_g.dx)?
+    let tiny_dw = bloodspark.tensor.tensor_data_f32(pool, tiny_g.dw)?
+    let m: u64 = 0
+    while m < 16 {
+        // Scale of d(RMSNorm)/dx is O(inv_rms) = O(1e25); f32 cancellation is <= 1e-6 * inv_rms.
+        assert tiny_dx[m].is_finite() && std.f32.abs(tiny_dx[m]) < 1.0e19
+        assert std.f32.abs(tiny_dw[m] - 1.0) < 1e-5
+        m += 1
+    }
+}
+
+test "RmsNorm vjp rejects malformed ranks and shapes" {
+    let pool = bloodspark.storage.pool_new()
+    let mask = RmsNormGradMask { need_dx: true, need_dw: true }
+    let w4 = bloodspark.tensor.tensor_ones_f32(mut pool, [4])?
+
+    // Rank-0 x
+    let scalar_x = bloodspark.tensor.tensor_ones_f32(mut pool, [])?
+    let bad_rank0 = try {
+        let _ = vjp_rmsnorm(mut pool, scalar_x, w4, scalar_x, 1e-5, mask)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { src_rank, .. } => src_rank == 0
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_rank0
+
+    // Mismatched dout shape
+    let x24 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 4])?
+    let dy25 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 5])?
+    let bad_dout = try {
+        let _ = vjp_rmsnorm(mut pool, x24, w4, dy25, 1e-5, mask)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { axis, src_dim, dst_dim, .. } =>
+            axis == 1 && src_dim == 5 && dst_dim == 4
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_dout
+
+    // Mismatched weight length
+    let w5 = bloodspark.tensor.tensor_ones_f32(mut pool, [5])?
+    let dy24 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 4])?
+    let bad_w = try {
+        let _ = vjp_rmsnorm(mut pool, x24, w5, dy24, 1e-5, mask)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { src_dim, dst_dim, .. } =>
+            src_dim == 5 && dst_dim == 4
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_w
+}
