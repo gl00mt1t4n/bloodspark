@@ -57,6 +57,8 @@ pub enum OpKind {
     Sigmoid
     Tanh
     Silu
+    Gelu
+    GeluTanh
     Softmax
     LogSoftmax
     // MatMul & views
@@ -691,6 +693,30 @@ priv fn abs_vjp_f64(
 // Differentiable Forward Ops: Binary Elemwise, Unary, Scalar, Full Sum
 // ---------------------------------------------------------------------------
 
+pub fn var_gelu(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.activation.tensor_gelu(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .Gelu, a, out, 0, 0, false, 0.0)
+}
+
+pub fn var_gelu_tanh(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.activation.tensor_gelu_tanh(mut pool, a.tensor)?
+    tape_push_unary(mut tape, .GeluTanh, a, out, 0, 0, false, 0.0)
+}
+
 pub fn var_add(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: Tape,
@@ -1105,6 +1131,18 @@ pub fn tape_backward_into(
                 .Silu => {
                     if in0_rg {
                         let g0 = bloodspark.autograd.reduce_act.vjp_silu(mut pool, tape.nodes[idx].saved0, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Gelu => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_gelu(mut pool, tape.nodes[idx].saved0, dout)?
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .GeluTanh => {
+                    if in0_rg {
+                        let g0 = bloodspark.autograd.reduce_act.vjp_gelu_tanh(mut pool, tape.nodes[idx].saved0, dout)?
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },

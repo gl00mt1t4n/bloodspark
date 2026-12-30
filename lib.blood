@@ -612,6 +612,20 @@ pub fn silu(
     bloodspark.ops.activation.tensor_silu(mut pool, x)?
 }
 
+pub fn gelu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    bloodspark.ops.activation.tensor_gelu(mut pool, x)?
+}
+
+pub fn gelu_tanh(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    bloodspark.ops.activation.tensor_gelu_tanh(mut pool, x)?
+}
+
 pub fn softmax(
     mut pool: bloodspark.storage.StoragePool,
     x: bloodspark.tensor.Tensor,
@@ -972,6 +986,22 @@ pub fn var_silu(
     a: bloodspark.autograd.Var,
 ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
     bloodspark.autograd.reduce_act.var_silu(mut pool, mut tape, a)?
+}
+
+pub fn var_gelu(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    bloodspark.autograd.var_gelu(mut pool, mut tape, a)?
+}
+
+pub fn var_gelu_tanh(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    bloodspark.autograd.var_gelu_tanh(mut pool, mut tape, a)?
 }
 
 pub fn var_softmax(

@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — AVX2 SIMD `GELU` (Exact `erf` + `tanh` Approx), VJPs, Live PyTorch Parity & `1T` Benchmarks
+- Implemented pure-Blood high-precision `erf_f64` (Cody rational Chebyshev, `< 1e-15` max error), `simd_erf_f32x8` (Abramowitz & Stegun 7.1.26, `< 1.4e-7` error), and 8-wide AVX2 SIMD `tensor_gelu` + `tensor_gelu_tanh` (reusing `simd_tanh_f32x8`) in `src/ops/activation.blood`, preserving `@budget(max_heap_allocs: 0)` on warmed pools and exact continuous limits at `±Inf`.
+- Added `OpKind.Gelu` / `OpKind.GeluTanh`, `var_gelu` / `var_gelu_tanh`, and fused backward VJPs `vjp_gelu` / `vjp_gelu_tanh` (`src/autograd/reduce_act.blood`, `src/autograd/tape.blood`) verified by 25-trial `pkg/verify` `f64` finite-difference `gradcheck` tests (`src/autograd/gradcheck_tests.blood`).
+- Exported `gelu`, `gelu_tanh`, `var_gelu`, and `var_gelu_tanh` from `lib.blood` (`193` root `pub fn`s, `553` `api.golden` `pub fn`s), wired all 4 forward/backward ops into `scripts/parity/{runner.blood,diff_pytorch.py}` (`830` total live PyTorch parity cases, `0` unexpected failures), and recorded `1T` benchmarks in `benchmarks/README.md` (`gelu_tanh_262k` `198.24 µs` = `4.59×` faster than PyTorch `1T` `909.52 µs` and `3.06×` faster than PyTorch `16T` `606.32 µs`).
+
 ### 2026-12-30 — Pre-`1.0` README Warning & Basic User-Facing Docs
 - Updated `README.md` with a prominent top-level pre-`1.0` / non-production warning banner, a `v0.1.2` vs. `v0.2` in-progress status snapshot, and a dedicated Documentation section.
 - Added user-facing docs under `docs/`: `docs/README.md` (docs hub), `docs/getting-started.md` (`StoragePool`, `Tensor`, `Tape`/`GradStore`, capabilities, `BSPK` checkpoints, and PyTorch differences), and `docs/api-reference.md` (task-grouped `bloodspark.*` reference synced to `lib.blood`).

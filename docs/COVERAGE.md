@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`189` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`530` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`736` live PyTorch differential cases: `568` fwd + `168` bwd, `0` unexpected failures).
+> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`193` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`553` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`830` live PyTorch differential cases: `630` fwd + `200` bwd, `0` unexpected failures).
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -32,7 +32,7 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | :-: | :--- | ---: | ---: | ---: | ---: | ---: |
 | 1 | Tensors, Creation, Storage & Views | 11 | 15 | 0 | 9 | 35 |
 | 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 1 | 12 | 24 |
-| 3 | Activations | 2 | 4 | 1 | 6 | 13 |
+| 3 | Activations | 3 | 4 | 0 | 6 | 13 |
 | 4 | Reductions & Linear Algebra | 2 | 7 | 1 | 11 | 21 |
 | 5 | Indexing, Shape & Masking | 0 | 1 | 6 | 13 | 20 |
 | 6 | Autograd Engine | 3 | 3 | 0 | 6 | 12 |
@@ -40,7 +40,7 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 0 | 2 | 1 | 7 | 10 |
 | 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **26** | **49** | **17** | **90** | **182** |
+| | **Total** | **27** | **49** | **16** | **90** | **182** |
 
 ---
 
@@ -174,7 +174,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `F.silu` (Swish) | `PARTIAL` | `silu`, `var_silu` (`lib.blood` -> `src/ops/activation.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd, `f64` gradcheck | Missing `inplace=True` kwarg (`cpu_silu_contig_f64` is a pure scalar loop, `0` `f64x4` SIMD) |
 | `F.softmax` | `PARTIAL` | `softmax`, `var_softmax` (`lib.blood` -> `src/ops/activation.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd, `f64` gradcheck | Missing `dtype=` kwarg & negative `dim`; 0-D `axis=0` fails `AxisOutOfBounds`; Pass-1 `row_max` uses `if v > row_max` / `f32x8.reduce_max` which swallows `NaN` (unlike `reduce.blood`'s `simd_max_nan_f32x8`)|
 | `F.log_softmax` | `PARTIAL` | `log_softmax`, `var_log_softmax` (`lib.blood` -> `src/ops/activation.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd, `f64` gradcheck, 500-trial `pkg/verify` | Missing `dtype=` kwarg & negative `dim`; 0-D `axis=0` fails `AxisOutOfBounds`; Pass-1 `row_max` uses `if v > row_max` / `f32x8.reduce_max` which swallows `NaN` (unlike `reduce.blood`'s `simd_max_nan_f32x8`)|
-| `F.gelu` (`approximate='none'` / `'tanh'`) | `NEEDED-V0.2` | — (`src/ops/activation.blood` + `src/autograd/reduce_act.blood`, `v0.2`) | — | Needed for ViT & Tiny GPT Transformer MLP blocks |
+| `F.gelu` (`approximate='none'` / `'tanh'`) | `SHIPPED` | `gelu`, `gelu_tanh`, `var_gelu`, `var_gelu_tanh` (`lib.blood` -> `src/ops/activation.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd, `f64` gradcheck, `0`-alloc budget | Exact `erf` (`gelu`) and `tanh` approx (`gelu_tanh`); continuous limits at `±Inf` |
 | `F.leaky_relu` | `DEFERRED` | — | — | Not implemented (`v0.3+`) |
 | `F.elu` / `F.celu` / `F.selu` | `DEFERRED` | — | — | Not implemented |
 | `F.softplus` | `DEFERRED` | — | — | Not implemented |

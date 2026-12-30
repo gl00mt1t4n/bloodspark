@@ -51,6 +51,8 @@ lib.blood :: pub fn from_slice_f64( mut pool: bloodspark.storage.StoragePool, di
 lib.blood :: pub fn full_f32( mut pool: bloodspark.storage.StoragePool, dims: [u64], val: f32, ) -> bloodspark.tensor.Tensor fails { bloodspark.layout.RankOverflow }
 lib.blood :: pub fn full_f64( mut pool: bloodspark.storage.StoragePool, dims: [u64], val: f64, ) -> bloodspark.tensor.Tensor fails { bloodspark.layout.RankOverflow }
 lib.blood :: pub fn full_like( mut pool: bloodspark.storage.StoragePool, t: bloodspark.tensor.Tensor, val: f64, ) -> bloodspark.tensor.Tensor
+lib.blood :: pub fn gelu( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
+lib.blood :: pub fn gelu_tanh( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 lib.blood :: pub fn get_f32( pool: bloodspark.storage.StoragePool, t: bloodspark.tensor.Tensor, coords: [u64], ) -> f32 fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.RankOverflow, bloodspark.layout.IndexOutOfBounds, }
 lib.blood :: pub fn get_f64( pool: bloodspark.storage.StoragePool, t: bloodspark.tensor.Tensor, coords: [u64], ) -> f64 fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.RankOverflow, bloodspark.layout.IndexOutOfBounds, }
 lib.blood :: pub fn grad_has(store: bloodspark.autograd.GradStore, v: bloodspark.autograd.Var) -> bool
@@ -157,6 +159,8 @@ lib.blood :: pub fn var_clone(v: bloodspark.autograd.Var) -> bloodspark.autograd
 lib.blood :: pub fn var_detach(v: bloodspark.autograd.Var) -> bloodspark.autograd.Var
 lib.blood :: pub fn var_div( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, b: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, }
 lib.blood :: pub fn var_exp( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
+lib.blood :: pub fn var_gelu( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
+lib.blood :: pub fn var_gelu_tanh( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 lib.blood :: pub fn var_log( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 lib.blood :: pub fn var_log_softmax( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, axis: u64, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, }
 lib.blood :: pub fn var_matmul( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, b: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.ops.matmul.MatmulShapeMismatch, bloodspark.layout.BroadcastIncompatible, }
@@ -222,6 +226,8 @@ src/autograd/reduce_act.blood :: pub fn var_silu( mut pool: bloodspark.storage.S
 src/autograd/reduce_act.blood :: pub fn var_softmax( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, axis: u64, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, }
 src/autograd/reduce_act.blood :: pub fn var_sum_axis( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, axis: u64, keepdim: bool, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, }
 src/autograd/reduce_act.blood :: pub fn var_tanh( mut pool: bloodspark.storage.StoragePool, mut tape: bloodspark.autograd.Tape, a: bloodspark.autograd.Var, ) -> bloodspark.autograd.Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/autograd/reduce_act.blood :: pub fn vjp_gelu( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/autograd/reduce_act.blood :: pub fn vjp_gelu_tanh( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/autograd/reduce_act.blood :: pub fn vjp_log_softmax( mut pool: bloodspark.storage.StoragePool, out: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, axis: u64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, bloodspark.layout.BroadcastIncompatible, }
 src/autograd/reduce_act.blood :: pub fn vjp_max( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, out: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/autograd/reduce_act.blood :: pub fn vjp_max_axis( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, out: bloodspark.tensor.Tensor, dout: bloodspark.tensor.Tensor, axis: u64, keepdim: bool, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
@@ -265,6 +271,8 @@ src/autograd/tape.blood :: pub fn var_clone(v: Var) -> Var
 src/autograd/tape.blood :: pub fn var_detach(v: Var) -> Var
 src/autograd/tape.blood :: pub fn var_div( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, b: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, }
 src/autograd/tape.blood :: pub fn var_exp( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/autograd/tape.blood :: pub fn var_gelu( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/autograd/tape.blood :: pub fn var_gelu_tanh( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/autograd/tape.blood :: pub fn var_log( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/autograd/tape.blood :: pub fn var_mul( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, b: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, }
 src/autograd/tape.blood :: pub fn var_mul_scalar_f32( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, s: f32, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
@@ -437,6 +445,14 @@ src/nn/optim.blood :: pub fn sgd_param_state_new( mut pool: bloodspark.storage.S
 src/nn/optim.blood :: pub fn sgd_step_param( mut pool: bloodspark.storage.StoragePool, param: bloodspark.tensor.Tensor, grad: bloodspark.tensor.Tensor, mut state: SgdParamState, cfg: SgdConfig, ) fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.NonContiguousView, ParamGradMismatch, }
 src/nn/optim.blood :: pub fn sgd_step_tape( mut pool: bloodspark.storage.StoragePool, mut opt: Sgd, tape: bloodspark.autograd.Tape, grads: bloodspark.autograd.GradStore, ) -> u64 fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.NonContiguousView, ParamGradMismatch, }
 src/nn/optim.blood :: pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd
+src/ops/activation.blood :: pub fn cpu_gelu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64)
+src/ops/activation.blood :: pub fn cpu_gelu_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64)
+src/ops/activation.blood :: pub fn cpu_gelu_strided_f32( mut slab: [f32], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
+src/ops/activation.blood :: pub fn cpu_gelu_strided_f64( mut slab: [f64], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
+src/ops/activation.blood :: pub fn cpu_gelu_tanh_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64)
+src/ops/activation.blood :: pub fn cpu_gelu_tanh_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64)
+src/ops/activation.blood :: pub fn cpu_gelu_tanh_strided_f32( mut slab: [f32], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
+src/ops/activation.blood :: pub fn cpu_gelu_tanh_strided_f64( mut slab: [f64], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
 src/ops/activation.blood :: pub fn cpu_log_softmax_inner_f32( mut slab: [f32], src_off: u64, dst_off: u64, rows: u64, cols: u64, )
 src/ops/activation.blood :: pub fn cpu_log_softmax_inner_f64( mut slab: [f64], src_off: u64, dst_off: u64, rows: u64, cols: u64, )
 src/ops/activation.blood :: pub fn cpu_log_softmax_strided_f32( mut slab: [f32], src_base: u64, layout: bloodspark.layout.Layout, axis: u64, dst_base: u64, dst_layout: bloodspark.layout.Layout, )
@@ -461,10 +477,17 @@ src/ops/activation.blood :: pub fn cpu_tanh_contig_f32(mut slab: [f32], src_off:
 src/ops/activation.blood :: pub fn cpu_tanh_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64)
 src/ops/activation.blood :: pub fn cpu_tanh_strided_f32( mut slab: [f32], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
 src/ops/activation.blood :: pub fn cpu_tanh_strided_f64( mut slab: [f64], src_base: u64, layout: bloodspark.layout.Layout, dst_base: u64, )
+src/ops/activation.blood :: pub fn erf_f32(x: f32) -> f32
+src/ops/activation.blood :: pub fn erf_f64(x: f64) -> f64
 src/ops/activation.blood :: pub fn scalar_sigmoid_f32(x: f32) -> f32
 src/ops/activation.blood :: pub fn scalar_sigmoid_f64(x: f64) -> f64
+src/ops/activation.blood :: pub fn simd_erf_f32x8(z: simd<f32, 8>) -> simd<f32, 8>
+src/ops/activation.blood :: pub fn simd_gelu_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
+src/ops/activation.blood :: pub fn simd_gelu_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
 src/ops/activation.blood :: pub fn simd_sigmoid_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
 src/ops/activation.blood :: pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8>
+src/ops/activation.blood :: pub fn tensor_gelu( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
+src/ops/activation.blood :: pub fn tensor_gelu_tanh( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/ops/activation.blood :: pub fn tensor_log_softmax( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, axis: u64, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.AxisOutOfBounds, }
 src/ops/activation.blood :: pub fn tensor_relu( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/ops/activation.blood :: pub fn tensor_sigmoid( mut pool: bloodspark.storage.StoragePool, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
