@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`168` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`492` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`736` live PyTorch differential cases: `568` fwd + `168` bwd, `0` unexpected failures).
+> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`168` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`500` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`736` live PyTorch differential cases: `568` fwd + `168` bwd, `0` unexpected failures).
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
