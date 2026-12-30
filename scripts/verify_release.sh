@@ -143,8 +143,9 @@ sed -i "s/__PKG_VER__/$PKG_VER/g" "$TMP_DIR/main.blood"
 echo "ok: external consumer fetched via .Git, compiled & passed"
 
 echo ""
-echo "[5/7] Public API golden snapshot (tests/invariants/api.golden) ..."
+echo "[5/7] Public API golden snapshot & PyTorch coverage sync ..."
 python3 "$ROOT/scripts/check_api_golden.py"
+python3 "$ROOT/scripts/check_coverage.py"
 
 echo ""
 echo "[6/7] Version & toolchain sync ..."
@@ -157,7 +158,7 @@ if [ "$SKIP_HYGIENE" -eq 1 ]; then
 else
   echo "[7/7] Public repo hygiene & private-leak guard ..."
   BAD=0
-  for f in .omp/AGENTS.md BLUEPRINT.md BLUEPRINT.html GOVERNANCE_BLUEPRINT.md GOVERNANCE_BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
+  for f in .omp/AGENTS.md blueprints BLUEPRINT.md BLUEPRINT.html GOVERNANCE_BLUEPRINT.md GOVERNANCE_BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
     if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
       echo "ERROR: local-only file is still tracked in git: $f" >&2
       BAD=1

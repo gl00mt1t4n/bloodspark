@@ -101,6 +101,7 @@ NumPy runs a handwritten backward pass over OpenBLAS (`1T`); PyTorch uses MKL (`
 - [`scripts/`](./scripts/) — `verify_release.sh` release gate and `parity/` live PyTorch differential harness
 - [`docs/handbook/README.md`](./docs/handbook/README.md) — Engineering Handbook (architecture, change playbook, governance, engineering log)
 - [`docs/adr/README.md`](./docs/adr/README.md) — Architecture Decision Records (`0001`–`0005`)
+- [`docs/COVERAGE.md`](./docs/COVERAGE.md) — CI-enforced PyTorch surface & parity ledger (`SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED` + exact missing kwargs)
 - [`docs/roadmap.md`](./docs/roadmap.md) — current boundaries, remaining kernel gaps, and planned milestones
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`AGENTS.md`](./AGENTS.md) & [`SOURCERY.md`](./SOURCERY.md) — contributor workflow, coding-agent rules, and automated review guide
 

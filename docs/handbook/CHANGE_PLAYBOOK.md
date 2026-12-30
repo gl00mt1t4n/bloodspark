@@ -8,7 +8,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 
 | If you change... | You MUST also update / run... |
 | :--- | :--- |
-| A `pub fn` in `lib.blood` | `tests/invariants/manifest.blood`, its referenced test file in `tests/`, `tests/invariants/api.golden` (`--update`), and `var_<name>` if `diff: true` |
+| A `pub fn` in `lib.blood` | `tests/invariants/manifest.blood`, its referenced test file in `tests/`, `tests/invariants/api.golden` (`--update`), `docs/COVERAGE.md` (verified by `scripts/check_coverage.py`), and `var_<name>` if `diff: true` |
 | A `pub fn` in `src/**/*.blood` | `tests/invariants/api.golden` (`--update`) — or make it `priv fn` if internal-only; sibling `*_tests.blood` |
 | A math op / kernel in `src/ops/` | SIMD + strided paths, IEEE-754 `NaN` tests, `scripts/parity/diff_pytorch.py` (+ `runner.blood`), `f64` `gradcheck`, `tests/invariants/` op laws, `1T` benchmarks |
 | Autograd, `nn`, or `io` (`src/{autograd,nn,io}/`) | Sibling `*_tests.blood`, `@budget(max_heap_allocs: 0)` check, `BSPK` round-trip tests (if `io`), `examples/` smoke check |

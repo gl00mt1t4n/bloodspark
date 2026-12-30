@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — Public PyTorch Coverage Matrix & Anti-Drift CI Gate
+- Added [`docs/COVERAGE.md`](../COVERAGE.md), a verified PyTorch vs. BloodSpark surface ledger covering `181` surfaces across `10` subsystems (`25 SHIPPED`, `48 PARTIAL`, `18 NEEDED-V0.2`, `90 DEFERRED`), explicitly documenting missing PyTorch kwargs, semantic divergences (Bucket 2 Fix Queue), and `v0.2` critical-path primitives.
+- Added [`scripts/check_coverage.py`](../../scripts/check_coverage.py) enforcing 3 invariants in `< 1s`: 100% `lib.blood` public API sync (`168` `pub fn`s), Top Summary Dashboard integrity (`0` mismatches), and `tests/invariants/manifest.blood` + `scripts/parity/diff_pytorch.py` live parity proof sync.
+- Wired `scripts/check_coverage.py` into `scripts/verify_release.sh` step `[5/7]` and `.github/workflows/ci.yml` (`PR Protocol & Governance`), added `blueprints` to the `[7/7]` public hygiene guard, and linked `docs/COVERAGE.md` from `README.md` and `docs/handbook/CHANGE_PLAYBOOK.md`.
+
 ### 2026-12-30 — Fused AVX2 SIMD `RMSNorm` (Forward + VJP)
 - Added `src/nn/norm.blood` and `src/nn/norm_tests.blood` implementing 2-pass L1-resident AVX2 SIMD `RMSNorm` forward (`f32x8` / `f64x4`, `2x`-unrolled `fma`, `f64` variance accumulation) and fused 2-pass VJP (`vjp_rmsnorm`) computing `dx` and `dw` simultaneously with zero intermediate tensors, wired into `src/autograd/tape.blood` (`.RmsNorm`).
 - Added `benchmarks/blood/transformer_ops.blood`; `1T` strict IEEE-754 benchmarks beat PyTorch `1T` on both shapes (`rmsnorm_64x64x128`: `459.35 µs` vs PyTorch `713.27 µs`, `1.55x`; `rmsnorm_512x512`: `125.72 µs` vs PyTorch `306.56 µs`, `2.44x`, max checksum diff `<= 8.7e-10`).

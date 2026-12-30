@@ -89,6 +89,9 @@ jobs:
       - name: Run governance check self-tests
         run: python3 scripts/test_governance_checks.py
 
+      - name: Check PyTorch coverage matrix sync
+        run: python3 scripts/check_coverage.py
+
       - name: Validate .sourcery.yaml syntax
         run: |
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
