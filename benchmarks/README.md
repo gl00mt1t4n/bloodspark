@@ -35,6 +35,9 @@ benchmarks/.venv/bin/python benchmarks/mnist/run.py 5
 
 # Neural-shader coordinate MLP training benchmark
 benchmarks/.venv/bin/python benchmarks/neural_shaders/run.py --verify-only
+
+# Transformer op Day-1 baselines (NumPy 1T, PyTorch 1T, PyTorch 16T)
+benchmarks/.venv/bin/python benchmarks/python/transformer_ops.py
 ```
 
 ---
@@ -136,3 +139,22 @@ Bold marks the fastest single-threaded (`1T`) engine in each row. `vs C` and `vs
 | [`mlp_train_b64_h128`](./blood/mlp_step.blood) | `64x128->128->32` | **176.87 µs** | 577.69 µs | 566.17 µs | 232.09 µs | 433.22 µs | **3.27x** | **2.45x** | `2.7e-10` |
 
 <!-- MICRO_BENCHMARKS_END -->
+
+---
+
+## Transformer Op Baselines (Day-1 Yardstick)
+
+Source: [`python/transformer_ops.py`](./python/transformer_ops.py) (`torch 2.16.0+cpu`, `x86_64` Linux `16` vCPUs, strict IEEE-754, median of `11` samples; `1T` and `16T` run in isolated subprocesses with pinned `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`). BloodSpark rows will be added as each op lands in `v0.2`.
+
+| Op | Shape | NumPy (`1T`) | PyTorch (`1T`) | PyTorch (`16T`) | Max Diff (`NP` vs `PT`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `layernorm_64x64x128` | `64x64x128 f32` | 2,299.23 µs | 392.63 µs | **170.71 µs** | `9.1e-08` |
+| `rmsnorm_64x64x128` | `64x64x128 f32` | 1,158.99 µs | 579.76 µs | **193.11 µs** | `3.7e-09` |
+| `layernorm_512x512` | `512x512 f32` | 784.38 µs | 110.90 µs | **45.77 µs** | `6.7e-08` |
+| `rmsnorm_512x512` | `512x512 f32` | 336.60 µs | **204.40 µs** | 209.18 µs | `2.3e-09` |
+| `gelu_exact_262k` | `512x512 f32` | — | **341.15 µs** | 2,579.62 µs | — |
+| `gelu_tanh_262k` | `512x512 f32` | 1,288.57 µs | 903.82 µs | **606.32 µs** | `2.9e-09` |
+| `embedding_b64_t64_d128` | `V=256, 64x64 -> 128 f32` | 184.24 µs | 157.07 µs | **54.82 µs** | `0.0e+00` |
+| `sdpa_composable_16x4x64x32` | `16x4x64x32 f32` | 2,042.61 µs | **1,051.12 µs** | 9,714.62 µs | `1.1e-09` |
+| `sdpa_fused_pt_16x4x64x32` | `16x4x64x32 f32` | — | **1,155.19 µs** | 2,547.33 µs | — |
+| `tx_block_fwd_bwd_16x64x128` | `16x64x128 H=4 f32` | — | **28,687.83 µs** | 36,080.99 µs | — |
