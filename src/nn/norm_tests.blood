@@ -289,3 +289,266 @@ test "RmsNorm vjp rejects malformed ranks and shapes" {
     }
     assert bad_w
 }
+
+// ---------------------------------------------------------------------------
+// LayerNorm Tests (Forward, Gradcheck x/w/b, Zero-Alloc, Extreme f32, Errors)
+// ---------------------------------------------------------------------------
+
+test "LayerNorm forward exact f64 and f32 SIMD + tail parity" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+
+    // Exact 2-element hand-computed check: x = [10, 14], mean=12, std=2 -> x_hat=[-1, 1]
+    // with w=[2, 3], b=[0.5, -1.0] -> y=[-1.5, 2.0]
+    let x2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 2], [10.0, 14.0])?
+    let w2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [2.0, 3.0])?
+    let b2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.5, -1.0])?
+    let ln2 = layernorm_from_params(w2, b2, 0.0)?
+    let y2 = layernorm_eval(mut pool, ln2, x2)?
+    let y2s = bloodspark.tensor.tensor_data_f64(pool, y2)?
+    assert std.f64.abs(y2s[0] - (-1.5)) < 1e-12
+    assert std.f64.abs(y2s[1] - 2.0) < 1e-12
+
+    // Catastrophic cancellation resistance: large offset mean = 1e6 + 1, std = 1
+    let x_shift = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 8], [
+        1000000.0, 1000002.0, 1000000.0, 1000002.0,
+        1000000.0, 1000002.0, 1000000.0, 1000002.0,
+    ])?
+    let ln_shift = layernorm_init_f32(mut pool, 8, 1e-5)?
+    let y_shift = layernorm_eval(mut pool, ln_shift, x_shift)?
+    let y_shift_s = bloodspark.tensor.tensor_data_f32(pool, y_shift)?
+    assert std.f32.abs(y_shift_s[0] - (-1.0)) < 1e-4
+    assert std.f32.abs(y_shift_s[1] - 1.0) < 1e-4
+
+    // f32 SIMD (16) + scalar tail (3) at D = 19, eval vs forward parity
+    let x32_data = Vec.with_capacity<f32>(38)
+    let idx: u64 = 0
+    while idx < 38 {
+        x32_data.push(((idx % 11).to_f32() - 5.0) * 0.4)
+        idx += 1
+    }
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 19], x32_data.view_of())?
+    let layer32 = layernorm_init_f32(mut pool, 19, 1e-5)?
+    bloodspark.autograd.tape_reset(mut tape)
+    let lv32 = layernorm_bind(mut tape, layer32)
+    let xv32 = bloodspark.autograd.tape_const(mut tape, x32)
+    let y_fwd = layernorm_forward(mut pool, mut tape, lv32, xv32)?
+    let y_ev = layernorm_eval(mut pool, layer32, x32)?
+    let yf = bloodspark.tensor.tensor_data_f32(pool, y_fwd.tensor)?
+    let ye = bloodspark.tensor.tensor_data_f32(pool, y_ev)?
+    let j: u64 = 0
+    while j < 38 {
+        assert std.f32.abs(yf[j] - ye[j]) < 1e-6
+        j += 1
+    }
+}
+
+test "LayerNorm f64 central finite-difference gradcheck for x, weight, and bias (SIMD + tail)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // Shape [2, 5] exercises f64x4 SIMD loop + scalar tail
+    let x_data = [0.7f64, -1.2, 0.4, -0.5, 1.8, -0.3, 1.1, 0.2, -0.9, 1.4]
+    let w_data = [1.2f64, 0.7, -0.9, 0.5, 1.6]
+    let b_data = [-0.4f64, 0.8, 0.1, -1.1, 0.3]
+    let coeff_data = [0.3f64, -0.7, 1.1, 0.5, -0.2, 0.8, -0.4, 0.9, 0.6, -1.0]
+
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5], w_data)?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [5], b_data)?
+    let coeff_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 5], coeff_data)?
+    let x_fixed = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 5], x_data)?
+
+    // 1. Gradcheck w.r.t. x
+    let rep_x = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 5], x_data, cfg) { mut p, mut t, xv =>
+        let layer = layernorm_from_params(w_t, b_t, 1e-5)?
+        let lv = layernorm_bind(mut t, layer)
+        let y = layernorm_forward(mut p, mut t, lv, xv)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_x.passed
+
+    // 2. Gradcheck w.r.t. weight
+    let rep_w = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [5], w_data, cfg) { mut p, mut t, wv =>
+        let bv = bloodspark.autograd.tape_const(mut t, b_t)
+        let lv = LayerNormVars { w: bloodspark.autograd.var_clone(wv), b: bv, normalized_dim: 5, eps: 1e-5, has_affine: true }
+        let xv = bloodspark.autograd.tape_const(mut t, x_fixed)
+        let y = layernorm_forward(mut p, mut t, lv, xv)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_w.passed
+
+    // 3. Gradcheck w.r.t. bias
+    let rep_b = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [5], b_data, cfg) { mut p, mut t, bv =>
+        let wv = bloodspark.autograd.tape_const(mut t, w_t)
+        let lv = LayerNormVars { w: wv, b: bloodspark.autograd.var_clone(bv), normalized_dim: 5, eps: 1e-5, has_affine: true }
+        let xv = bloodspark.autograd.tape_const(mut t, x_fixed)
+        let y = layernorm_forward(mut p, mut t, lv, xv)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_b.passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn layernorm_step_zero_alloc(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    layer: LayerNorm,
+    x: bloodspark.tensor.Tensor,
+) -> f32 fails {
+    InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.tensor.NonScalarTensor,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.RankOverflow,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let lv = layernorm_bind(mut tape, layer)
+    let xv = bloodspark.autograd.tape_param(mut tape, x)
+    let y = layernorm_forward(mut pool, mut tape, lv, xv)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    bloodspark.tensor.tensor_item_f32(pool, loss.tensor)?
+}
+
+test "LayerNorm steady-state forward + backward is zero-alloc" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 65536, 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let layer = layernorm_init_f32(mut pool, 64, 1e-5)?
+    let x = bloodspark.tensor.tensor_ones_f32(mut pool, [4, 64])?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warmup 1 step so tape/grad_store/slab capacities settle
+    let _ = layernorm_step_zero_alloc(mut pool, mut tape, mut grads, layer, x)?
+    bloodspark.storage.pool_reset(mut pool, mark)
+
+    let step: u64 = 0
+    while step < 5 {
+        let v = layernorm_step_zero_alloc(mut pool, mut tape, mut grads, layer, x)?
+        assert v.is_finite()
+        bloodspark.storage.pool_reset(mut pool, mark)
+        step += 1
+    }
+}
+
+test "LayerNorm f32 extreme finite overflow and underflow (eps=0)" {
+    let pool = bloodspark.storage.pool_new()
+    let layer = layernorm_init_f32(mut pool, 16, 0.0)?
+    let dy = bloodspark.tensor.tensor_ones_f32(mut pool, [1, 16])?
+
+    // Alternating +/- 1e20: mean=0, std=1e20, x_hat = +/- 1.0
+    let big_vals = Vec.with_capacity<f32>(16)
+    let tiny_vals = Vec.with_capacity<f32>(16)
+    let idx: u64 = 0
+    while idx < 16 {
+        let sign: f32 = if idx % 2 == 0 { 1.0 } else { -1.0 }
+        big_vals.push(sign * 1.0e20)
+        tiny_vals.push(sign * 1.0e-25)
+        idx += 1
+    }
+    let big_x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 16], big_vals.view_of())?
+    let big_y = layernorm_eval(mut pool, layer, big_x)?
+    let big_ys = bloodspark.tensor.tensor_data_f32(pool, big_y)?
+    let i: u64 = 0
+    while i < 16 {
+        let exp_y: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        assert std.f32.abs(big_ys[i] - exp_y) < 1e-5
+        i += 1
+    }
+    let big_g = vjp_layernorm(
+        mut pool,
+        big_x,
+        layer.weight,
+        dy,
+        0.0,
+        LayerNormGradMask { need_dx: true, need_dw: true, need_db: true },
+    )?
+    let big_dx = bloodspark.tensor.tensor_data_f32(pool, big_g.dx)?
+    let big_db = bloodspark.tensor.tensor_data_f32(pool, big_g.db)?
+    let j: u64 = 0
+    while j < 16 {
+        assert big_dx[j].is_finite()
+        assert std.f32.abs(big_db[j] - 1.0) < 1e-5
+        j += 1
+    }
+
+    let tiny_x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 16], tiny_vals.view_of())?
+    let tiny_y = layernorm_eval(mut pool, layer, tiny_x)?
+    let tiny_ys = bloodspark.tensor.tensor_data_f32(pool, tiny_y)?
+    let k: u64 = 0
+    while k < 16 {
+        let exp_y: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+        assert std.f32.abs(tiny_ys[k] - exp_y) < 1e-5
+        k += 1
+    }
+    let tiny_g = vjp_layernorm(
+        mut pool,
+        tiny_x,
+        layer.weight,
+        dy,
+        0.0,
+        LayerNormGradMask { need_dx: true, need_dw: true, need_db: true },
+    )?
+    let tiny_dx = bloodspark.tensor.tensor_data_f32(pool, tiny_g.dx)?
+    let tiny_db = bloodspark.tensor.tensor_data_f32(pool, tiny_g.db)?
+    let m: u64 = 0
+    while m < 16 {
+        assert tiny_dx[m].is_finite()
+        assert std.f32.abs(tiny_db[m] - 1.0) < 1e-5
+        m += 1
+    }
+}
+
+test "LayerNorm rejects invalid params and malformed vjp shapes" {
+    let pool = bloodspark.storage.pool_new()
+    let bad_dim = try {
+        let _ = layernorm_init_f32(mut pool, 0, 1e-5)?
+        false
+    } catch {
+        InvalidNormDim { normalized_dim } => normalized_dim == 0
+        InvalidNormEps { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert bad_dim
+
+    let mask = LayerNormGradMask { need_dx: true, need_dw: true, need_db: true }
+    let w4 = bloodspark.tensor.tensor_ones_f32(mut pool, [4])?
+    let scalar_x = bloodspark.tensor.tensor_ones_f32(mut pool, [])?
+    let bad_rank0 = try {
+        let _ = vjp_layernorm(mut pool, scalar_x, w4, scalar_x, 1e-5, mask)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { src_rank, .. } => src_rank == 0
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_rank0
+
+    let x24 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 4])?
+    let dy25 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 5])?
+    let bad_dout = try {
+        let _ = vjp_layernorm(mut pool, x24, w4, dy25, 1e-5, mask)?
+        false
+    } catch {
+        bloodspark.layout.BroadcastIncompatible { axis, src_dim, dst_dim, .. } =>
+            axis == 1 && src_dim == 5 && dst_dim == 4
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert bad_dout
+}

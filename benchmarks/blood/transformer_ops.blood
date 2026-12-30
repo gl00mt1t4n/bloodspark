@@ -102,4 +102,50 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     }
     let us2 = median_ns(mut samples2).to_f64() / 20000.0
     emit_row("rmsnorm_512x512", "512x512 f32", us2, cs2)?
+
+    // 3. layernorm_64x64x128
+    let ln1 = bloodspark.nn.layernorm_init_f32(mut pool, 128, 1e-5)?
+    let mark3 = bloodspark.storage.pool_mark(pool)
+    let y3 = bloodspark.nn.layernorm_eval(mut pool, ln1, x1)?
+    let cs3 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool, y3)?)
+    bloodspark.storage.pool_reset(mut pool, mark3)
+
+    let samples3 = Vec.with_capacity<u64>(11)
+    let s3: u64 = 0
+    while s3 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.nn.layernorm_eval(mut pool, ln1, x1)?
+            bloodspark.storage.pool_reset(mut pool, mark3)
+            inner += 1
+        }
+        samples3.push(std.sys.Clock.now() - t0)
+        s3 += 1
+    }
+    let us3 = median_ns(mut samples3).to_f64() / 20000.0
+    emit_row("layernorm_64x64x128", "64x64x128 f32", us3, cs3)?
+
+    // 4. layernorm_512x512
+    let ln2 = bloodspark.nn.layernorm_init_f32(mut pool2, 512, 1e-5)?
+    let mark4 = bloodspark.storage.pool_mark(pool2)
+    let y4 = bloodspark.nn.layernorm_eval(mut pool2, ln2, x2)?
+    let cs4 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool2, y4)?)
+    bloodspark.storage.pool_reset(mut pool2, mark4)
+
+    let samples4 = Vec.with_capacity<u64>(11)
+    let s4: u64 = 0
+    while s4 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.nn.layernorm_eval(mut pool2, ln2, x2)?
+            bloodspark.storage.pool_reset(mut pool2, mark4)
+            inner += 1
+        }
+        samples4.push(std.sys.Clock.now() - t0)
+        s4 += 1
+    }
+    let us4 = median_ns(mut samples4).to_f64() / 20000.0
+    emit_row("layernorm_512x512", "512x512 f32", us4, cs4)?
 }
