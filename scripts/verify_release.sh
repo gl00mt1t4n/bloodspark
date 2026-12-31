@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Deterministic release & Blood-toolchain verification gate for BloodSpark.
 #
-# Runs the same 7 checks locally, in CI, and during Blood compiler upgrades:
-#   [1/7] blood check + blood lint (0 findings)
-#   [2/7] blood test --release (full unit, parity, gradcheck, and integration suite)
-#   [3/7] runnable example smoke (examples/regression.blood)
-#   [4/7] external consumer smoke test (fresh temp Blood package depending on bloodspark)
-#   [5/7] public API golden snapshot (tests/invariants/api.golden)
-#   [6/7] version & toolchain sync (package.blood == lib.blood, pinned Blood toolchain)
-#   [7/7] public repo hygiene & private-leak guard
+# Runs the same checks locally, in CI, and during Blood compiler upgrades.
+# Ordered fail-fast: instant static checks first, heavy release builds last.
+#   [1/7] public API golden snapshot & PyTorch coverage sync
+#   [2/7] version & toolchain sync (package.blood == lib.blood, pinned Blood toolchain)
+#   [3/7] public repo hygiene & private-leak guard
+#   [4/7] blood pkg fetch && blood check && blood lint (0 findings)
+#   [5/7] blood test --release (full unit, parity, gradcheck, and integration suite)
+#   [6/7] runnable example smoke (bloodspark_examples.regression.main --release)
+#   [7/7] external consumer smoke test (fresh temp Blood package depending on bloodspark)
 #
 # Optional flags:
+#   --fast          Stop after [4/7] and run debug `blood test` (quick preflight; skips release builds)
 #   --with-bench    Also run parity-gated MLP training step micro-benchmark
-#   --skip-hygiene  Skip check [7/7] (for pre-untrack local runs only)
+#   --skip-hygiene  Skip check [3/7] (for pre-untrack local runs only)
 
 set -euo pipefail
 
@@ -24,12 +26,14 @@ fi
 
 WITH_BENCH=0
 SKIP_HYGIENE=0
+FAST=0
 for arg in "$@"; do
   case "$arg" in
     --with-bench) WITH_BENCH=1 ;;
     --skip-hygiene) SKIP_HYGIENE=1 ;;
+    --fast) FAST=1 ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
       exit 0
       ;;
     *)
@@ -46,22 +50,65 @@ echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
 echo "Root     : $ROOT"
 echo ""
 
-echo "[1/7] blood pkg fetch && blood check && blood lint ..."
+echo "[1/7] Public API golden snapshot & PyTorch coverage sync ..."
+python3 "$ROOT/scripts/check_api_golden.py"
+python3 "$ROOT/scripts/check_coverage.py"
+
+echo ""
+echo "[2/7] Version & toolchain sync ..."
+python3 "$ROOT/scripts/check_version_sync.py"
+python3 "$ROOT/scripts/check_toolchain_sync.py"
+
+echo ""
+if [ "$SKIP_HYGIENE" -eq 1 ]; then
+  echo "[3/7] Public hygiene check skipped (--skip-hygiene)"
+else
+  echo "[3/7] Public repo hygiene & private-leak guard ..."
+  BAD=0
+  for f in .omp/AGENTS.md blueprints BLUEPRINT.md BLUEPRINT.html GOVERNANCE_BLUEPRINT.md GOVERNANCE_BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
+    if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+      echo "ERROR: local-only file is still tracked in git: $f" >&2
+      BAD=1
+    fi
+  done
+  PRIVATE_PATH_RE='/(home|Users)/[a-zA-Z0-9_][a-zA-Z0-9._-]*/'
+  if git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >/dev/null 2>&1; then
+    echo "ERROR: private local path found in tracked files:" >&2
+    git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >&2
+    BAD=1
+  fi
+  if [ "$BAD" -ne 0 ]; then
+    exit 1
+  fi
+  echo "ok: zero local-only files or private paths tracked"
+fi
+
+echo ""
+echo "[4/7] blood pkg fetch && blood check && blood lint ..."
 "$BLOOD" pkg fetch
 "$BLOOD" check
 "$BLOOD" lint
 
+if [ "$FAST" -eq 1 ]; then
+  echo ""
+  echo "[fast] blood test (debug, skipping --release builds) ..."
+  "$BLOOD" test
+  echo ""
+  echo "=== FAST PREFLIGHT PASSED ==="
+  exit 0
+fi
+
 echo ""
-echo "[2/7] blood test --release ..."
+echo "[5/7] blood test --release ..."
 "$BLOOD" test --release
 
 echo ""
-echo "[3/7] Runnable example smoke (bloodspark_examples.regression.main) ..."
+echo "[6/7] Runnable example smoke (bloodspark_examples.regression.main) ..."
 "$BLOOD" run bloodspark_examples.regression.main --release >/dev/null
 echo "ok: regression example converged & replayed bit-exact"
 
 echo ""
-echo "[4/7] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
+echo "[7/7] External consumer smoke test (fresh package -> bloodspark .Git dep) ..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 HEAD_REV="$(git rev-parse HEAD)"
@@ -139,43 +186,10 @@ EOF
 
 sed -i "s/__PKG_VER__/$PKG_VER/g" "$TMP_DIR/main.blood"
 
-(cd "$TMP_DIR" && "$BLOOD" pkg lock && "$BLOOD" check && "$BLOOD" test --release)
+(cd "$TMP_DIR" && "$BLOOD" pkg lock && "$BLOOD" check && "$BLOOD" test)
 echo "ok: external consumer fetched via .Git, compiled & passed"
 
 echo ""
-echo "[5/7] Public API golden snapshot & PyTorch coverage sync ..."
-python3 "$ROOT/scripts/check_api_golden.py"
-python3 "$ROOT/scripts/check_coverage.py"
-
-echo ""
-echo "[6/7] Version & toolchain sync ..."
-python3 "$ROOT/scripts/check_version_sync.py"
-python3 "$ROOT/scripts/check_toolchain_sync.py"
-
-echo ""
-if [ "$SKIP_HYGIENE" -eq 1 ]; then
-  echo "[7/7] Public hygiene check skipped (--skip-hygiene)"
-else
-  echo "[7/7] Public repo hygiene & private-leak guard ..."
-  BAD=0
-  for f in .omp/AGENTS.md blueprints BLUEPRINT.md BLUEPRINT.html GOVERNANCE_BLUEPRINT.md GOVERNANCE_BLUEPRINT.html LEARNING_BLUEPRINT.md LEARNING_BLUEPRINT.html SCRATCHPAD.md; do
-    if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
-      echo "ERROR: local-only file is still tracked in git: $f" >&2
-      BAD=1
-    fi
-  done
-  PRIVATE_PATH_RE='/(home|Users)/[a-zA-Z0-9_][a-zA-Z0-9._-]*/'
-  if git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >/dev/null 2>&1; then
-    echo "ERROR: private local path found in tracked files:" >&2
-    git grep -En "$PRIVATE_PATH_RE" -- ':!scripts/verify_release.sh' >&2
-    BAD=1
-  fi
-  if [ "$BAD" -ne 0 ]; then
-    exit 1
-  fi
-  echo "ok: zero local-only files or private paths tracked"
-fi
-
 if [ "$WITH_BENCH" -eq 1 ]; then
   echo ""
   echo "[bonus] Running parity-gated MLP training step benchmark ..."

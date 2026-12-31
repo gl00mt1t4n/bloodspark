@@ -11,6 +11,10 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     name: Verify (Blood 0.0.23)
@@ -18,11 +22,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.23
+      - name: Cache Blood 0.0.23
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood-ci
+          key: blood-0.0.23-${{ runner.os }}
+
+      - name: Download Blood 0.0.23
+        if: steps.blood-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.blood-ci"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
             | tar -xz -C "$HOME/.blood-ci"
+
+      - name: Install Blood 0.0.23
+        run: |
           echo "$HOME/.blood-ci" >> "$GITHUB_PATH"
           "$HOME/.blood-ci/blood" -V
 
@@ -102,21 +117,57 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # PRs need the base branch history for the path diff below.
+          fetch-depth: 0
+
+      - name: Detect formal-relevant changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+              | grep -Eq '^(formal/|src/core/|src/autograd/|scripts/formal/|\.github/workflows/ci\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No formal-relevant paths changed; skipping Z3 and Quint."
+          fi
 
       - uses: actions/setup-python@v5
+        if: steps.changes.outputs.run == 'true'
         with:
           python-version: "3.12"
 
+      - name: Cache pip (Z3)
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-z3-${{ runner.os }}-v1
+
       - name: Verify Layout SMT proofs (Z3)
+        if: steps.changes.outputs.run == 'true'
         run: |
           python3 -m pip install --quiet z3-solver
           python3 scripts/formal/verify_layout_z3.py
 
       - uses: actions/setup-node@v4
+        if: steps.changes.outputs.run == 'true'
         with:
           node-version: "22"
 
+      - name: Cache npm (Quint)
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-quint-0.35.1-${{ runner.os }}-v1
+
       - name: Verify StoragePool & Tape state machines (Quint)
+        if: steps.changes.outputs.run == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -131,20 +182,41 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.23
+      - name: Cache Blood 0.0.23
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood-ci
+          key: blood-0.0.23-${{ runner.os }}
+
+      - name: Download Blood 0.0.23
+        if: steps.blood-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME/.blood-ci"
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz \
             | tar -xz -C "$HOME/.blood-ci"
+
+      - name: Install Blood 0.0.23
+        run: |
           echo "$HOME/.blood-ci" >> "$GITHUB_PATH"
           "$HOME/.blood-ci/blood" -V
 
       - uses: actions/setup-python@v5
+        id: setup-py
         with:
           python-version: "3.12"
 
+      - name: Cache pip (PyTorch CPU)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pytorch-pip-${{ runner.os }}-${{ steps.setup-py.outputs.python-version }}
+          restore-keys: |
+            pytorch-pip-${{ runner.os }}-
+
       - name: Install PyTorch CPU
-        run: python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+        run: |
+          python3 -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Run live PyTorch differential suite (568 cases)
         run: |

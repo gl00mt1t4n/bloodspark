@@ -2,7 +2,12 @@
 # ship_pr.sh — Validate, verify, open/update, and optionally auto-merge a PR.
 #
 # Usage:
-#   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]
+#   ./scripts/ship_pr.sh "<type>(<scope>): <description>" [--body-file <path>] [--no-watch] [--skip-local-gate] [--full-local-gate] [--approve-merge]
+#
+# Flags:
+#   --full-local-gate  Run the full scripts/verify_release.sh locally (release builds, ~minutes)
+#                      instead of the default `verify_release.sh --fast` preflight.
+#   --skip-local-gate  Skip the local gate entirely (CI still runs the full gate).
 #
 # Env:
 #   SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review before failing closed (default: 300).
@@ -10,7 +15,7 @@
 # Steps:
 #   1. Refuse to run on main/master or with uncommitted changes.
 #   2. Validate PR title against Conventional Commits (matching .github/workflows/ci.yml).
-#   3. Run scripts/verify_release.sh locally unless --skip-local-gate is set.
+#   3. Run scripts/verify_release.sh --fast locally unless --skip-local-gate is set (--full-local-gate runs the full gate).
 #   4. If title starts with feat, nudge when a pending patch Release PR is open.
 #   5. Push current branch, create or update the PR, triage Sourcery review (unless --approve-merge), and arm owner-only auto-merge.
 #   6. Watch required CI checks unless --no-watch is set.
@@ -20,7 +25,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONVENTIONAL_RE='^(feat|fix|refactor|perf|test|docs|chore|ci|build|revert)(\([a-z0-9,._/-]+\))?(!)?: .+'
 
 usage() {
-  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate] [--approve-merge]" >&2
+  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate] [--full-local-gate] [--approve-merge]" >&2
   exit 1
 }
 
@@ -34,6 +39,7 @@ shift
 BODY_FILE=""
 NO_WATCH=0
 SKIP_LOCAL_GATE=0
+FULL_LOCAL_GATE=0
 APPROVE_MERGE=0
 SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-300}"
 
@@ -50,6 +56,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-local-gate)
       SKIP_LOCAL_GATE=1
+      shift
+      ;;
+    --full-local-gate)
+      FULL_LOCAL_GATE=1
       shift
       ;;
     --approve-merge)
@@ -91,7 +101,11 @@ fi
 python3 "$ROOT/scripts/check_pr_protocol.py"
 
 if [[ "$SKIP_LOCAL_GATE" -eq 0 ]]; then
-  "$ROOT/scripts/verify_release.sh"
+  if [[ "$FULL_LOCAL_GATE" -eq 1 ]]; then
+    "$ROOT/scripts/verify_release.sh"
+  else
+    "$ROOT/scripts/verify_release.sh" --fast
+  fi
 fi
 
 if [[ "$TITLE" == feat* ]]; then
