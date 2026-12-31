@@ -568,6 +568,7 @@ test "public bloodspark.* cat2 and var_cat2 root API" {
 test "public bloodspark.* sample_logits root API" {
     let pool = bloodspark.pool_with_capacity(16, 64, 64)
     let logits = bloodspark.from_slice_f64(mut pool, [4], [0.5, 3.0, -1.0, 2.0])?
+    assert bloodspark.sample_greedy(pool, logits)? == 1
     let g = provide { bloodspark.rng.SeededRandom(1) } {
         bloodspark.sample_logits(pool, logits, 0.0, 0)?
     }

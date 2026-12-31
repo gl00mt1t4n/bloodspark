@@ -7,7 +7,8 @@
 ## Log
 
 ### 2026-12-31 — `sample_logits` & Pure-Blood Tiny Char GPT
-- Added `sample_logits` (`src/ops/sample.blood`) for `f32`/`f64` logits with temperature scaling, greedy decoding at `temp=0.0`, top-k filtering, explicit `needs { std.sys.Random }`, and typed errors. Root exports are at `246` `pub fn`s; `api.golden` is at `661` fns. `docs/COVERAGE.md` moves `torch.multinomial` to `PARTIAL` (1D logit sampler only; batched `multinomial` deferred).
+- Added `sample_greedy` (`src/ops/sample.blood`): pure greedy argmax (lowest index on tie) with no `std.sys.Random` effect. `sample_logits` delegates to it directly at `temperature == 0.0`.
+- Added `sample_logits` (`src/ops/sample.blood`) for `f32`/`f64` logits with temperature scaling, greedy decoding at `temp=0.0`, top-k filtering, explicit `needs { std.sys.Random }`, and typed errors. Root exports are at `247` `pub fn`s; `api.golden` is at `663` fns. `docs/COVERAGE.md` moves `torch.multinomial` to `PARTIAL` (1D logit sampler only; batched `multinomial` deferred).
 - Added `examples/tiny_gpt.blood`: a 2-block causal Pre-Norm `RMSNorm` Tiny Char GPT on Tiny Shakespeare (`V=65, T=64, D=64, H=4, MLP=128`) plus `examples/fetch_shakespeare.sh`. Verified run: `600` steps in `27.45 s` on 1 CPU thread (native), `train_loss 4.17 -> 1.888`, `val_loss=2.022`, `97.59 MB` 1-step auto-warmed arena, `0` heap allocs/step under `@budget(max_heap_allocs: 0)`.
 - Checkpoint: `312 KB` SHA-256 `BSPK` reload verified bit-exact via full-logits 64-bit FNV-1a checksum and character-identical 200-char generation.
 

@@ -1114,6 +1114,17 @@ pub fn cat2(
     bloodspark.ops.shape.cat2(mut pool, a, b, axis)?
 }
 
+pub fn sample_greedy(
+    pool: bloodspark.storage.StoragePool,
+    logits: bloodspark.tensor.Tensor,
+) -> u64 fails {
+    bloodspark.ops.sample.InvalidSampleRank,
+    bloodspark.ops.sample.EmptySampleLogits,
+    bloodspark.ops.sample.NonFiniteLogits,
+    bloodspark.storage.InvalidStorageId,
+} {
+    bloodspark.ops.sample.sample_greedy(pool, logits)?
+}
 pub fn sample_logits(
     pool: bloodspark.storage.StoragePool,
     logits: bloodspark.tensor.Tensor,

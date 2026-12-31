@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`246` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`661` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`247` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`663` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -205,7 +205,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.addmm` / `baddbmm` | `DEFERRED` | — | — | Fused `Linear` GEMM+bias epilogue tracked as planned optimization |
 | `torch.linalg.inv` / `solve` / `svd` / `qr` / `cholesky` | `DEFERRED` | — | — | Dense matrix decompositions out of scope for `v0.2` |
 | `torch.all` / `any` | `DEFERRED` | — | — | Blocked on `bool` tensor dtype |
-| `torch.multinomial` / categorical sampling | `PARTIAL` | `sample_logits` (`lib.blood` -> `src/ops/sample.blood`) | Unit tests (`tests/unit/ops/sample_tests.blood`), `public_surface_tests.blood` | 1D `f32`/`f64` logit categorical sampler (`temperature`, `top_k`, `needs { std.sys.Random }`); general batched `multinomial` tensor op deferred |
+| `torch.multinomial` / categorical sampling | `PARTIAL` | `sample_logits`, `sample_greedy` (`lib.blood` -> `src/ops/sample.blood`) | Unit tests (`tests/unit/ops/sample_tests.blood`), `public_surface_tests.blood` | 1D `f32`/`f64` logit categorical sampler (`temperature`, `top_k`, `needs { std.sys.Random }`) + pure zero-effect `sample_greedy`; general batched `multinomial` tensor op deferred |
 | `torch.outer` / `tensordot` / `kron` | `DEFERRED` | — | — | Not implemented (`v0.3+`) |
 
 ---

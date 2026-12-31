@@ -295,6 +295,7 @@ pub fn api_manifest() -> Vec<ApiEntry> {
     entries.push(ApiEntry { name: "checkpoint_add_transformer_block", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_get_transformer_block", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "sample_logits", category: .Reduce, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "sample_greedy", category: .Reduce, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries
 }
 

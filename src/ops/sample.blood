@@ -3,11 +3,14 @@ namespace bloodspark.ops.sample
 // ---------------------------------------------------------------------------
 // Categorical Logit Sampling (Host Decoding Helper, f32 + f64)
 //
+//   - `sample_greedy(pool, logits)` performs pure, zero-effect deterministic
+//     greedy argmax (lowest index on tie) on a 1D contiguous or strided logit
+//     view (`f32` or `f64`).
 //   - `sample_logits(pool, logits, temperature, top_k)` samples a token index
 //     from a 1D contiguous or strided logit view using Blood's explicit
 //     `needs { std.sys.Random }` effect.
-//   - `temperature == 0.0` performs deterministic greedy argmax (lowest index
-//     on tie) without consuming RNG entropy.
+//   - `temperature == 0.0` delegates directly to `sample_greedy(pool, logits)?`
+//     without consuming RNG entropy.
 //   - `top_k > 0 && top_k < V` keeps the exact top-`k` logits using a binary
 //     min-heap (`O(V log k)`), breaking ties by lower index so exactly `top_k`
 //     items remain eligible.
@@ -103,6 +106,85 @@ priv fn draw_uniform_f64() -> f64 needs { std.sys.Random } fails { std.os.Errno 
     rng.range_f64(0.0, 1.0)
 }
 
+pub fn sample_greedy(
+    pool: bloodspark.storage.StoragePool,
+    logits: bloodspark.tensor.Tensor,
+) -> u64 fails {
+    bloodspark.ops.sample.InvalidSampleRank,
+    bloodspark.ops.sample.EmptySampleLogits,
+    bloodspark.ops.sample.NonFiniteLogits,
+    bloodspark.storage.InvalidStorageId,
+} {
+    if logits.layout.rank != 1 {
+        fail InvalidSampleRank { rank: logits.layout.rank }
+    }
+    let v = logits.layout.shape[0]
+    if v == 0 {
+        fail EmptySampleLogits {}
+    }
+
+    let stride = logits.layout.strides[0]
+    let max_val: f64 = 0.0
+    let max_idx: u64 = 0
+
+    match logits.dtype {
+        .F32 => {
+            let sp = try {
+                bloodspark.storage.pool_resolve_f32(pool, logits.id)?
+            } catch {
+                bloodspark.storage.InvalidStorageId { index, gen, active_entries } => {
+                    fail bloodspark.storage.InvalidStorageId { index, gen, active_entries }
+                },
+                bloodspark.storage.DtypeMismatch { expected: _, got: _ } => {
+                    let active_entries = bloodspark.storage.pool_mark(pool).entries_used
+                    fail bloodspark.storage.InvalidStorageId { index: logits.id.index, gen: logits.id.gen, active_entries }
+                },
+            }
+            let base = sp.base + logits.layout.offset
+            let i: u64 = 0
+            while i < v {
+                let x = pool.f32_slab[base + i * stride].to_f64()
+                if !std.f64.is_finite(x) {
+                    fail NonFiniteLogits {}
+                }
+                if i == 0 || x > max_val {
+                    max_val = x
+                    max_idx = i
+                }
+                i += 1
+            }
+        },
+        .F64 => {
+            let sp = try {
+                bloodspark.storage.pool_resolve_f64(pool, logits.id)?
+            } catch {
+                bloodspark.storage.InvalidStorageId { index, gen, active_entries } => {
+                    fail bloodspark.storage.InvalidStorageId { index, gen, active_entries }
+                },
+                bloodspark.storage.DtypeMismatch { expected: _, got: _ } => {
+                    let active_entries = bloodspark.storage.pool_mark(pool).entries_used
+                    fail bloodspark.storage.InvalidStorageId { index: logits.id.index, gen: logits.id.gen, active_entries }
+                },
+            }
+            let base = sp.base + logits.layout.offset
+            let i: u64 = 0
+            while i < v {
+                let x = pool.f64_slab[base + i * stride]
+                if !std.f64.is_finite(x) {
+                    fail NonFiniteLogits {}
+                }
+                if i == 0 || x > max_val {
+                    max_val = x
+                    max_idx = i
+                }
+                i += 1
+            }
+        },
+    }
+
+    max_idx
+}
+
 pub fn sample_logits(
     pool: bloodspark.storage.StoragePool,
     logits: bloodspark.tensor.Tensor,
@@ -125,6 +207,9 @@ pub fn sample_logits(
     }
     if !std.f64.is_finite(temperature) || temperature < 0.0 {
         fail InvalidTemperature { temperature }
+    }
+    if temperature == 0.0 {
+        return sample_greedy(pool, logits)?
     }
 
     let stride = logits.layout.strides[0]
@@ -190,7 +275,7 @@ pub fn sample_logits(
         },
     }
 
-    if temperature == 0.0 || top_k == 1 {
+    if top_k == 1 {
         return max_idx
     }
 
