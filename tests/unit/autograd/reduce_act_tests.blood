@@ -191,3 +191,363 @@ test "Max, max_axis tie-splitting and mean_axis gradients" {
         k += 1
     }
 }
+
+// ---------------------------------------------------------------------------
+// U2.2: fused 1-pass last-axis vjp_softmax / vjp_log_softmax
+// ---------------------------------------------------------------------------
+
+priv fn gen_vals_f64(n: u64, seed: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n)
+    let i: u64 = 0
+    while i < n {
+        let x = ((i * 7 + seed * 13) % 23).to_f64()
+        v.push((x - 11.0) * 0.05)
+        i += 1
+    }
+    v
+}
+
+priv fn gen_vals_f32(n: u64, seed: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        let x = ((i * 7 + seed * 13) % 23).to_f32()
+        v.push((x - 11.0) * 0.05)
+        i += 1
+    }
+    v
+}
+
+// dx = p * (dy - sum_axis(dy * p))
+priv fn check_vjp_softmax_f64(dy: [f64], p: [f64], dx: [f64], outer: u64, cols: u64, inner: u64) {
+    let o: u64 = 0
+    while o < outer {
+        let i: u64 = 0
+        while i < inner {
+            let base = o * cols * inner + i
+            let dot: f64 = 0.0
+            let c: u64 = 0
+            while c < cols {
+                let idx = base + c * inner
+                dot += dy[idx] * p[idx]
+                c += 1
+            }
+            let c2: u64 = 0
+            while c2 < cols {
+                let idx = base + c2 * inner
+                let want = p[idx] * (dy[idx] - dot)
+                assert abs_diff_f64(dx[idx], want) < 1e-12
+                c2 += 1
+            }
+            i += 1
+        }
+        o += 1
+    }
+}
+// dx = dy - exp(p) * sum_axis(dy)
+priv fn check_vjp_log_softmax_f64(dy: [f64], p: [f64], dx: [f64], outer: u64, cols: u64, inner: u64) {
+    let o: u64 = 0
+    while o < outer {
+        let i: u64 = 0
+        while i < inner {
+            let base = o * cols * inner + i
+            let s: f64 = 0.0
+            let c: u64 = 0
+            while c < cols {
+                let idx = base + c * inner
+                s += dy[idx]
+                c += 1
+            }
+            let c2: u64 = 0
+            while c2 < cols {
+                let idx = base + c2 * inner
+                let want = dy[idx] - std.f64.exp(p[idx]) * s
+                assert abs_diff_f64(dx[idx], want) < 1e-12
+                c2 += 1
+            }
+            i += 1
+        }
+        o += 1
+    }
+}
+priv fn check_vjp_softmax_f32(dy: [f32], p: [f32], dx: [f32], outer: u64, cols: u64, inner: u64) {
+    let o: u64 = 0
+    while o < outer {
+        let i: u64 = 0
+        while i < inner {
+            let base = o * cols * inner + i
+            let dot: f32 = 0.0
+            let c: u64 = 0
+            while c < cols {
+                let idx = base + c * inner
+                dot += dy[idx] * p[idx]
+                c += 1
+            }
+            let c2: u64 = 0
+            while c2 < cols {
+                let idx = base + c2 * inner
+                let want = p[idx] * (dy[idx] - dot)
+                assert abs_diff_f32(dx[idx], want) < 1e-5
+                c2 += 1
+            }
+            i += 1
+        }
+        o += 1
+    }
+}
+priv fn check_vjp_log_softmax_f32(dy: [f32], p: [f32], dx: [f32], outer: u64, cols: u64, inner: u64) {
+    let o: u64 = 0
+    while o < outer {
+        let i: u64 = 0
+        while i < inner {
+            let base = o * cols * inner + i
+            let s: f32 = 0.0
+            let c: u64 = 0
+            while c < cols {
+                let idx = base + c * inner
+                s += dy[idx]
+                c += 1
+            }
+            let c2: u64 = 0
+            while c2 < cols {
+                let idx = base + c2 * inner
+                let want = dy[idx] - std.f32.exp(p[idx]) * s
+                assert abs_diff_f32(dx[idx], want) < 1e-5
+                c2 += 1
+            }
+            i += 1
+        }
+        o += 1
+    }
+}
+test "fused last-axis vjp_softmax / vjp_log_softmax match scalar reference (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 4096, 8192)
+
+    // [4, 17], axis = 1 -> outer = 4, cols = 17, inner = 1
+    let o1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 17], gen_vals_f64(68, 1))?
+    let d1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 17], gen_vals_f64(68, 2))?
+    let dx1 = vjp_softmax(mut pool, o1, d1, 1)?
+    let dl1 = vjp_log_softmax(mut pool, o1, d1, 1)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d1)?,
+        bloodspark.tensor.tensor_data_f64(pool, o1)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx1)?,
+        4, 17, 1,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d1)?,
+        bloodspark.tensor.tensor_data_f64(pool, o1)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl1)?,
+        4, 17, 1,
+    )
+
+    // [2, 3, 8], axis = 2 -> outer = 6, cols = 8, inner = 1
+    let o2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 8], gen_vals_f64(48, 3))?
+    let d2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 8], gen_vals_f64(48, 4))?
+    let dx2 = vjp_softmax(mut pool, o2, d2, 2)?
+    let dl2 = vjp_log_softmax(mut pool, o2, d2, 2)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d2)?,
+        bloodspark.tensor.tensor_data_f64(pool, o2)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx2)?,
+        6, 8, 1,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d2)?,
+        bloodspark.tensor.tensor_data_f64(pool, o2)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl2)?,
+        6, 8, 1,
+    )
+
+    // [7], axis = 0 -> outer = 1, cols = 7, inner = 1
+    let o3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [7], gen_vals_f64(7, 5))?
+    let d3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [7], gen_vals_f64(7, 6))?
+    let dx3 = vjp_softmax(mut pool, o3, d3, 0)?
+    let dl3 = vjp_log_softmax(mut pool, o3, d3, 0)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d3)?,
+        bloodspark.tensor.tensor_data_f64(pool, o3)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx3)?,
+        1, 7, 1,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d3)?,
+        bloodspark.tensor.tensor_data_f64(pool, o3)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl3)?,
+        1, 7, 1,
+    )
+
+    // [1, 1], axis = 1 -> outer = 1, cols = 1, inner = 1
+    let o4 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1], gen_vals_f64(1, 7))?
+    let d4 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1], gen_vals_f64(1, 8))?
+    let dx4 = vjp_softmax(mut pool, o4, d4, 1)?
+    let dl4 = vjp_log_softmax(mut pool, o4, d4, 1)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d4)?,
+        bloodspark.tensor.tensor_data_f64(pool, o4)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx4)?,
+        1, 1, 1,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d4)?,
+        bloodspark.tensor.tensor_data_f64(pool, o4)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl4)?,
+        1, 1, 1,
+    )
+}
+
+test "fused last-axis vjp_softmax / vjp_log_softmax match scalar reference (f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 8192, 4096)
+
+    // [4, 17], axis = 1
+    let o1 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 17], gen_vals_f32(68, 1))?
+    let d1 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 17], gen_vals_f32(68, 2))?
+    let dx1 = vjp_softmax(mut pool, o1, d1, 1)?
+    let dl1 = vjp_log_softmax(mut pool, o1, d1, 1)?
+    check_vjp_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d1)?,
+        bloodspark.tensor.tensor_data_f32(pool, o1)?,
+        bloodspark.tensor.tensor_data_f32(pool, dx1)?,
+        4, 17, 1,
+    )
+    check_vjp_log_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d1)?,
+        bloodspark.tensor.tensor_data_f32(pool, o1)?,
+        bloodspark.tensor.tensor_data_f32(pool, dl1)?,
+        4, 17, 1,
+    )
+
+    // [2, 3, 8], axis = 2
+    let o2 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3, 8], gen_vals_f32(48, 3))?
+    let d2 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3, 8], gen_vals_f32(48, 4))?
+    let dx2 = vjp_softmax(mut pool, o2, d2, 2)?
+    let dl2 = vjp_log_softmax(mut pool, o2, d2, 2)?
+    check_vjp_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d2)?,
+        bloodspark.tensor.tensor_data_f32(pool, o2)?,
+        bloodspark.tensor.tensor_data_f32(pool, dx2)?,
+        6, 8, 1,
+    )
+    check_vjp_log_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d2)?,
+        bloodspark.tensor.tensor_data_f32(pool, o2)?,
+        bloodspark.tensor.tensor_data_f32(pool, dl2)?,
+        6, 8, 1,
+    )
+
+    // [7], axis = 0
+    let o3 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [7], gen_vals_f32(7, 5))?
+    let d3 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [7], gen_vals_f32(7, 6))?
+    let dx3 = vjp_softmax(mut pool, o3, d3, 0)?
+    let dl3 = vjp_log_softmax(mut pool, o3, d3, 0)?
+    check_vjp_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d3)?,
+        bloodspark.tensor.tensor_data_f32(pool, o3)?,
+        bloodspark.tensor.tensor_data_f32(pool, dx3)?,
+        1, 7, 1,
+    )
+    check_vjp_log_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d3)?,
+        bloodspark.tensor.tensor_data_f32(pool, o3)?,
+        bloodspark.tensor.tensor_data_f32(pool, dl3)?,
+        1, 7, 1,
+    )
+
+    // [1, 1], axis = 1
+    let o4 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 1], gen_vals_f32(1, 7))?
+    let d4 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 1], gen_vals_f32(1, 8))?
+    let dx4 = vjp_softmax(mut pool, o4, d4, 1)?
+    let dl4 = vjp_log_softmax(mut pool, o4, d4, 1)?
+    check_vjp_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d4)?,
+        bloodspark.tensor.tensor_data_f32(pool, o4)?,
+        bloodspark.tensor.tensor_data_f32(pool, dx4)?,
+        1, 1, 1,
+    )
+    check_vjp_log_softmax_f32(
+        bloodspark.tensor.tensor_data_f32(pool, d4)?,
+        bloodspark.tensor.tensor_data_f32(pool, o4)?,
+        bloodspark.tensor.tensor_data_f32(pool, dl4)?,
+        1, 1, 1,
+    )
+}
+
+test "non-contiguous dout and non-last axis still match scalar reference (composed fallback)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 8192, 8192)
+
+    // 1. non-contiguous dout: [17, 4] transposed -> [4, 17] strided view
+    let o1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 17], gen_vals_f64(68, 11))?
+    let d1_base = bloodspark.tensor.tensor_from_slice_f64(mut pool, [17, 4], gen_vals_f64(68, 12))?
+    let d1 = bloodspark.tensor.tensor_transpose(d1_base, 0, 1)?
+    let d1_c = bloodspark.tensor.tensor_contiguous(mut pool, d1)?
+    let dx1 = vjp_softmax(mut pool, o1, d1, 1)?
+    let dl1 = vjp_log_softmax(mut pool, o1, d1, 1)?
+    let dx1_c = bloodspark.tensor.tensor_contiguous(mut pool, dx1)?
+    let dl1_c = bloodspark.tensor.tensor_contiguous(mut pool, dl1)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d1_c)?,
+        bloodspark.tensor.tensor_data_f64(pool, o1)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx1_c)?,
+        4, 17, 1,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d1_c)?,
+        bloodspark.tensor.tensor_data_f64(pool, o1)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl1_c)?,
+        4, 17, 1,
+    )
+
+    // 2. non-last axis: [3, 4, 5], axis = 1 -> outer = 3, cols = 4, inner = 5
+    let o2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 4, 5], gen_vals_f64(60, 13))?
+    let d2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 4, 5], gen_vals_f64(60, 14))?
+    let dx2 = vjp_softmax(mut pool, o2, d2, 1)?
+    let dl2 = vjp_log_softmax(mut pool, o2, d2, 1)?
+    check_vjp_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d2)?,
+        bloodspark.tensor.tensor_data_f64(pool, o2)?,
+        bloodspark.tensor.tensor_data_f64(pool, dx2)?,
+        3, 4, 5,
+    )
+    check_vjp_log_softmax_f64(
+        bloodspark.tensor.tensor_data_f64(pool, d2)?,
+        bloodspark.tensor.tensor_data_f64(pool, o2)?,
+        bloodspark.tensor.tensor_data_f64(pool, dl2)?,
+        3, 4, 5,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vjp_softmax_loop(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+    steps: u64,
+) -> u64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < steps {
+        let dx = vjp_softmax(mut pool, out, dout, axis)?
+        let dl = vjp_log_softmax(mut pool, out, dout, axis)?
+        acc += dx.layout.numel + dl.layout.numel
+        i += 1
+    }
+    acc
+}
+
+test "@budget(max_heap_allocs: 0) over fused last-axis softmax VJPs on a warmed pool" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 4096)
+    let out_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 17], gen_vals_f32(68, 21))?
+    let dout_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [4, 17], gen_vals_f32(68, 22))?
+
+    // Warm up once (slab / entries capacity), then run under strict @budget(max_heap_allocs: 0)
+    let warm = zero_alloc_vjp_softmax_loop(mut pool, out_t, dout_t, 1, 1)?
+    assert warm == 136
+    let total = zero_alloc_vjp_softmax_loop(mut pool, out_t, dout_t, 1, 8)?
+    assert total == 1088
+}

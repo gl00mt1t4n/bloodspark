@@ -970,6 +970,285 @@ pub fn vjp_gelu_tanh(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fused last-axis VJP kernels for softmax / log_softmax.
+//
+// `vjp_softmax` / `vjp_log_softmax` compose 3-4 tensor primitives, which costs
+// 3 temporary slabs per call. When `out` and `dout` are same-dtype, same-shape,
+// contiguous and the reduction runs along the last axis, the two passes can be
+// fused straight into the output slab: 1 allocation (the returned `dx`), 0
+// temporaries. Anything else (strided views, broadcastable shapes, non-last
+// axis) falls through to the composed implementation so error semantics and
+// numerics stay exactly as before.
+// ---------------------------------------------------------------------------
+
+priv fn vjp_last_axis_dense(
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bool {
+    if out.dtype != dout.dtype {
+        return false
+    }
+    if out.layout.rank != dout.layout.rank {
+        return false
+    }
+    if out.layout.rank < 1 {
+        return false
+    }
+    if axis + 1 != out.layout.rank {
+        return false
+    }
+    if !out.layout.contiguous || !dout.layout.contiguous {
+        return false
+    }
+    let i: u64 = 0
+    while i < out.layout.rank {
+        if out.layout.shape[i] != dout.layout.shape[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn vjp_softmax_fused_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let n = out.layout.numel
+    let cols = out.layout.shape[axis]
+    let o_span = bloodspark.storage.pool_resolve_f32(pool, out.id)?
+    let d_span = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let ob = o_span.base + out.layout.offset
+    let db = d_span.base + dout.layout.offset
+    let out_layout = bloodspark.layout.layout_from_shape_arr(out.layout.rank, out.layout.shape)
+    if n == 0 || cols == 0 {
+        return bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+    }
+    let rows = n / cols
+    let r: u64 = 0
+    while r < rows {
+        let ro = ob + r * cols
+        let rd = db + r * cols
+        let rw = dst.base + r * cols
+
+        // Pass 1: dot = sum_j (dout * out) over the row (mul + add, no FMA).
+        let acc = std.simd.f32x8.splat(0.0)
+        let j: u64 = 0
+        while j + 8 <= cols {
+            let dv = std.simd.f32x8.load_slice(pool.f32_slab, rd + j)
+            let ov = std.simd.f32x8.load_slice(pool.f32_slab, ro + j)
+            acc = std.simd.f32x8.add(acc, std.simd.f32x8.mul(dv, ov))
+            j += 8
+        }
+        let dot: f32 = std.simd.f32x8.reduce_add(acc)
+        while j < cols {
+            dot += pool.f32_slab[rd + j] * pool.f32_slab[ro + j]
+            j += 1
+        }
+
+        // Pass 2: dx = out * (dout - dot).
+        let vdot = std.simd.f32x8.splat(dot)
+        let k: u64 = 0
+        while k + 8 <= cols {
+            let dv = std.simd.f32x8.load_slice(pool.f32_slab, rd + k)
+            let ov = std.simd.f32x8.load_slice(pool.f32_slab, ro + k)
+            let g = std.simd.f32x8.mul(ov, std.simd.f32x8.sub(dv, vdot))
+            std.simd.f32x8.store_slice(g, mut pool.f32_slab, rw + k)
+            k += 8
+        }
+        while k < cols {
+            pool.f32_slab[rw + k] = pool.f32_slab[ro + k] * (pool.f32_slab[rd + k] - dot)
+            k += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn vjp_softmax_fused_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let n = out.layout.numel
+    let cols = out.layout.shape[axis]
+    let o_span = bloodspark.storage.pool_resolve_f64(pool, out.id)?
+    let d_span = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let ob = o_span.base + out.layout.offset
+    let db = d_span.base + dout.layout.offset
+    let out_layout = bloodspark.layout.layout_from_shape_arr(out.layout.rank, out.layout.shape)
+    if n == 0 || cols == 0 {
+        return bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+    }
+    let rows = n / cols
+    let r: u64 = 0
+    while r < rows {
+        let ro = ob + r * cols
+        let rd = db + r * cols
+        let rw = dst.base + r * cols
+
+        // Pass 1: dot = sum_j (dout * out) over the row (mul + add, no FMA).
+        let acc = std.simd.f64x4.splat(0.0)
+        let j: u64 = 0
+        while j + 4 <= cols {
+            let dv = std.simd.f64x4.load_slice(pool.f64_slab, rd + j)
+            let ov = std.simd.f64x4.load_slice(pool.f64_slab, ro + j)
+            acc = std.simd.f64x4.add(acc, std.simd.f64x4.mul(dv, ov))
+            j += 4
+        }
+        let dot: f64 = std.simd.f64x4.reduce_add(acc)
+        while j < cols {
+            dot += pool.f64_slab[rd + j] * pool.f64_slab[ro + j]
+            j += 1
+        }
+
+        // Pass 2: dx = out * (dout - dot).
+        let vdot = std.simd.f64x4.splat(dot)
+        let k: u64 = 0
+        while k + 4 <= cols {
+            let dv = std.simd.f64x4.load_slice(pool.f64_slab, rd + k)
+            let ov = std.simd.f64x4.load_slice(pool.f64_slab, ro + k)
+            let g = std.simd.f64x4.mul(ov, std.simd.f64x4.sub(dv, vdot))
+            std.simd.f64x4.store_slice(g, mut pool.f64_slab, rw + k)
+            k += 4
+        }
+        while k < cols {
+            pool.f64_slab[rw + k] = pool.f64_slab[ro + k] * (pool.f64_slab[rd + k] - dot)
+            k += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
+priv fn vjp_log_softmax_fused_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let n = out.layout.numel
+    let cols = out.layout.shape[axis]
+    let o_span = bloodspark.storage.pool_resolve_f32(pool, out.id)?
+    let d_span = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
+    let ob = o_span.base + out.layout.offset
+    let db = d_span.base + dout.layout.offset
+    let out_layout = bloodspark.layout.layout_from_shape_arr(out.layout.rank, out.layout.shape)
+    if n == 0 || cols == 0 {
+        return bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+    }
+    let rows = n / cols
+    let r: u64 = 0
+    while r < rows {
+        let ro = ob + r * cols
+        let rd = db + r * cols
+        let rw = dst.base + r * cols
+
+        // Pass 1: s = sum_j dout over the row.
+        let acc = std.simd.f32x8.splat(0.0)
+        let j: u64 = 0
+        while j + 8 <= cols {
+            let dv = std.simd.f32x8.load_slice(pool.f32_slab, rd + j)
+            acc = std.simd.f32x8.add(acc, dv)
+            j += 8
+        }
+        let s: f32 = std.simd.f32x8.reduce_add(acc)
+        while j < cols {
+            s += pool.f32_slab[rd + j]
+            j += 1
+        }
+
+        // Pass 2: dx = dout - exp(out) * s (same exp rounding as cpu_exp_contig_f32).
+        let vs = std.simd.f32x8.splat(s)
+        let k: u64 = 0
+        while k + 8 <= cols {
+            let dv = std.simd.f32x8.load_slice(pool.f32_slab, rd + k)
+            let ov = std.simd.f32x8.load_slice(pool.f32_slab, ro + k)
+            let p = bloodspark.ops.unary.simd_exp_f32x8(ov)
+            let g = std.simd.f32x8.sub(dv, std.simd.f32x8.mul(p, vs))
+            std.simd.f32x8.store_slice(g, mut pool.f32_slab, rw + k)
+            k += 8
+        }
+        while k < cols {
+            let p = std.f32.exp(pool.f32_slab[ro + k])
+            pool.f32_slab[rw + k] = pool.f32_slab[rd + k] - p * s
+            k += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+}
+
+priv fn vjp_log_softmax_fused_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let n = out.layout.numel
+    let cols = out.layout.shape[axis]
+    let o_span = bloodspark.storage.pool_resolve_f64(pool, out.id)?
+    let d_span = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
+    let ob = o_span.base + out.layout.offset
+    let db = d_span.base + dout.layout.offset
+    let out_layout = bloodspark.layout.layout_from_shape_arr(out.layout.rank, out.layout.shape)
+    if n == 0 || cols == 0 {
+        return bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+    }
+    let rows = n / cols
+    let r: u64 = 0
+    while r < rows {
+        let ro = ob + r * cols
+        let rd = db + r * cols
+        let rw = dst.base + r * cols
+
+        // Pass 1: s = sum_j dout over the row.
+        let acc = std.simd.f64x4.splat(0.0)
+        let j: u64 = 0
+        while j + 4 <= cols {
+            let dv = std.simd.f64x4.load_slice(pool.f64_slab, rd + j)
+            acc = std.simd.f64x4.add(acc, dv)
+            j += 4
+        }
+        let s: f64 = std.simd.f64x4.reduce_add(acc)
+        while j < cols {
+            s += pool.f64_slab[rd + j]
+            j += 1
+        }
+
+        // Pass 2: dx = dout - exp(out) * s (std.f64.exp, mirroring cpu_exp_contig_f64).
+        let k: u64 = 0
+        while k < cols {
+            let p = std.f64.exp(pool.f64_slab[ro + k])
+            pool.f64_slab[rw + k] = pool.f64_slab[rd + k] - p * s
+            k += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+}
+
 pub fn vjp_softmax(
     mut pool: bloodspark.storage.StoragePool,
     out: bloodspark.tensor.Tensor,
@@ -981,6 +1260,12 @@ pub fn vjp_softmax(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
+    if vjp_last_axis_dense(out, dout, axis) {
+        return match dout.dtype {
+            .F32 => vjp_softmax_fused_f32(mut pool, out, dout, axis)?,
+            .F64 => vjp_softmax_fused_f64(mut pool, out, dout, axis)?,
+        }
+    }
     let prod = bloodspark.ops.elemwise.tensor_mul(mut pool, dout, out)?
     let dot = bloodspark.ops.reduce.tensor_sum_axis(mut pool, prod, axis, true)?
     let diff = bloodspark.ops.elemwise.tensor_sub(mut pool, dout, dot)?
@@ -998,6 +1283,12 @@ pub fn vjp_log_softmax(
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
 } {
+    if vjp_last_axis_dense(out, dout, axis) {
+        return match dout.dtype {
+            .F32 => vjp_log_softmax_fused_f32(mut pool, out, dout, axis)?,
+            .F64 => vjp_log_softmax_fused_f64(mut pool, out, dout, axis)?,
+        }
+    }
     let s = bloodspark.ops.reduce.tensor_sum_axis(mut pool, dout, axis, true)?
     let p = bloodspark.ops.unary.tensor_exp(mut pool, out)?
     let ps = bloodspark.ops.elemwise.tensor_mul(mut pool, p, s)?
