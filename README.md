@@ -24,7 +24,7 @@
 Requires [Blood `0.0.23`](https://blood-lang.org) and Clang 16+. From your Blood package:
 
 ```sh
-blood pkg add github:gl00mt1t4n/bloodspark@v0.1.3 --caps Fs,Random # x-release-please-version
+blood pkg add github:gl00mt1t4n/bloodspark@v0.2.0 --caps Fs,Random # x-release-please-version
 ```
 
 `--caps Fs,Random` is only needed for checkpoint I/O and random weight init; pure tensor compute and autograd require neither.
@@ -99,7 +99,7 @@ End-to-end proofs, each run natively with `--release` on 1 CPU thread, with ever
 
 | | |
 | :--- | :--- |
-| **Works today (`v0.1.3`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints | <!-- x-release-please-version -->
+| **Works today (`v0.2.0`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints | <!-- x-release-please-version -->
 | **Landed on `main` (`v0.2` Transformers)** | `RMSNorm`, `LayerNorm`, `GELU`, `Embedding`, causal masking, `sdpa`, `MultiHeadAttention`, Pre-Norm `TransformerBlock`, ViT on MNIST, Tiny Char GPT |
 | **In progress** | Multi-core CPU dispatch, `safetensors` |
 | **Not supported yet** | `Conv2d` / CNN layers, GPU backends, low-precision & integer tensors (`f16`, `bf16`, `int64`, `bool`) |

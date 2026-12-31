@@ -1,12 +1,12 @@
 # Roadmap & Current Limitations
 
-BloodSpark `v0.1.3` is a pre-`1.0` single-threaded CPU tensor and MLP library written in pure Blood. It demonstrates arena-allocated `@budget(max_heap_allocs: 0)` training loops, explicit `needs` / `fails` effects, and `std.simd` AVX2 kernels on dense workloads — not feature parity with mature deep learning frameworks. <!-- x-release-please-version -->
+BloodSpark `v0.2.0` is a pre-`1.0` single-threaded CPU tensor and MLP library written in pure Blood. It demonstrates arena-allocated `@budget(max_heap_allocs: 0)` training loops, explicit `needs` / `fails` effects, and `std.simd` AVX2 kernels on dense workloads — not feature parity with mature deep learning frameworks. <!-- x-release-please-version -->
 
-This document outlines what `v0.1.3` implements, what it does not support yet, where other engines outperform it today, and planned milestones. <!-- x-release-please-version -->
+This document outlines what `v0.2.0` implements, what it does not support yet, where other engines outperform it today, and planned milestones. <!-- x-release-please-version -->
 
 ---
 
-## 1. Implemented in `v0.1.3` <!-- x-release-please-version -->
+## 1. Implemented in `v0.2.0` <!-- x-release-please-version -->
 
 | Area | Scope |
 | :--- | :--- |

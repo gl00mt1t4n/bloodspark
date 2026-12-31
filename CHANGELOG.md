@@ -3,6 +3,25 @@
 All notable changes to **BloodSpark** are documented in this file.
 This project follows pre-`1.0` [Semantic Versioning](https://semver.org/) (`0.MINOR.PATCH`).
 
+## [0.2.0](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.3...v0.2.0) (2026-12-31)
+
+
+### Features
+
+* **nn:** add MultiHeadAttention, sdpa, zero-copy batched GEMM, and in-register softmax exp ([#39](https://github.com/gl00mt1t4n/bloodspark/issues/39)) ([d6b1d26](https://github.com/gl00mt1t4n/bloodspark/commit/d6b1d26a3ff801a1081de39a7f894dfd27ca3122))
+* **nn:** add Pre-Norm TransformerBlock (LN/RMSNorm), clip_grad_norm, and paired 1T bench ([#41](https://github.com/gl00mt1t4n/bloodspark/issues/41)) ([94f5850](https://github.com/gl00mt1t4n/bloodspark/commit/94f585094980e993a44a8d0f0ac2121a1b71cb2d))
+* **ops:** add pure sample_greedy without std.sys.Random effect ([#44](https://github.com/gl00mt1t4n/bloodspark/issues/44)) ([791db43](https://github.com/gl00mt1t4n/bloodspark/commit/791db433f8cd85167ec1fdfcb932666f56130359))
+
+
+### Bug Fixes
+
+* **examples:** verify all reloaded ViT logits via 64-bit FNV-1a checksum ([#43](https://github.com/gl00mt1t4n/bloodspark/issues/43)) ([84c7cf8](https://github.com/gl00mt1t4n/bloodspark/commit/84c7cf883f98afa9fe2baa8d26d0b575ff79e355))
+
+
+### Documentation
+
+* **readme:** add v0.2 Transformer proofs and prepare 0.2.0 release ([#45](https://github.com/gl00mt1t4n/bloodspark/issues/45)) ([8d134f1](https://github.com/gl00mt1t4n/bloodspark/commit/8d134f1bedf76743293c91ecf9297bb3a7d86544))
+
 ## [0.1.3](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.2...v0.1.3) (2026-12-31)
 
 
