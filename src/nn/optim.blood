@@ -567,44 +567,191 @@ priv fn adamw_kernel_f32(
     let v_eps = std.simd.f32x8.splat(eps)
 
     let i: u64 = 0
-    while i + 8 <= n {
-        let vp = std.simd.f32x8.load_slice(slab, p_off + i)
-        let vg = std.simd.f32x8.load_slice(slab, g_off + i)
-        let vm = std.simd.f32x8.load_slice(slab, m_off + i)
-        let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+    if decay == 1.0 {
+        // `weight_decay == 0.0` fast path: `p * 1.0` is the identity, so the
+        // `v_decay` splat multiply is skipped entirely (bit-exact).
+        while i + 16 <= n {
+            let vp0 = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg0 = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vm0 = std.simd.f32x8.load_slice(slab, m_off + i)
+            let vv0 = std.simd.f32x8.load_slice(slab, v_off + i)
+            let vp1 = std.simd.f32x8.load_slice(slab, p_off + i + 8)
+            let vg1 = std.simd.f32x8.load_slice(slab, g_off + i + 8)
+            let vm1 = std.simd.f32x8.load_slice(slab, m_off + i + 8)
+            let vv1 = std.simd.f32x8.load_slice(slab, v_off + i + 8)
 
-        let vp_dec = std.simd.f32x8.mul(vp, v_decay)
-        let vm_new = std.simd.f32x8.add(
-            std.simd.f32x8.mul(v_b1, vm),
-            std.simd.f32x8.mul(v_1mb1, vg),
-        )
-        let vg2 = std.simd.f32x8.mul(vg, vg)
-        let vv_new = std.simd.f32x8.add(
-            std.simd.f32x8.mul(v_b2, vv),
-            std.simd.f32x8.mul(v_1mb2, vg2),
-        )
-        let v_denom = std.simd.f32x8.add(
-            std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new), v_isbc2),
-            v_eps,
-        )
-        let v_upd = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new), v_denom)
-        let vp_new = std.simd.f32x8.sub(vp_dec, v_upd)
+            let vm_new0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm0),
+                std.simd.f32x8.mul(v_1mb1, vg0),
+            )
+            let vg20 = std.simd.f32x8.mul(vg0, vg0)
+            let vv_new0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv0),
+                std.simd.f32x8.mul(v_1mb2, vg20),
+            )
+            let vm_new1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm1),
+                std.simd.f32x8.mul(v_1mb1, vg1),
+            )
+            let vg21 = std.simd.f32x8.mul(vg1, vg1)
+            let vv_new1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv1),
+                std.simd.f32x8.mul(v_1mb2, vg21),
+            )
 
-        std.simd.f32x8.store_slice(vm_new, mut slab, m_off + i)
-        std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
-        std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
-        i += 8
-    }
-    while i < n {
-        let p_dec = slab[p_off + i] * decay
-        let g_val = slab[g_off + i]
-        let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
-        let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
-        let denom = std.f32.sqrt(v_new) * inv_sqrt_bc2 + eps
-        slab[m_off + i] = m_new
-        slab[v_off + i] = v_new
-        slab[p_off + i] = p_dec - (step_size * m_new) / denom
-        i += 1
+            // Two independent lanes so the long-latency `sqrt` / `div` overlap.
+            let v_denom0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new0), v_isbc2),
+                v_eps,
+            )
+            let v_denom1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new1), v_isbc2),
+                v_eps,
+            )
+            let v_upd0 = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new0), v_denom0)
+            let v_upd1 = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new1), v_denom1)
+            let vp_new0 = std.simd.f32x8.sub(vp0, v_upd0)
+            let vp_new1 = std.simd.f32x8.sub(vp1, v_upd1)
+
+            std.simd.f32x8.store_slice(vm_new0, mut slab, m_off + i)
+            std.simd.f32x8.store_slice(vv_new0, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new0, mut slab, p_off + i)
+            std.simd.f32x8.store_slice(vm_new1, mut slab, m_off + i + 8)
+            std.simd.f32x8.store_slice(vv_new1, mut slab, v_off + i + 8)
+            std.simd.f32x8.store_slice(vp_new1, mut slab, p_off + i + 8)
+            i += 16
+        }
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vm = std.simd.f32x8.load_slice(slab, m_off + i)
+            let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+
+            let vm_new = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm),
+                std.simd.f32x8.mul(v_1mb1, vg),
+            )
+            let vg2 = std.simd.f32x8.mul(vg, vg)
+            let vv_new = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv),
+                std.simd.f32x8.mul(v_1mb2, vg2),
+            )
+            let v_denom = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new), v_isbc2),
+                v_eps,
+            )
+            let v_upd = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new), v_denom)
+            let vp_new = std.simd.f32x8.sub(vp, v_upd)
+
+            std.simd.f32x8.store_slice(vm_new, mut slab, m_off + i)
+            std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let g_val = slab[g_off + i]
+            let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+            let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+            let denom = std.f32.sqrt(v_new) * inv_sqrt_bc2 + eps
+            slab[m_off + i] = m_new
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_val - (step_size * m_new) / denom
+            i += 1
+        }
+    } else {
+        while i + 16 <= n {
+            let vp0 = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg0 = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vm0 = std.simd.f32x8.load_slice(slab, m_off + i)
+            let vv0 = std.simd.f32x8.load_slice(slab, v_off + i)
+            let vp1 = std.simd.f32x8.load_slice(slab, p_off + i + 8)
+            let vg1 = std.simd.f32x8.load_slice(slab, g_off + i + 8)
+            let vm1 = std.simd.f32x8.load_slice(slab, m_off + i + 8)
+            let vv1 = std.simd.f32x8.load_slice(slab, v_off + i + 8)
+
+            let vp_dec0 = std.simd.f32x8.mul(vp0, v_decay)
+            let vm_new0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm0),
+                std.simd.f32x8.mul(v_1mb1, vg0),
+            )
+            let vg20 = std.simd.f32x8.mul(vg0, vg0)
+            let vv_new0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv0),
+                std.simd.f32x8.mul(v_1mb2, vg20),
+            )
+            let vp_dec1 = std.simd.f32x8.mul(vp1, v_decay)
+            let vm_new1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm1),
+                std.simd.f32x8.mul(v_1mb1, vg1),
+            )
+            let vg21 = std.simd.f32x8.mul(vg1, vg1)
+            let vv_new1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv1),
+                std.simd.f32x8.mul(v_1mb2, vg21),
+            )
+
+            // Two independent lanes so the long-latency `sqrt` / `div` overlap.
+            let v_denom0 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new0), v_isbc2),
+                v_eps,
+            )
+            let v_denom1 = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new1), v_isbc2),
+                v_eps,
+            )
+            let v_upd0 = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new0), v_denom0)
+            let v_upd1 = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new1), v_denom1)
+            let vp_new0 = std.simd.f32x8.sub(vp_dec0, v_upd0)
+            let vp_new1 = std.simd.f32x8.sub(vp_dec1, v_upd1)
+
+            std.simd.f32x8.store_slice(vm_new0, mut slab, m_off + i)
+            std.simd.f32x8.store_slice(vv_new0, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new0, mut slab, p_off + i)
+            std.simd.f32x8.store_slice(vm_new1, mut slab, m_off + i + 8)
+            std.simd.f32x8.store_slice(vv_new1, mut slab, v_off + i + 8)
+            std.simd.f32x8.store_slice(vp_new1, mut slab, p_off + i + 8)
+            i += 16
+        }
+        while i + 8 <= n {
+            let vp = std.simd.f32x8.load_slice(slab, p_off + i)
+            let vg = std.simd.f32x8.load_slice(slab, g_off + i)
+            let vm = std.simd.f32x8.load_slice(slab, m_off + i)
+            let vv = std.simd.f32x8.load_slice(slab, v_off + i)
+
+            let vp_dec = std.simd.f32x8.mul(vp, v_decay)
+            let vm_new = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b1, vm),
+                std.simd.f32x8.mul(v_1mb1, vg),
+            )
+            let vg2 = std.simd.f32x8.mul(vg, vg)
+            let vv_new = std.simd.f32x8.add(
+                std.simd.f32x8.mul(v_b2, vv),
+                std.simd.f32x8.mul(v_1mb2, vg2),
+            )
+            let v_denom = std.simd.f32x8.add(
+                std.simd.f32x8.mul(std.simd.f32x8.sqrt(vv_new), v_isbc2),
+                v_eps,
+            )
+            let v_upd = std.simd.f32x8.div(std.simd.f32x8.mul(v_ss, vm_new), v_denom)
+            let vp_new = std.simd.f32x8.sub(vp_dec, v_upd)
+
+            std.simd.f32x8.store_slice(vm_new, mut slab, m_off + i)
+            std.simd.f32x8.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f32x8.store_slice(vp_new, mut slab, p_off + i)
+            i += 8
+        }
+        while i < n {
+            let p_dec = slab[p_off + i] * decay
+            let g_val = slab[g_off + i]
+            let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+            let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+            let denom = std.f32.sqrt(v_new) * inv_sqrt_bc2 + eps
+            slab[m_off + i] = m_new
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_dec - (step_size * m_new) / denom
+            i += 1
+        }
     }
 }
 
@@ -634,44 +781,191 @@ priv fn adamw_kernel_f64(
     let v_eps = std.simd.f64x4.splat(eps)
 
     let i: u64 = 0
-    while i + 4 <= n {
-        let vp = std.simd.f64x4.load_slice(slab, p_off + i)
-        let vg = std.simd.f64x4.load_slice(slab, g_off + i)
-        let vm = std.simd.f64x4.load_slice(slab, m_off + i)
-        let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+    if decay == 1.0 {
+        // `weight_decay == 0.0` fast path: `p * 1.0` is the identity, so the
+        // `v_decay` splat multiply is skipped entirely (bit-exact).
+        while i + 8 <= n {
+            let vp0 = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg0 = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vm0 = std.simd.f64x4.load_slice(slab, m_off + i)
+            let vv0 = std.simd.f64x4.load_slice(slab, v_off + i)
+            let vp1 = std.simd.f64x4.load_slice(slab, p_off + i + 4)
+            let vg1 = std.simd.f64x4.load_slice(slab, g_off + i + 4)
+            let vm1 = std.simd.f64x4.load_slice(slab, m_off + i + 4)
+            let vv1 = std.simd.f64x4.load_slice(slab, v_off + i + 4)
 
-        let vp_dec = std.simd.f64x4.mul(vp, v_decay)
-        let vm_new = std.simd.f64x4.add(
-            std.simd.f64x4.mul(v_b1, vm),
-            std.simd.f64x4.mul(v_1mb1, vg),
-        )
-        let vg2 = std.simd.f64x4.mul(vg, vg)
-        let vv_new = std.simd.f64x4.add(
-            std.simd.f64x4.mul(v_b2, vv),
-            std.simd.f64x4.mul(v_1mb2, vg2),
-        )
-        let v_denom = std.simd.f64x4.add(
-            std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new), v_isbc2),
-            v_eps,
-        )
-        let v_upd = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new), v_denom)
-        let vp_new = std.simd.f64x4.sub(vp_dec, v_upd)
+            let vm_new0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm0),
+                std.simd.f64x4.mul(v_1mb1, vg0),
+            )
+            let vg20 = std.simd.f64x4.mul(vg0, vg0)
+            let vv_new0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv0),
+                std.simd.f64x4.mul(v_1mb2, vg20),
+            )
+            let vm_new1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm1),
+                std.simd.f64x4.mul(v_1mb1, vg1),
+            )
+            let vg21 = std.simd.f64x4.mul(vg1, vg1)
+            let vv_new1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv1),
+                std.simd.f64x4.mul(v_1mb2, vg21),
+            )
 
-        std.simd.f64x4.store_slice(vm_new, mut slab, m_off + i)
-        std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
-        std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
-        i += 4
-    }
-    while i < n {
-        let p_dec = slab[p_off + i] * decay
-        let g_val = slab[g_off + i]
-        let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
-        let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
-        let denom = std.f64.sqrt(v_new) * inv_sqrt_bc2 + eps
-        slab[m_off + i] = m_new
-        slab[v_off + i] = v_new
-        slab[p_off + i] = p_dec - (step_size * m_new) / denom
-        i += 1
+            // Two independent lanes so the long-latency `sqrt` / `div` overlap.
+            let v_denom0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new0), v_isbc2),
+                v_eps,
+            )
+            let v_denom1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new1), v_isbc2),
+                v_eps,
+            )
+            let v_upd0 = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new0), v_denom0)
+            let v_upd1 = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new1), v_denom1)
+            let vp_new0 = std.simd.f64x4.sub(vp0, v_upd0)
+            let vp_new1 = std.simd.f64x4.sub(vp1, v_upd1)
+
+            std.simd.f64x4.store_slice(vm_new0, mut slab, m_off + i)
+            std.simd.f64x4.store_slice(vv_new0, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new0, mut slab, p_off + i)
+            std.simd.f64x4.store_slice(vm_new1, mut slab, m_off + i + 4)
+            std.simd.f64x4.store_slice(vv_new1, mut slab, v_off + i + 4)
+            std.simd.f64x4.store_slice(vp_new1, mut slab, p_off + i + 4)
+            i += 8
+        }
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vm = std.simd.f64x4.load_slice(slab, m_off + i)
+            let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+
+            let vm_new = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm),
+                std.simd.f64x4.mul(v_1mb1, vg),
+            )
+            let vg2 = std.simd.f64x4.mul(vg, vg)
+            let vv_new = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv),
+                std.simd.f64x4.mul(v_1mb2, vg2),
+            )
+            let v_denom = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new), v_isbc2),
+                v_eps,
+            )
+            let v_upd = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new), v_denom)
+            let vp_new = std.simd.f64x4.sub(vp, v_upd)
+
+            std.simd.f64x4.store_slice(vm_new, mut slab, m_off + i)
+            std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let p_val = slab[p_off + i]
+            let g_val = slab[g_off + i]
+            let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+            let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+            let denom = std.f64.sqrt(v_new) * inv_sqrt_bc2 + eps
+            slab[m_off + i] = m_new
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_val - (step_size * m_new) / denom
+            i += 1
+        }
+    } else {
+        while i + 8 <= n {
+            let vp0 = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg0 = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vm0 = std.simd.f64x4.load_slice(slab, m_off + i)
+            let vv0 = std.simd.f64x4.load_slice(slab, v_off + i)
+            let vp1 = std.simd.f64x4.load_slice(slab, p_off + i + 4)
+            let vg1 = std.simd.f64x4.load_slice(slab, g_off + i + 4)
+            let vm1 = std.simd.f64x4.load_slice(slab, m_off + i + 4)
+            let vv1 = std.simd.f64x4.load_slice(slab, v_off + i + 4)
+
+            let vp_dec0 = std.simd.f64x4.mul(vp0, v_decay)
+            let vm_new0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm0),
+                std.simd.f64x4.mul(v_1mb1, vg0),
+            )
+            let vg20 = std.simd.f64x4.mul(vg0, vg0)
+            let vv_new0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv0),
+                std.simd.f64x4.mul(v_1mb2, vg20),
+            )
+            let vp_dec1 = std.simd.f64x4.mul(vp1, v_decay)
+            let vm_new1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm1),
+                std.simd.f64x4.mul(v_1mb1, vg1),
+            )
+            let vg21 = std.simd.f64x4.mul(vg1, vg1)
+            let vv_new1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv1),
+                std.simd.f64x4.mul(v_1mb2, vg21),
+            )
+
+            // Two independent lanes so the long-latency `sqrt` / `div` overlap.
+            let v_denom0 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new0), v_isbc2),
+                v_eps,
+            )
+            let v_denom1 = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new1), v_isbc2),
+                v_eps,
+            )
+            let v_upd0 = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new0), v_denom0)
+            let v_upd1 = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new1), v_denom1)
+            let vp_new0 = std.simd.f64x4.sub(vp_dec0, v_upd0)
+            let vp_new1 = std.simd.f64x4.sub(vp_dec1, v_upd1)
+
+            std.simd.f64x4.store_slice(vm_new0, mut slab, m_off + i)
+            std.simd.f64x4.store_slice(vv_new0, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new0, mut slab, p_off + i)
+            std.simd.f64x4.store_slice(vm_new1, mut slab, m_off + i + 4)
+            std.simd.f64x4.store_slice(vv_new1, mut slab, v_off + i + 4)
+            std.simd.f64x4.store_slice(vp_new1, mut slab, p_off + i + 4)
+            i += 8
+        }
+        while i + 4 <= n {
+            let vp = std.simd.f64x4.load_slice(slab, p_off + i)
+            let vg = std.simd.f64x4.load_slice(slab, g_off + i)
+            let vm = std.simd.f64x4.load_slice(slab, m_off + i)
+            let vv = std.simd.f64x4.load_slice(slab, v_off + i)
+
+            let vp_dec = std.simd.f64x4.mul(vp, v_decay)
+            let vm_new = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b1, vm),
+                std.simd.f64x4.mul(v_1mb1, vg),
+            )
+            let vg2 = std.simd.f64x4.mul(vg, vg)
+            let vv_new = std.simd.f64x4.add(
+                std.simd.f64x4.mul(v_b2, vv),
+                std.simd.f64x4.mul(v_1mb2, vg2),
+            )
+            let v_denom = std.simd.f64x4.add(
+                std.simd.f64x4.mul(std.simd.f64x4.sqrt(vv_new), v_isbc2),
+                v_eps,
+            )
+            let v_upd = std.simd.f64x4.div(std.simd.f64x4.mul(v_ss, vm_new), v_denom)
+            let vp_new = std.simd.f64x4.sub(vp_dec, v_upd)
+
+            std.simd.f64x4.store_slice(vm_new, mut slab, m_off + i)
+            std.simd.f64x4.store_slice(vv_new, mut slab, v_off + i)
+            std.simd.f64x4.store_slice(vp_new, mut slab, p_off + i)
+            i += 4
+        }
+        while i < n {
+            let p_dec = slab[p_off + i] * decay
+            let g_val = slab[g_off + i]
+            let m_new = b1 * slab[m_off + i] + one_minus_b1 * g_val
+            let v_new = b2 * slab[v_off + i] + one_minus_b2 * (g_val * g_val)
+            let denom = std.f64.sqrt(v_new) * inv_sqrt_bc2 + eps
+            slab[m_off + i] = m_new
+            slab[v_off + i] = v_new
+            slab[p_off + i] = p_dec - (step_size * m_new) / denom
+            i += 1
+        }
     }
 }
 
