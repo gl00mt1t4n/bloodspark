@@ -1093,3 +1093,195 @@ test "L2-blocked BLIS GEMM zero-copy NN/NT/TN/TT parity and zero heap growth" {
         ri += 1
     }
 }
+
+test "f64 zero-copy NT/TN/TT 2D GEMM parity (odd shapes across kc=64) + zero temp slabs" {
+    let pool = bloodspark.storage.pool_new()
+    let m: u64 = 13
+    let k: u64 = 135
+    let n: u64 = 21
+    let a_data = gen_pattern_f64(m * k, 401)
+    let b_data = gen_pattern_f64(k * n, 402)
+    let a = bloodspark.tensor.tensor_from_slice_f64(mut pool, [m, k], a_data)?
+    let b = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, n], b_data)?
+
+    // Transposed-contiguous backing storage: a_t_view is logical [m, k] backed by [k, m]
+    let a_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(a, 0, 1)?)?
+    let b_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b, 0, 1)?)?
+    let a_t_view = bloodspark.tensor.tensor_transpose(a_t_src, 0, 1)?
+    let b_t_view = bloodspark.tensor.tensor_transpose(b_t_src, 0, 1)?
+    assert !a_t_view.layout.contiguous && !b_t_view.layout.contiguous
+
+    let mark_before = bloodspark.storage.pool_mark(pool)
+    let c_nn = tensor_matmul(mut pool, a, b)?
+    let mark_nn = bloodspark.storage.pool_mark(pool)
+    let c_nt = tensor_matmul(mut pool, a, b_t_view)?
+    let mark_nt = bloodspark.storage.pool_mark(pool)
+    let c_tn = tensor_matmul(mut pool, a_t_view, b)?
+    let mark_tn = bloodspark.storage.pool_mark(pool)
+    let c_tt = tensor_matmul(mut pool, a_t_view, b_t_view)?
+    let mark_tt = bloodspark.storage.pool_mark(pool)
+
+    // Zero temp slabs: every NN/NT/TN/TT call allocates ONLY the m*n output.
+    assert mark_nn.f64_used - mark_before.f64_used == m * n
+    assert mark_nt.f64_used - mark_nn.f64_used == m * n
+    assert mark_tn.f64_used - mark_nt.f64_used == m * n
+    assert mark_tt.f64_used - mark_tn.f64_used == m * n
+
+    let d_nn = bloodspark.tensor.tensor_data_f64(pool, c_nn)?
+    let d_nt = bloodspark.tensor.tensor_data_f64(pool, c_nt)?
+    let d_tn = bloodspark.tensor.tensor_data_f64(pool, c_tn)?
+    let d_tt = bloodspark.tensor.tensor_data_f64(pool, c_tt)?
+
+    let r: u64 = 0
+    while r < m {
+        let c: u64 = 0
+        while c < n {
+            let ref_v: f64 = 0.0
+            let p: u64 = 0
+            while p < k {
+                ref_v += a_data[r * k + p] * b_data[p * n + c]
+                p += 1
+            }
+            let idx = r * n + c
+            assert std.f64.abs(d_nn[idx] - ref_v) < 0.000000000001
+            assert std.f64.abs(d_nt[idx] - ref_v) < 0.000000000001
+            assert std.f64.abs(d_tn[idx] - ref_v) < 0.000000000001
+            assert std.f64.abs(d_tt[idx] - ref_v) < 0.000000000001
+            c += 1
+        }
+        r += 1
+    }
+
+    // Multiples of 8 / 4 / 1 rows and columns (full 4x8 panels + 4x4 + scalar tails)
+    let m2: u64 = 8
+    let k2: u64 = 70
+    let n2: u64 = 16
+    let a2_data = gen_pattern_f64(m2 * k2, 403)
+    let b2_data = gen_pattern_f64(k2 * n2, 404)
+    let a2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [m2, k2], a2_data)?
+    let b2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k2, n2], b2_data)?
+    let a2_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(a2, 0, 1)?)?
+    let b2_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b2, 0, 1)?)?
+    let a2_t = bloodspark.tensor.tensor_transpose(a2_t_src, 0, 1)?
+    let b2_t = bloodspark.tensor.tensor_transpose(b2_t_src, 0, 1)?
+
+    let mk0 = bloodspark.storage.pool_mark(pool)
+    let c2_tt = tensor_matmul(mut pool, a2_t, b2_t)?
+    let mk1 = bloodspark.storage.pool_mark(pool)
+    assert mk1.f64_used - mk0.f64_used == m2 * n2
+
+    let d2_tt = bloodspark.tensor.tensor_data_f64(pool, c2_tt)?
+    let r2: u64 = 0
+    while r2 < m2 {
+        let c2: u64 = 0
+        while c2 < n2 {
+            let ref2: f64 = 0.0
+            let p2: u64 = 0
+            while p2 < k2 {
+                ref2 += a2_data[r2 * k2 + p2] * b2_data[p2 * n2 + c2]
+                p2 += 1
+            }
+            assert std.f64.abs(d2_tt[r2 * n2 + c2] - ref2) < 0.000000000001
+            c2 += 1
+        }
+        r2 += 1
+    }
+}
+
+test "f64 batched [2,3,4] @ [2,4,5] NN/NT/TN/TT + 3D @ 2D collapse zero-copy parity" {
+    let pool = bloodspark.storage.pool_new()
+    let bs: u64 = 2
+    let m: u64 = 3
+    let k: u64 = 4
+    let n: u64 = 5
+    let a_data = gen_pattern_f64(bs * m * k, 411)
+    let b_data = gen_pattern_f64(bs * k * n, 412)
+    let a = bloodspark.tensor.tensor_from_slice_f64(mut pool, [bs, m, k], a_data)?
+    let b = bloodspark.tensor.tensor_from_slice_f64(mut pool, [bs, k, n], b_data)?
+
+    let a_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(a, 1, 2)?)?
+    let b_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b, 1, 2)?)?
+    let a_t_view = bloodspark.tensor.tensor_transpose(a_t_src, 1, 2)?
+    let b_t_view = bloodspark.tensor.tensor_transpose(b_t_src, 1, 2)?
+    assert !a_t_view.layout.contiguous && !b_t_view.layout.contiguous
+
+    let out_numel = bs * m * n
+    let mb = bloodspark.storage.pool_mark(pool)
+    let c_nn = tensor_matmul(mut pool, a, b)?
+    let m_nn = bloodspark.storage.pool_mark(pool)
+    let c_nt = tensor_matmul(mut pool, a, b_t_view)?
+    let m_nt = bloodspark.storage.pool_mark(pool)
+    let c_tn = tensor_matmul(mut pool, a_t_view, b)?
+    let m_tn = bloodspark.storage.pool_mark(pool)
+    let c_tt = tensor_matmul(mut pool, a_t_view, b_t_view)?
+    let m_tt = bloodspark.storage.pool_mark(pool)
+
+    assert c_nt.layout.rank == 3 && c_nt.layout.shape[0] == bs
+    assert c_nt.layout.shape[1] == m && c_nt.layout.shape[2] == n
+    assert m_nn.f64_used - mb.f64_used == out_numel
+    assert m_nt.f64_used - m_nn.f64_used == out_numel
+    assert m_tn.f64_used - m_nt.f64_used == out_numel
+    assert m_tt.f64_used - m_tn.f64_used == out_numel
+
+    let d_nn = bloodspark.tensor.tensor_data_f64(pool, c_nn)?
+    let d_nt = bloodspark.tensor.tensor_data_f64(pool, c_nt)?
+    let d_tn = bloodspark.tensor.tensor_data_f64(pool, c_tn)?
+    let d_tt = bloodspark.tensor.tensor_data_f64(pool, c_tt)?
+
+    let batch: u64 = 0
+    while batch < bs {
+        let r: u64 = 0
+        while r < m {
+            let c: u64 = 0
+            while c < n {
+                let ref_v: f64 = 0.0
+                let p: u64 = 0
+                while p < k {
+                    ref_v += a_data[batch * m * k + r * k + p] * b_data[batch * k * n + p * n + c]
+                    p += 1
+                }
+                let idx = batch * m * n + r * n + c
+                assert std.f64.abs(d_nn[idx] - ref_v) < 0.000000000001
+                assert std.f64.abs(d_nt[idx] - ref_v) < 0.000000000001
+                assert std.f64.abs(d_tn[idx] - ref_v) < 0.000000000001
+                assert std.f64.abs(d_tt[idx] - ref_v) < 0.000000000001
+                c += 1
+            }
+            r += 1
+        }
+        batch += 1
+    }
+
+    // 3D ND @ 2D collapse with a transposed-contiguous 2D weight (Linear-style `x @ W^T`)
+    let w2_data = gen_pattern_f64(k * n, 413)
+    let w2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, n], w2_data)?
+    let w2_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(w2, 0, 1)?)?
+    let w2_t = bloodspark.tensor.tensor_transpose(w2_t_src, 0, 1)?
+    assert !w2_t.layout.contiguous
+
+    let mc0 = bloodspark.storage.pool_mark(pool)
+    let c_col = tensor_matmul(mut pool, a, w2_t)?
+    let mc1 = bloodspark.storage.pool_mark(pool)
+    assert mc1.f64_used - mc0.f64_used == out_numel
+
+    let d_col = bloodspark.tensor.tensor_data_f64(pool, c_col)?
+    let cb: u64 = 0
+    while cb < bs {
+        let cr: u64 = 0
+        while cr < m {
+            let cc: u64 = 0
+            while cc < n {
+                let ref_c: f64 = 0.0
+                let cp: u64 = 0
+                while cp < k {
+                    ref_c += a_data[cb * m * k + cr * k + cp] * w2_data[cp * n + cc]
+                    cp += 1
+                }
+                assert std.f64.abs(d_col[cb * m * n + cr * n + cc] - ref_c) < 0.000000000001
+                cc += 1
+            }
+            cr += 1
+        }
+        cb += 1
+    }
+}
