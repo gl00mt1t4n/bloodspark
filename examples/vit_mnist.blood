@@ -397,13 +397,21 @@ pub fn vit_train_step(
     loss_val
 }
 
+@derive(Copy)
+pub struct VitEvalSummary {
+    pub correct: u64,
+    pub total: u64,
+    pub accuracy_pct: f64,
+    pub logits_hash: u64,
+}
+
 pub fn eval_vit_accuracy(
     mut pool: bloodspark.storage.StoragePool,
     m: VitModel,
     imgs: [f32],
     labels: [u64],
     batch_size: u64,
-) -> bloodspark_examples.mnist.EvalSummary fails {
+) -> VitEvalSummary fails {
     bloodspark.nn.InvalidNormShape,
     bloodspark.storage.InvalidStorageId,
     bloodspark.storage.DtypeMismatch,
@@ -423,8 +431,7 @@ pub fn eval_vit_accuracy(
     let batch_mark = bloodspark.pool_mark(pool)
 
     let correct: u64 = 0
-    let first_logit_bits: u32 = 0
-    let first_preds = Vec.with_capacity<u64>(8)
+    let logits_hash: u64 = 14695981039346656037
     let offset: u64 = 0
     while offset < n {
         let rem = n - offset
@@ -434,17 +441,16 @@ pub fn eval_vit_accuracy(
         let logits = vit_eval(mut pool, m, px)?
         let preds = bloodspark.argmax_axis(pool, logits, 1)?
 
-        if offset == 0 {
-            let logits_s = bloodspark.data_f32(pool, logits)?
-            first_logit_bits = std.f32.to_bits(logits_s[0])
+        let logits_s = bloodspark.data_f32(pool, logits)?
+        let j: u64 = 0
+        while j < logits_s.len() {
+            logits_hash = (logits_hash ^ std.f32.to_bits(logits_s[j]).to_u64()).wrapping_mul(1099511628211)
+            j += 1
         }
 
         let r: u64 = 0
         while r < bs {
             let p = preds[r]
-            if offset + r < 8 {
-                first_preds.push(p)
-            }
             if p == labels[offset + r] {
                 correct += 1
             }
@@ -455,12 +461,11 @@ pub fn eval_vit_accuracy(
     }
 
     let acc_pct = 100.0 * correct.to_f64() / n.to_f64()
-    bloodspark_examples.mnist.EvalSummary {
+    VitEvalSummary {
         correct: correct,
         total: n,
         accuracy_pct: acc_pct,
-        first_logit_bits: first_logit_bits,
-        first_preds: first_preds,
+        logits_hash: logits_hash,
     }
 }
 
@@ -673,12 +678,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 
         let rng_state: u64 = 42
         let total_t0 = std.perf.now_ns()
-        let last_eval = bloodspark_examples.mnist.EvalSummary {
+        let last_eval = VitEvalSummary {
             correct: 0,
             total: 0,
             accuracy_pct: 0.0,
-            first_logit_bits: 0,
-            first_preds: Vec.with_capacity<u64>(0),
+            logits_hash: 0,
         }
 
         let ep: u64 = 0
@@ -749,12 +753,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             128,
         )?
         let exact_match = reload_eval.correct == last_eval.correct
-            && reload_eval.first_logit_bits == last_eval.first_logit_bits
+            && reload_eval.logits_hash == last_eval.logits_hash
             && loaded_epochs == epochs
 
         std.sys.Stdio.write_out("Checkpoint round-trip ('${ckpt_path}', SHA-256 verified):\n")?
         std.sys.Stdio.write_out(
-            "  Reloaded test_acc=${reload_eval.accuracy_pct}% (${reload_eval.correct}/${reload_eval.total}) | logit0_bits=${reload_eval.first_logit_bits} | exact=${exact_match}\n"
+            "  Reloaded test_acc=${reload_eval.accuracy_pct}% (${reload_eval.correct}/${reload_eval.total}) | logits_hash=${reload_eval.logits_hash} | exact=${exact_match}\n"
         )?
 
         exact_match && reload_eval.accuracy_pct >= 96.0

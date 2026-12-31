@@ -289,7 +289,6 @@ test "Tiny ViT 3-step 0-alloc training + BSPK fresh-pool bit-exact reload" {
     // Eval logits on original pool
     let logits1 = bloodspark_examples.vit_mnist.vit_eval(mut pool, model, patches)?
     let logits1_s = bloodspark.data_f32(pool, logits1)?
-    let logit0_bits_1 = std.f32.to_bits(logits1_s[0])
 
     // Encode BSPK in memory, reload into a fresh StoragePool, compare bit-exact logits
     let ckpt = bloodspark.checkpoint_new()
@@ -302,8 +301,12 @@ test "Tiny ViT 3-step 0-alloc training + BSPK fresh-pool bit-exact reload" {
     let patches2 = bloodspark_examples.vit_mnist.patchify_mnist_batch(mut pool2, px_vec.view_of(), 0, bs)?
     let logits2 = bloodspark_examples.vit_mnist.vit_eval(mut pool2, model_r, patches2)?
     let logits2_s = bloodspark.data_f32(pool2, logits2)?
-    let logit0_bits_2 = std.f32.to_bits(logits2_s[0])
 
-    assert logit0_bits_1 == logit0_bits_2
+    assert logits1_s.len() == logits2_s.len()
+    let j: u64 = 0
+    while j < logits1_s.len() {
+        assert std.f32.to_bits(logits1_s[j]) == std.f32.to_bits(logits2_s[j])
+        j += 1
+    }
     assert std.f32.to_bits(loss2) != 0
 }
