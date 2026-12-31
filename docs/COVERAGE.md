@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`209` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`587` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`892` live PyTorch differential cases: `672` fwd + `220` bwd, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`209` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`587` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`892` live PyTorch differential cases: `672` fwd + `220` bwd, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -16,7 +16,7 @@
 
 ### Global Cross-Cutting Differences vs. PyTorch (Apply Across All Tables)
 
-To avoid repeating the same boilerplate on every row, these architectural constraints apply uniformly across `v0.1.2`: <!-- x-release-please-version -->
+To avoid repeating the same boilerplate on every row, these architectural constraints apply uniformly across `v0.1.3`: <!-- x-release-please-version -->
 
 1. **DTypes:** `DType.F32` and `DType.F64` only. No `f16`, `bf16`, `int64`, `int32`, `uint8`, `bool`, or complex tensors. No mixed-dtype auto-promotion (`a.dtype != b.dtype` fails with `DtypeMismatch`). Integer indices live in raw Blood slices (`[u64]`) or `Vec<u64>`.
 2. **Device & Threads:** Single-threaded CPU only (`v0.2` adds the device/multi-core seam). No `device=` argument.
@@ -325,7 +325,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.__version__` | `SHIPPED` | `version` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns exact package version string matching `package.blood` |
 | Native Checkpoint Save/Load (`torch.save`/`load` equiv.) | `SHIPPED` | `checkpoint_new`, `checkpoint_add_tensor`, `checkpoint_add_meta_u64`, `checkpoint_add_linear`, `checkpoint_add_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_add_embedding`, `checkpoint_add_adamw`, `checkpoint_add_sgd`, `checkpoint_get_tensor`, `checkpoint_get_meta_u64`, `checkpoint_get_linear`, `checkpoint_get_rmsnorm`, `checkpoint_get_layernorm`, `checkpoint_get_embedding`, `checkpoint_restore_adamw_param`, `checkpoint_restore_adamw_linear`, `checkpoint_restore_sgd_param`, `checkpoint_restore_sgd_linear`, `encode_checkpoint`, `decode_checkpoint`, `save_checkpoint`, `load_checkpoint` (`lib.blood` -> `src/io/checkpoint.blood`) | Atomic `Fs.write_atomic`, SHA-256 trailer, `errdefer` pool rollback, bit-exact train->save->load->resume | Native `BSPK` v1 binary format (`meta_u64` only); positional optimizer state keys (`$prefix.0`, `$prefix.1`, ...) break if registration order changes; no `MHA`/`TransformerBlock` helpers yet|
 | Deterministic Seeded RNG (`torch.manual_seed` / `Generator`) | `SHIPPED` | `bloodspark.rng.SeededRandom(seed)` (`src/core/rng.blood`) | Bit-exact replay via `provide SeededRandom(seed)` + `Atomic<u64>` SplitMix64 counter (`0` heap allocs) | Effect-scoped (`needs { std.sys.Random }`) rather than mutable global state |
-| Library Version | `PARTIAL` | `version()` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns `"0.1.2"`; no `torch.cuda.is_available()` / build-info introspection | <!-- x-release-please-version -->
+| Library Version | `PARTIAL` | `version()` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns `"0.1.3"`; no `torch.cuda.is_available()` / build-info introspection | <!-- x-release-please-version -->
 | `Storage` / `DType` / `Device` Abstraction | `PARTIAL` | `DType.{F32, F64}`, `StoragePool` (`src/core/storage.blood`) | Quint model (`formal/storage_pool.qnt`) | Hardcoded CPU `f32`/`f64` slabs today; backend/device seam scheduled in `v0.2` |
 | Multi-Core CPU Threading (`torch.set_num_threads`) | `NEEDED-V0.2` | — (`v0.2`) | — | Single-threaded CPU only today; parallel CPU backend dispatch via Blood task pools in `v0.2` |
 | `safetensors` Reader & Writer | `NEEDED-V0.2` | — (`src/io/safetensors.blood`, `v0.2`) | — | Zero-FFI native `safetensors` interop with PyTorch / HuggingFace weights |
