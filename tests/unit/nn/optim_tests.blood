@@ -634,3 +634,137 @@ test "adamw_clip_grad_norm returns the pre-clip norm and is a no-op under max_no
     assert std.f64.abs(dp[0] - 3.0) < 1e-12
     assert std.f64.abs(dq[1] - 12.0) < 1e-12
 }
+
+test "adamw_step_param matches an explicit scalar reference (unrolled + tail lengths, wd 0.0 / 0.01, f32 / f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 4096)
+    // Lengths straddling the 2x-unrolled (16 / 8), single-vector (8 / 4) and scalar-tail loops.
+    let lens: [u64; 10] = [1, 4, 7, 8, 9, 15, 16, 17, 31, 33]
+    let wds: [f64; 2] = [0.0, 0.01]
+
+    let li: u64 = 0
+    while li < 10 {
+        let n = lens[li]
+        let wi: u64 = 0
+        while wi < 2 {
+            let cfg = AdamWConfig { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: wds[wi] }
+            let decay = 1.0 - cfg.lr * cfg.weight_decay
+            let omb1 = 1.0 - cfg.beta1
+            let omb2 = 1.0 - cfg.beta2
+            let ss1 = cfg.lr / (1.0 - cfg.beta1)
+            let ss2 = cfg.lr / (1.0 - cfg.beta1 * cfg.beta1)
+            let isbc2_1 = 1.0 / std.f64.sqrt(1.0 - cfg.beta2)
+            let isbc2_2 = 1.0 / std.f64.sqrt(1.0 - cfg.beta2 * cfg.beta2)
+
+            let mark = bloodspark.storage.pool_mark(pool)
+
+            // ---- f64 kernel vs explicit scalar reference (2 steps) ----
+            let p64 = Vec.with_capacity<f64>(n)
+            let g64 = Vec.with_capacity<f64>(n)
+            let k: u64 = 0
+            while k < n {
+                p64.push((k.to_f64() - 16.0) * 0.0625)
+                g64.push(((k % 7).to_f64() - 3.0) * 0.125)
+                k += 1
+            }
+            let tp64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], p64)?
+            let tg64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [n], g64)?
+            let st64 = adamw_param_state_new(mut pool, tp64)?
+            adamw_step_param(mut pool, tp64, tg64, mut st64, cfg)?
+            adamw_step_param(mut pool, tp64, tg64, mut st64, cfg)?
+            let d64 = bloodspark.tensor.tensor_data_f64(pool, tp64)?
+            let m_data64 = bloodspark.tensor.tensor_data_f64(pool, st64.m)?
+            let v_data64 = bloodspark.tensor.tensor_data_f64(pool, st64.v)?
+            assert st64.step == 2
+            let j: u64 = 0
+            while j < n {
+                let g = g64[j]
+                let m0: f64 = 0.0
+                let v0: f64 = 0.0
+                let m1 = cfg.beta1 * m0 + omb1 * g
+                let v1 = cfg.beta2 * v0 + omb2 * (g * g)
+                let den1 = std.f64.sqrt(v1) * isbc2_1 + cfg.eps
+                let p1 = p64[j] * decay - (ss1 * m1) / den1
+                let m2 = cfg.beta1 * m1 + omb1 * g
+                let v2 = cfg.beta2 * v1 + omb2 * (g * g)
+                let den2 = std.f64.sqrt(v2) * isbc2_2 + cfg.eps
+                let p2 = p1 * decay - (ss2 * m2) / den2
+                assert std.f64.abs(d64[j] - p2) <= 1e-12
+                assert std.f64.abs(m_data64[j] - m2) <= 1e-12
+                assert std.f64.abs(v_data64[j] - v2) <= 1e-12
+                j += 1
+            }
+
+            // ---- f32 kernel vs explicit f32 scalar reference (2 steps) ----
+            let decay32 = decay.to_f32()
+            let b1_32 = cfg.beta1.to_f32()
+            let b2_32 = cfg.beta2.to_f32()
+            let omb1_32 = omb1.to_f32()
+            let omb2_32 = omb2.to_f32()
+            let ss1_32 = ss1.to_f32()
+            let ss2_32 = ss2.to_f32()
+            let isbc2_1_32 = isbc2_1.to_f32()
+            let isbc2_2_32 = isbc2_2.to_f32()
+            let eps32 = cfg.eps.to_f32()
+
+            let p32 = Vec.with_capacity<f32>(n)
+            let g32 = Vec.with_capacity<f32>(n)
+            let k2: u64 = 0
+            while k2 < n {
+                p32.push(p64[k2].to_f32())
+                g32.push(g64[k2].to_f32())
+                k2 += 1
+            }
+            let tp32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], p32)?
+            let tg32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [n], g32)?
+            let st32 = adamw_param_state_new(mut pool, tp32)?
+            adamw_step_param(mut pool, tp32, tg32, mut st32, cfg)?
+            adamw_step_param(mut pool, tp32, tg32, mut st32, cfg)?
+            let d32 = bloodspark.tensor.tensor_data_f32(pool, tp32)?
+            let m_data32 = bloodspark.tensor.tensor_data_f32(pool, st32.m)?
+            let v_data32 = bloodspark.tensor.tensor_data_f32(pool, st32.v)?
+            assert st32.step == 2
+            let j2: u64 = 0
+            while j2 < n {
+                let g = g32[j2]
+                let m0: f32 = 0.0
+                let v0: f32 = 0.0
+                let m1 = b1_32 * m0 + omb1_32 * g
+                let v1 = b2_32 * v0 + omb2_32 * (g * g)
+                let den1 = std.f32.sqrt(v1) * isbc2_1_32 + eps32
+                let p1 = p32[j2] * decay32 - (ss1_32 * m1) / den1
+                let m2 = b1_32 * m1 + omb1_32 * g
+                let v2 = b2_32 * v1 + omb2_32 * (g * g)
+                let den2 = std.f32.sqrt(v2) * isbc2_2_32 + eps32
+                let p2 = p1 * decay32 - (ss2_32 * m2) / den2
+                assert std.f32.abs(d32[j2] - p2) <= 1e-6
+                assert std.f32.abs(m_data32[j2] - m2) <= 1e-6
+                assert std.f32.abs(v_data32[j2] - v2) <= 1e-6
+                j2 += 1
+            }
+
+            bloodspark.storage.pool_reset(mut pool, mark)
+            wi += 1
+        }
+        li += 1
+    }
+
+    // ---- zero-alloc loop on the `weight_decay == 0.0` fast path ----
+    let mark2 = bloodspark.storage.pool_mark(pool)
+    let p_init = Vec.with_capacity<f32>(256)
+    let g_init = Vec.with_capacity<f32>(256)
+    let i: u64 = 0
+    while i < 256 {
+        p_init.push((i.to_f32() - 128.0) * 0.01)
+        g_init.push(((i % 17).to_f32() - 8.0) * 0.05)
+        i += 1
+    }
+    let param = bloodspark.tensor.tensor_from_slice_f32(mut pool, [256], p_init)?
+    let state = adamw_param_state_new(mut pool, param)?
+    let grad = bloodspark.tensor.tensor_from_slice_f32(mut pool, [256], g_init)?
+    let cfg0 = AdamWConfig { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.0 }
+    adamw_step_param(mut pool, param, grad, mut state, cfg0)?
+    let p0_after = zero_alloc_adamw_loop(mut pool, param, grad, mut state, cfg0, 20)?
+    assert state.step == 21
+    assert p0_after != p_init[0]
+    bloodspark.storage.pool_reset(mut pool, mark2)
+}

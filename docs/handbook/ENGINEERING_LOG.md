@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2026-12-31 — AdamW: 2x-Unrolled SIMD Kernels & `weight_decay == 0` Fast-Path
+- `adamw_kernel_f32` / `adamw_kernel_f64` (`src/nn/optim.blood`) now process two SIMD vectors per loop iteration (`16` `f32` / `8` `f64` lanes), interleaving the independent `sqrt`/`div` chains. A `decay == 1.0` branch (`weight_decay == 0.0`) skips the `p * decay` multiply; `p * 1.0` is an exact identity, so the fast path is bit-identical to the general path.
+- `tests/unit/nn/optim_tests.blood` adds a scalar-reference check at lengths `1, 4, 7, 8, 9, 15, 16, 17, 31, 33` (hitting the 16-lane, 8-lane and scalar-tail paths) at `weight_decay` `0.0` and `0.01`: `f32` `<= 1e-6`, `f64` `<= 1e-12`. It also runs the `zero_alloc_adamw_loop` helper on the `weight_decay == 0.0` path.
+- Verified: `./scripts/verify_release.sh` exits `0` (`ALL RELEASE CHECKS PASSED`, 7/7; `blood test --release` `257/257`; API golden `663` pub fns). Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL`.
+- `benchmarks/run.py mlp_step` `1T` (clean run, `2026-12-31 14:25 UTC`): `mlp_train_b32_h64` Blood `17.99 µs` (C `43.56`, Rust `39.99`, NumPy `46.43`, PyTorch `147.91`); `mlp_train_b64_h128` Blood `100.89 µs` (C `216.35`, Rust `217.18`, NumPy `118.67`, PyTorch `211.06`). No pre-change same-run baseline was recorded, so this entry claims no speedup from the kernel change itself.
+
 ### 2026-12-31 — `sample_logits` & Pure-Blood Tiny Char GPT
 - Added `sample_greedy` (`src/ops/sample.blood`): pure greedy argmax (lowest index on tie) with no `std.sys.Random` effect. `sample_logits` delegates to it directly at `temperature == 0.0`.
 - Added `sample_logits` (`src/ops/sample.blood`) for `f32`/`f64` logits with temperature scaling, greedy decoding at `temp=0.0`, top-k filtering, explicit `needs { std.sys.Random }`, and typed errors. Root exports are at `247` `pub fn`s; `api.golden` is at `663` fns. `docs/COVERAGE.md` moves `torch.multinomial` to `PARTIAL` (1D logit sampler only; batched `multinomial` deferred).
