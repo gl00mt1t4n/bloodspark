@@ -1,0 +1,373 @@
+namespace bloodspark.nn
+
+priv fn attn_abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn attn_vec_f64(d: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+// Returns `mha` with projection `which` (0=q, 1=k, 2=v, 3=o) replaced by weight data `w`.
+// The bias is reused from the original layer, so the replacement lives in `pool`.
+priv fn attn_replace_weight(
+    mut pool: bloodspark.storage.StoragePool,
+    mha: MultiHeadAttention,
+    which: u64,
+    w: [f64],
+) -> MultiHeadAttention fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.nn.InvalidLinearShape,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let bias = if which == 0 {
+        mha.q_proj.bias.clone()
+    } else if which == 1 {
+        mha.k_proj.bias.clone()
+    } else if which == 2 {
+        mha.v_proj.bias.clone()
+    } else {
+        mha.o_proj.bias.clone()
+    }
+    let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 4], w)?
+    let lin = linear_from_tensors(wt, bias)?
+    MultiHeadAttention {
+        q_proj: if which == 0 { lin.clone() } else { mha.q_proj.clone() },
+        k_proj: if which == 1 { lin.clone() } else { mha.k_proj.clone() },
+        v_proj: if which == 2 { lin.clone() } else { mha.v_proj.clone() },
+        o_proj: if which == 3 { lin } else { mha.o_proj.clone() },
+        embed_dim: mha.embed_dim,
+        num_heads: mha.num_heads,
+    }
+}
+
+// Sum of the tape-free forward for input `x` (shape [2,3,4]) with projection `which`
+// optionally replaced by `w` (an empty `w` means no replacement). Pool is rewound on exit,
+// so repeated finite-difference evaluations do not exhaust capacity.
+priv fn attn_loss_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    mha: MultiHeadAttention,
+    x: [f64],
+    which: u64,
+    w: [f64],
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.nn.InvalidLinearShape,
+    bloodspark.nn.InvalidFeatureDim,
+} {
+    let mark = bloodspark.storage.pool_mark(pool)
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], x)?
+    let m2 = if w.len() == 0 { mha } else { attn_replace_weight(mut pool, mha, which, w)? }
+    let y = mha_eval(mut pool, m2, xt)?
+    let d = bloodspark.tensor.tensor_data_f64(pool, y)?
+    let s: f64 = 0.0
+    let i: u64 = 0
+    while i < d.len() {
+        s += d[i]
+        i += 1
+    }
+    bloodspark.storage.pool_reset(mut pool, mark)
+    s
+}
+
+test "tensor and var sdpa match hand-computed values with and without causal mask (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(16)
+    let q = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2, 2], [1.0, 0.0, 0.0, 1.0])?
+    let v = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2, 2], [1.0, 2.0, 3.0, 4.0])?
+
+    // head_dim = 2, so tensor_sdpa scales scores by s = 1/sqrt(2). Scores are s * I.
+    // Row 0 weights: p on key 0, r on key 1. Row 1 weights: r on key 0, p on key 1.
+    let s = 1.0 / std.f64.sqrt(2.0)
+    let a = std.f64.exp(s)
+    let p = a / (a + 1.0)
+    let r = 1.0 / (a + 1.0)
+
+    let out = tensor_sdpa(mut pool, q, q, v)?
+    let d = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, out)?)
+    assert attn_abs_diff_f64(d[0], p * 1.0 + r * 3.0) < 1e-12
+    assert attn_abs_diff_f64(d[1], p * 2.0 + r * 4.0) < 1e-12
+    assert attn_abs_diff_f64(d[2], r * 1.0 + p * 3.0) < 1e-12
+    assert attn_abs_diff_f64(d[3], r * 2.0 + p * 4.0) < 1e-12
+
+    // causal: row 0 sees only key 0, so its output is exactly v[0].
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 2)?
+    let outm = tensor_sdpa_masked(mut pool, q, q, v, mask)?
+    let dm = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, outm)?)
+    assert attn_abs_diff_f64(dm[0], 1.0) < 1e-12
+    assert attn_abs_diff_f64(dm[1], 2.0) < 1e-12
+    assert attn_abs_diff_f64(dm[2], r * 1.0 + p * 3.0) < 1e-12
+    assert attn_abs_diff_f64(dm[3], r * 2.0 + p * 4.0) < 1e-12
+
+    // var_sdpa / var_sdpa_masked forward values equal the tensor paths.
+    let qv = bloodspark.autograd.tape_param(mut tape, q)
+    let vv = bloodspark.autograd.tape_param(mut tape, v)
+    let ov = var_sdpa(mut pool, mut tape, qv, qv, vv)?
+    let ovm = var_sdpa_masked(mut pool, mut tape, qv, qv, vv, mask)?
+    let dv = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, ov.tensor)?)
+    let dvm = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, ovm.tensor)?)
+    let k: u64 = 0
+    while k < 4 {
+        assert attn_abs_diff_f64(dv[k], d[k]) < 1e-12
+        assert attn_abs_diff_f64(dvm[k], dm[k]) < 1e-12
+        k += 1
+    }
+}
+
+test "mha_forward and mha_forward_masked match tape-free evals; mha_from_linears rebuilds the layer (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+
+    let mha = provide { bloodspark.rng.SeededRandom(3) } {
+        mha_init_f64(mut pool, 4, 2)?
+    }
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 3)?
+    let vars = mha_bind(mut tape, mha)
+    let xv = bloodspark.autograd.tape_param(mut tape, xt)
+    let y = mha_forward(mut pool, mut tape, vars, xv)?
+    let ym = mha_forward_masked(mut pool, mut tape, vars, xv, mask)?
+
+    let ye = mha_eval(mut pool, mha, xt)?
+    let yme = mha_eval_masked(mut pool, mha, xt, mask)?
+    let rebuilt = mha_from_linears(mha.q_proj, mha.k_proj, mha.v_proj, mha.o_proj, mha.num_heads)?
+    let yr = mha_eval(mut pool, rebuilt, xt)?
+
+    let f_y = bloodspark.tensor.tensor_data_f64(pool, y.tensor)?
+    let f_ym = bloodspark.tensor.tensor_data_f64(pool, ym.tensor)?
+    let e_y = bloodspark.tensor.tensor_data_f64(pool, ye)?
+    let e_ym = bloodspark.tensor.tensor_data_f64(pool, yme)?
+    let e_yr = bloodspark.tensor.tensor_data_f64(pool, yr)?
+    let k: u64 = 0
+    while k < 24 {
+        assert attn_abs_diff_f64(f_y[k], e_y[k]) < 1e-12
+        assert attn_abs_diff_f64(f_ym[k], e_ym[k]) < 1e-12
+        assert attn_abs_diff_f64(e_yr[k], e_y[k]) < 1e-12
+        k += 1
+    }
+}
+
+test "mha_init_no_bias_f32 builds bias-free projections and evaluates (f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let mha = provide { bloodspark.rng.SeededRandom(9) } {
+        mha_init_no_bias_f32(mut pool, 4, 2)?
+    }
+    assert !mha.q_proj.has_bias && !mha.k_proj.has_bias
+    assert !mha.v_proj.has_bias && !mha.o_proj.has_bias
+    let x = bloodspark.from_slice_f32(mut pool, [1, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+    ])?
+    let y = mha_eval(mut pool, mha, x)?
+    assert y.layout.numel == 12
+}
+
+test "gradcheck of mha_forward covers x and q/k/v/o weights against central finite differences (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let mha = provide { bloodspark.rng.SeededRandom(3) } {
+        mha_init_f64(mut pool, 4, 2)?
+    }
+
+    let xs: Vec<f64> = Vec.with_capacity<f64>(24)
+    let idx: u64 = 0
+    while idx < 24 {
+        xs.push((((idx * 7) % 11).to_f64() - 5.0) * 0.1)
+        idx += 1
+    }
+    let x_vec = xs.view_of()
+
+    // Analytic gradients through the tape.
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], x_vec)?
+    let xv = bloodspark.autograd.tape_param(mut tape, xt)
+    let vars = mha_bind(mut tape, mha)
+    let y = mha_forward(mut pool, mut tape, vars, xv)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    let store = bloodspark.autograd.tape_backward(mut pool, tape, loss)?
+    let gx = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, xv)?)?)
+    let gw0 = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.q.w)?)?)
+    let gw1 = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.k.w)?)?)
+    let gw2 = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.v.w)?)?)
+    let gw3 = attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.o.w)?)?)
+    let no_w: [f64] = []
+    let eps: f64 = 1e-6
+
+    // d/dx
+    let i: u64 = 0
+    while i < 24 {
+        let xp: Vec<f64> = Vec.with_capacity<f64>(24)
+        let xm: Vec<f64> = Vec.with_capacity<f64>(24)
+        let j: u64 = 0
+        while j < 24 {
+            xp.push(if j == i { xs[j] + eps } else { xs[j] })
+            xm.push(if j == i { xs[j] - eps } else { xs[j] })
+            j += 1
+        }
+        let fd = (attn_loss_f64(mut pool, mha, xp.view_of(), 0, no_w)? - attn_loss_f64(mut pool, mha, xm.view_of(), 0, no_w)?) / (2.0 * eps)
+        assert attn_abs_diff_f64(fd, gx[i]) < 1e-5
+        i += 1
+    }
+
+    // d/dW for each projection, in order q, k, v, o.
+    let which: u64 = 0
+    while which < 4 {
+        let base = if which == 0 {
+            attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, mha.q_proj.weight)?)
+        } else if which == 1 {
+            attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, mha.k_proj.weight)?)
+        } else if which == 2 {
+            attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, mha.v_proj.weight)?)
+        } else {
+            attn_vec_f64(bloodspark.tensor.tensor_data_f64(pool, mha.o_proj.weight)?)
+        }
+        let g = if which == 0 { gw0.view_of() } else if which == 1 { gw1.view_of() } else if which == 2 { gw2.view_of() } else { gw3.view_of() }
+        let w: u64 = 0
+        while w < 16 {
+            let wp: Vec<f64> = Vec.with_capacity<f64>(16)
+            let wm: Vec<f64> = Vec.with_capacity<f64>(16)
+            let j: u64 = 0
+            while j < 16 {
+                wp.push(if j == w { base[j] + eps } else { base[j] })
+                wm.push(if j == w { base[j] - eps } else { base[j] })
+                j += 1
+            }
+            let fd = (attn_loss_f64(mut pool, mha, x_vec, which, wp.view_of())? - attn_loss_f64(mut pool, mha, x_vec, which, wm.view_of())?) / (2.0 * eps)
+            assert attn_abs_diff_f64(fd, g[w]) < 1e-5
+            w += 1
+        }
+        which += 1
+    }
+}
+
+test "adamw_add_mha registers all 8 projection params and steps them (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_new()
+    let mha = provide { bloodspark.rng.SeededRandom(4) } {
+        mha_init_f64(mut pool, 4, 2)?
+    }
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+    let vars = mha_bind(mut tape, mha)
+    let xv = bloodspark.autograd.tape_param(mut tape, xt)
+    let y = mha_forward(mut pool, mut tape, vars, xv)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let opt = bloodspark.optim.adamw_with_capacity(bloodspark.optim.adamw_default(0.1), 16)
+    bloodspark.adamw_add_mha(mut pool, mut opt, mha)?
+    let stepped = bloodspark.optim.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 8
+}
+
+test "checkpoint_add_mha and checkpoint_get_mha round-trip through encode/decode (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let mha = provide { bloodspark.rng.SeededRandom(5) } {
+        mha_init_f64(mut pool, 4, 2)?
+    }
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+
+    let ckpt = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_mha(mut ckpt, "attn", mha)
+    let raw = bloodspark.io.encode_checkpoint(pool, ckpt)?
+    let loaded = bloodspark.io.decode_checkpoint(mut pool, raw)?
+    let back = bloodspark.io.checkpoint_get_mha(loaded, "attn")?
+    assert back.num_heads == mha.num_heads && back.embed_dim == mha.embed_dim
+
+    let ya = mha_eval(mut pool, mha, xt)?
+    let yb = mha_eval(mut pool, back, xt)?
+    let da = bloodspark.tensor.tensor_data_f64(pool, ya)?
+    let db = bloodspark.tensor.tensor_data_f64(pool, yb)?
+    let k: u64 = 0
+    while k < 24 {
+        assert attn_abs_diff_f64(da[k], db[k]) < 1e-12
+        k += 1
+    }
+}
+
+// One forward + backward + AdamW step over the causal MHA. Must not heap-allocate once warm.
+@budget(max_heap_allocs: 0)
+priv fn attn_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    mark: bloodspark.storage.StorageMark,
+    mha: MultiHeadAttention,
+    xt: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let xv = bloodspark.autograd.tape_const(mut tape, xt)
+    let vars = mha_bind(mut tape, mha)
+    let y = mha_forward_masked(mut pool, mut tape, vars, xv, mask)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let stepped = bloodspark.optim.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 8
+    bloodspark.storage.pool_reset(mut pool, mark)
+}
+
+test "attention forward+backward+AdamW step is allocation-free in steady state (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(128)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let mha = provide { bloodspark.rng.SeededRandom(6) } {
+        mha_init_f64(mut pool, 4, 2)?
+    }
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 3)?
+    let opt = bloodspark.optim.adamw_with_capacity(bloodspark.optim.adamw_default(0.01), 16)
+    bloodspark.adamw_add_mha(mut pool, mut opt, mha)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm once (initializes optimizer state), then run steady-state steps.
+    attn_train_step(mut pool, mut tape, mut grads, mut opt, mark, mha, xt, mask)?
+    let s: u64 = 0
+    while s < 5 {
+        attn_train_step(mut pool, mut tape, mut grads, mut opt, mark, mha, xt, mask)?
+        s += 1
+    }
+}

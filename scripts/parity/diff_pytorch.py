@@ -40,9 +40,10 @@ BWD_BASE_OPS: tuple[str, ...] = (
     "add_scalar", "mul_scalar",
     "sum", "mean", "max", "sum_axis", "mean_axis", "max_axis",
     "relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh", "softmax", "log_softmax",
-    "matmul",
+    "matmul", "matmul_nt",
     "rmsnorm", "layernorm", "embedding",
     "masked_fill",
+    "sdpa", "sdpa_causal",
 )
 BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
 
@@ -79,8 +80,11 @@ ALL_OPS: tuple[str, ...] = (
     "gelu_tanh",
     "softmax",
     "log_softmax",
-    # Matmul (1)
+    # Matmul (2)
     "matmul",
+    "matmul_nt",
+    # Attention (2)
+    "sdpa", "sdpa_causal", "mha", "mha_causal",
     # Normalization (2)
     "rmsnorm",
     "layernorm",
@@ -705,6 +709,20 @@ def build_test_suite(
         add("masked_fill", dt, "all_false", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
         add("masked_fill", dt, "nan_fill", [4], [1.0, 2.0, 3.0, 4.0], [4], [0.0, 1.0, 0.0, 1.0], param="NaN")
         # -------------------------------------------------------------------
+        # 9a. Attention (sdpa forward and backward; dQ, dK)
+        # -------------------------------------------------------------------
+        sh_attn = [1, 2, 3, 4]
+        q_attn = attn_vals(24, 7, 3)
+        k_attn = attn_vals(24, 5, 1)
+        v_attn = fmt_csv(attn_vals(24, 3, 9))
+        add("sdpa", dt, "normal_1x2x3x4", sh_attn, q_attn, sh_attn, k_attn, param=v_attn)
+        add("sdpa_causal", dt, "normal_1x2x3x4", sh_attn, q_attn, sh_attn, k_attn, param=v_attn)
+        add("sdpa_bwd", dt, "normal_1x2x3x4", sh_attn, q_attn, sh_attn, k_attn, param=v_attn)
+        add("sdpa_causal_bwd", dt, "normal_1x2x3x4", sh_attn, q_attn, sh_attn, k_attn, param=v_attn)
+        add("sdpa_causal", dt, "single_token_1x1x1x2", [1, 1, 1, 2], attn_vals(2, 7, 3), [1, 1, 1, 2], attn_vals(2, 5, 1), param=fmt_csv(attn_vals(2, 3, 9)))
+        add("mha", dt, "normal_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [4, 4, 4], attn_vals(64, 5, 1), param="2")
+        add("mha_causal", dt, "normal_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [4, 4, 4], attn_vals(64, 5, 1), param="2")
+        # -------------------------------------------------------------------
         # 9. Matmul
         # -------------------------------------------------------------------
         add(
@@ -764,6 +782,8 @@ def build_test_suite(
         add("matmul", dt, "empty_k0_2x0_0x3", [2, 0], [], [0, 3], [])
         add("matmul", dt, "empty_m0_0x3_3x2", [0, 3], [], [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
         add("matmul", dt, "empty_batch_2x0x3_2x3x2", [2, 0, 3], [], [2, 3, 2], [1.0] * 12)
+        add("matmul_nt", dt, "nd_2x3x4_5x4", [2, 3, 4], attn_vals(24, 7, 3), [5, 4], attn_vals(20, 5, 1))
+        add("matmul_nt", dt, "attn_2x3x4x5_2x3x4x5", [2, 3, 4, 5], attn_vals(120, 7, 3), [2, 3, 4, 5], attn_vals(120, 5, 1))
         add(
             "matmul",
             dt,
@@ -981,6 +1001,18 @@ def make_torch_tensor(shape: list[int], vals: list[float], dtype: torch.dtype) -
     return t.reshape(shape) if len(shape) > 0 else t.reshape(())
 
 
+def attn_vals(n: int, mul: int, add: int) -> list[float]:
+    return [((i * mul + add) % 11 - 5) * 0.25 for i in range(n)]
+
+
+def fmt_csv(vals: list[float]) -> str:
+    return ",".join(repr(v) for v in vals)
+
+
+def parse_csv_floats(s: str) -> list[float]:
+    return [float(t) for t in s.split(",")]
+
+
 def parse_axis_keepdim(param: str) -> tuple[int, bool]:
     axis_s, kd_s = param.split(",")
     return int(axis_s), bool(int(kd_s))
@@ -1024,6 +1056,18 @@ def run_embedding_pytorch(c: TestCase, dt: torch.dtype) -> RunResult:
         return pytorch_backward_result(out, [weight])
     out = F.embedding(indices, weight)
     return RunResult(kind="OK", shape=list(out.shape), vals=[float(x) for x in out.reshape(-1).tolist()])
+
+
+def mha_reference(x: torch.Tensor, w: torch.Tensor, num_heads: int, causal: bool) -> torch.Tensor:
+    # BloodSpark linear weights are [in, out] and applied as x @ w (no bias).
+    b, t, d = x.shape
+    dh = d // num_heads
+
+    def heads(p: torch.Tensor) -> torch.Tensor:
+        return (x @ p).reshape(b, t, num_heads, dh).transpose(1, 2)
+
+    attn = F.scaled_dot_product_attention(heads(w[0]), heads(w[1]), heads(w[2]), is_causal=causal)
+    return attn.transpose(1, 2).reshape(b, t, d) @ w[3]
 
 
 def run_pytorch_case(c: TestCase) -> RunResult:
@@ -1121,6 +1165,16 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         elif op == "matmul":
             assert b is not None
             out = torch.matmul(a, b)
+        elif op == "matmul_nt":
+            assert b is not None
+            out = torch.matmul(a, b.transpose(-2, -1))
+        elif op in ("mha", "mha_causal"):
+            assert b is not None
+            out = mha_reference(a, b, int(c.param), causal=op == "mha_causal")
+        elif op in ("sdpa", "sdpa_causal"):
+            assert b is not None
+            v = make_torch_tensor(c.shape_a, parse_csv_floats(c.param), dt)
+            out = F.scaled_dot_product_attention(a, b, v, is_causal=op == "sdpa_causal")
         elif op == "rmsnorm":
             assert b is not None
             eps = parse_float_token(c.param)

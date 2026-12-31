@@ -1048,6 +1048,42 @@ priv fn simd_reduce_max_nan_f64x4(v: simd<f64, 4>) -> f64 {
 //   - General strided fallback: arbitrary axis and arbitrary strides
 // ---------------------------------------------------------------------------
 
+// In-register 8-wide SIMD exp(z) for z <= 0 (softmax / log_softmax).
+// Eliminates stack store-load stalls from bitcasted pow2k tables while
+// preserving IEEE-754 underflow (z <= -88.722839, including -inf -> 0.0)
+// and NaN propagation.
+priv fn simd_exp_neg_f32x8(z: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(-88.722839)
+    let zc = std.simd.f32x8.max(z, lo)
+    let u = std.simd.f32x8.mul(zc, std.simd.f32x8.splat(0.00390625))
+
+    // Degree-6 Horner for expm1(u) / u on [-0.3466, 0.0]
+    let p = std.simd.f32x8.splat(1.3888889e-3)
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(8.3333338e-3))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(4.1666668e-2))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(1.6666667e-1))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, u, std.simd.f32x8.splat(1.0))
+    let y = std.simd.f32x8.mul(u, p)
+
+    // 4 expm1 squarings: (1 + y)^2 - 1 = y^2 + 2y (avoids 1 + y cancellation)
+    y = std.simd.f32x8.fma(y, y, std.simd.f32x8.add(y, y))
+    y = std.simd.f32x8.fma(y, y, std.simd.f32x8.add(y, y))
+    y = std.simd.f32x8.fma(y, y, std.simd.f32x8.add(y, y))
+    y = std.simd.f32x8.fma(y, y, std.simd.f32x8.add(y, y))
+
+    // 4 normal squarings on t = 1 + y (total power 2^8 = 256)
+    let t = std.simd.f32x8.add(std.simd.f32x8.splat(1.0), y)
+    t = std.simd.f32x8.mul(t, t)
+    t = std.simd.f32x8.mul(t, t)
+    t = std.simd.f32x8.mul(t, t)
+    t = std.simd.f32x8.mul(t, t)
+
+    // Underflow (z <= -88.722839, including -inf) -> 0.0; NaN -> NaN
+    let res = std.simd.f32x8.select(lo < z, t, std.simd.f32x8.splat(0.0))
+    std.simd.f32x8.select(z == z, res, z)
+}
+
 pub fn cpu_softmax_inner_f32(
     mut slab: [f32],
     src_off: u64,
@@ -1084,7 +1120,7 @@ pub fn cpu_softmax_inner_f32(
         let j: u64 = 0
         while j + 8 <= cols {
             let v = std.simd.f32x8.load_slice(slab, row_src + j)
-            let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(v, vmax_splat))
+            let e = simd_exp_neg_f32x8(std.simd.f32x8.sub(v, vmax_splat))
             std.simd.f32x8.store_slice(e, mut slab, row_dst + j)
             vsum = std.simd.f32x8.add(vsum, e)
             j += 8
@@ -1211,7 +1247,7 @@ pub fn cpu_log_softmax_inner_f32(
         let j: u64 = 0
         while j + 8 <= cols {
             let v = std.simd.f32x8.load_slice(slab, row_src + j)
-            let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(v, vmax_p2))
+            let e = simd_exp_neg_f32x8(std.simd.f32x8.sub(v, vmax_p2))
             vsum = std.simd.f32x8.add(vsum, e)
             j += 8
         }

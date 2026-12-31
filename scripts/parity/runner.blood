@@ -155,7 +155,19 @@ priv fn parse_tensor(
     bloodspark.layout.RankOverflow,
     bloodspark.tensor.DataLengthMismatch,
 } {
-    let dims = parse_shape(shape_s)?
+    parse_tensor_dims(mut pool, is_f64, parse_shape(shape_s)?, vals_s)?
+}
+
+priv fn parse_tensor_dims(
+    mut pool: bloodspark.storage.StoragePool,
+    is_f64: bool,
+    dims: Vec<u64>,
+    vals_s: str,
+) -> bloodspark.tensor.Tensor fails {
+    std.Malformed,
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+} {
     if is_f64 {
         let vals = parse_f64_vals(vals_s)?
         bloodspark.from_slice_f64(mut pool, dims.view_of(), vals.view_of())?
@@ -164,6 +176,7 @@ priv fn parse_tensor(
         bloodspark.from_slice_f32(mut pool, dims.view_of(), vals.view_of())?
     }
 }
+
 
 priv fn parse_layernorm_param(
     mut pool: bloodspark.storage.StoragePool,
@@ -354,6 +367,8 @@ priv fn bwd_forward(
     std.Malformed,
     std.Overflow,
     ProtocolError,
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
     bloodspark.layout.AxisOutOfBounds,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.storage.InvalidStorageId,
@@ -455,6 +470,29 @@ priv fn bwd_forward(
     }
     if base == "matmul" {
         return bloodspark.var_matmul(mut pool, mut tape, va, vb)?
+    }
+    if base == "sdpa" || base == "sdpa_causal" {
+        let dims = tensor_dims(va.tensor)
+        if dims.len() != 4 {
+            fail ProtocolError { msg: "sdpa requires rank-4 [B,H,T,D] operands" }
+        }
+        let t_len = dims[2]
+        let v = parse_tensor_dims(mut pool, is_f64, dims, param)?
+        let vv = bloodspark.tape_const(mut tape, v)
+        if base == "sdpa" {
+            return bloodspark.var_sdpa(mut pool, mut tape, va, vb, vv)?
+        }
+        let mask = if is_f64 {
+            bloodspark.causal_mask_f64(mut pool, t_len)?
+        } else {
+            bloodspark.causal_mask_f32(mut pool, t_len)?
+        }
+        return bloodspark.var_sdpa_masked(mut pool, mut tape, va, vb, vv, mask)?
+    }
+    if base == "matmul_nt" {
+        let r = tensor_dims(vb.tensor).len()
+        let bt = bloodspark.var_transpose(mut tape, vb, r - 2, r - 1)?
+        return bloodspark.var_matmul(mut pool, mut tape, va, bt)?
     }
     fail ProtocolError { msg: "unknown backward op" }
 }
@@ -564,7 +602,7 @@ priv fn run_bwd_case(
         std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, lv.b)?, is_f64)?)
         return out
     }
-    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul"
+    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul" || base == "matmul_nt" || base == "sdpa" || base == "sdpa_causal"
     let vb = if binary {
         let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         bloodspark.tape_param(mut tape, b)
@@ -608,6 +646,13 @@ priv fn run_case(
     ProtocolError,
     bloodspark.layout.RankOverflow,
     bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.nn.InvalidLinearShape,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+    bloodspark.layout.InvalidPermute,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.layout.NonContiguousView,
     bloodspark.tensor.DataLengthMismatch,
@@ -816,6 +861,65 @@ priv fn run_case(
         let y = bloodspark.matmul(mut pool, a, b)?
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
+    if op == "matmul_nt" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let r = tensor_dims(b).len()
+        let bt = bloodspark.transpose(b, r - 2, r - 1)?
+        let y = bloodspark.matmul(mut pool, a, bt)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "mha" || op == "mha_causal" {
+        // b is packed [4, D, D] = (Wq, Wk, Wv, Wo); slice axis 0, reshape each to [D, D].
+        let w = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let wd = tensor_dims(w)
+        let d = wd[1]
+        let num_heads = std.num.parse_u64(param)?
+        let wq = bloodspark.view(bloodspark.slice(w, 0, 0, 1, 1)?, [d, d])?
+        let wk = bloodspark.view(bloodspark.slice(w, 0, 1, 1, 1)?, [d, d])?
+        let wv = bloodspark.view(bloodspark.slice(w, 0, 2, 1, 1)?, [d, d])?
+        let wo = bloodspark.view(bloodspark.slice(w, 0, 3, 1, 1)?, [d, d])?
+        let layer = bloodspark.mha_from_linears(
+            bloodspark.linear_from_weight(wq)?,
+            bloodspark.linear_from_weight(wk)?,
+            bloodspark.linear_from_weight(wv)?,
+            bloodspark.linear_from_weight(wo)?,
+            num_heads,
+        )?
+        let y = if op == "mha" {
+            bloodspark.mha_eval(mut pool, layer, a)?
+        } else {
+            let t_len = tensor_dims(a)[1]
+            let mask = if is_f64 {
+                bloodspark.causal_mask_f64(mut pool, t_len)?
+            } else {
+                bloodspark.causal_mask_f32(mut pool, t_len)?
+            }
+            bloodspark.mha_eval_masked(mut pool, layer, a, mask)?
+        }
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
+    // --- Attention (2) ---
+    if op == "sdpa" || op == "sdpa_causal" {
+        let dims = tensor_dims(a)
+        if dims.len() != 4 {
+            fail ProtocolError { msg: "sdpa requires rank-4 [B,H,T,D] operands" }
+        }
+        let t_len = dims[2]
+        let v = parse_tensor_dims(mut pool, is_f64, dims, param)?
+        let k = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = if op == "sdpa" {
+            bloodspark.sdpa(mut pool, a, k, v)?
+        } else {
+            let mask = if is_f64 {
+                bloodspark.causal_mask_f64(mut pool, t_len)?
+            } else {
+                bloodspark.causal_mask_f32(mut pool, t_len)?
+            }
+            bloodspark.sdpa_masked(mut pool, a, k, v, mask)?
+        }
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
 
     // --- Embedding (1) ---
     if op == "embedding" {
@@ -857,6 +961,13 @@ priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> st
     } catch {
         bloodspark.layout.RankOverflow { .. } => "${case_id}|ERR|RankOverflow"
         bloodspark.layout.AxisOutOfBounds { .. } => "${case_id}|ERR|AxisOutOfBounds"
+        bloodspark.layout.SliceOutOfBounds { .. } => "${case_id}|ERR|SliceOutOfBounds"
+        bloodspark.layout.ShapeMismatch { .. } => "${case_id}|ERR|ShapeMismatch"
+        bloodspark.nn.InvalidFeatureDim { .. } => "${case_id}|ERR|InvalidFeatureDim"
+        bloodspark.nn.InvalidLinearShape { .. } => "${case_id}|ERR|InvalidLinearShape"
+        bloodspark.nn.InvalidHeadDim { .. } => "${case_id}|ERR|InvalidHeadDim"
+        bloodspark.nn.InvalidProjectionShape { .. } => "${case_id}|ERR|InvalidProjectionShape"
+        bloodspark.layout.InvalidPermute { .. } => "${case_id}|ERR|InvalidPermute"
         bloodspark.layout.BroadcastIncompatible { .. } => "${case_id}|ERR|BroadcastIncompatible"
         bloodspark.layout.NonContiguousView { .. } => "${case_id}|ERR|NonContiguousView"
         bloodspark.tensor.DataLengthMismatch { .. } => "${case_id}|ERR|DataLengthMismatch"

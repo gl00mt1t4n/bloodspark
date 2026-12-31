@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`209` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`587` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`892` live PyTorch differential cases: `672` fwd + `220` bwd, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`227` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`623` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`910` live PyTorch differential cases: `686` fwd + `224` bwd, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -36,11 +36,11 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 4 | Reductions & Linear Algebra | 2 | 7 | 1 | 11 | 21 |
 | 5 | Indexing, Shape & Masking | 4 | 2 | 1 | 13 | 20 |
 | 6 | Autograd Engine | 3 | 3 | 0 | 6 | 12 |
-| 7 | `nn` Layers & Modules | 0 | 5 | 2 | 11 | 18 |
+| 7 | `nn` Layers & Modules | 0 | 6 | 1 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 0 | 2 | 1 | 7 | 10 |
 | 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **31** | **51** | **10** | **90** | **182** |
+| | **Total** | **31** | **52** | **9** | **90** | **182** |
 
 ---
 
@@ -50,7 +50,6 @@ Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=
 
 | Priority | Surface | Trap / Divergence | Target Area |
 | :---: | :--- | :--- | :--- |
-| **P0** | `torch.matmul` (`out_batch_rank > 0`) | Zero-copy `NT`/`TN` GEMM fast-path only fires on 2D (`out_batch_rank == 0`), forcing slow scalar transpose copies on 4D Attention AND 3D `Linear` backward. | Multi-Head Attention gate |
 | **P0** | `optim.AdamW` (`weight_decay`) | Single global `weight_decay` across all params — no per-param `decay_mask` for `LayerNorm`/`RMSNorm` gammas, biases, embeddings, or `[CLS]` tokens. | Transformer Block / ViT gate |
 | **P1** | `F.cross_entropy` (`cross_entropy_indices`) | Secretly allocates `batch_size` floats on `pool.f64_slab` even for pure-`f32` models (`f64_cap` surprise under `@budget(max_heap_allocs: 0)`). | Tiny GPT / ViT gate |
 | **P1** | `Tensor.clone` (`tensor_clone`) | Shallow descriptor copy sharing `StorageId` — misleading name vs. `torch.Tensor.clone()` deep copy. | Core API hardening |
@@ -194,7 +193,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.max` (all elements) | `PARTIAL` | `max`, `var_max` (`lib.blood` -> `src/ops/reduce.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd (`NaN` winner parity), `f64` gradcheck | 1-arg reduction overload only (2-tensor elementwise `torch.max(a, b)` overload missing); empty tensor fails `EmptyReduction` |
 | `torch.max(x, dim, keepdim)` | `PARTIAL` | `max_axis`, `var_max_axis` (`lib.blood` -> `src/ops/reduce.blood`, `src/autograd/reduce_act.blood`) | Live PT fwd+bwd (first-winner tie & `NaN` parity), `f64` gradcheck | **Returns values `Tensor` only** (not `(values, indices)` namedtuple like PyTorch); single `axis: u64` |
 | `torch.argmax` (flat & axis) | `PARTIAL` | `argmax`, `argmax_axis`, `argmax_axis_into` (`lib.blood` -> `src/ops/reduce.blood`) | Live PT fwd parity (`u64` / `Vec<u64>`) | Returns `u64` / `Vec<u64>` (not integer `Tensor`); missing `keepdim=True`|
-| `torch.matmul` (1D/2D/batched N-D) | `SHIPPED` | `matmul`, `var_matmul` (`lib.blood` -> `src/ops/matmul.blood`, `src/autograd/matmul_view.blood`) | Live PT fwd+bwd, `f64` gradcheck, BLIS `6x16` `f32` / `4x8` `f64` | Full 1D·1D, 1D·ND, ND·1D, 2D, batched N-D broadcast parity|
+| `torch.matmul` (1D/2D/batched N-D) | `SHIPPED` | `matmul`, `var_matmul` (`lib.blood` -> `src/ops/matmul.blood`, `src/autograd/matmul_view.blood`) | Live PT fwd+bwd, `f64` gradcheck, BLIS `6x16` `f32` / `4x8` `f64`, zero-copy batched `f32` `NT`/`TN`/`TT` GEMM (`out_batch_rank > 0`), `f64` batched inner-contiguous zero-copy (`f64` transposed operands still materialize via `tensor_contiguous`), contiguous `ND @ 2D` collapse | Full 1D·1D, 1D·ND, ND·1D, 2D, batched N-D broadcast parity|
 | `torch.dot` / `mv` / `mm` / `bmm` | `SHIPPED` | Subsumed by `matmul` / `var_matmul` (`src/ops/matmul.blood`) | Live PT fwd+bwd | No separate rank-restricted `mm`/`bmm`/`dot` wrappers (unified in `matmul`) |
 | `torch.min` / `argmin` | `DEFERRED` | — | — | Not implemented (emulable via `-max(-x)`) |
 | `torch.prod` / `cumsum` / `cumprod` | `DEFERRED` | — | — | Not implemented |
@@ -265,7 +264,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `nn.LayerNorm` | `PARTIAL` | `layernorm_init_f32`, `layernorm_init_f64`, `layernorm_from_params`, `layernorm_bind`, `layernorm_forward`, `layernorm_eval` (`lib.blood` -> `src/nn/norm.blood`) | `f64` gradcheck (`x`/`w`/`b`), `0`-alloc, `1T` bench | Fused 2-pass AVX2 SIMD forward + VJP exported in `lib.blood`; missing `elementwise_affine=False` constructor and multi-dim `normalized_shape` |
 | `nn.RMSNorm` | `PARTIAL` | `rmsnorm_init_f32`, `rmsnorm_init_f64`, `rmsnorm_from_weight`, `rmsnorm_bind`, `rmsnorm_forward`, `rmsnorm_eval` (`lib.blood` -> `src/nn/norm.blood`) | `f64` gradcheck (`x`/`w`), `0`-alloc, `1T` bench | Fused 2-pass AVX2 SIMD forward + VJP exported in `lib.blood`; missing `elementwise_affine=False` constructor and multi-dim `normalized_shape` |
 | `nn.Embedding` | `PARTIAL` | `embedding_init_f32`, `embedding_init_f64`, `embedding_from_weight`, `embedding_bind`, `embedding_eval`, `embedding_forward` (`lib.blood` -> `src/nn/embedding.blood`) | `diff_pytorch.py` (`embedding` + `embedding_bwd`, 32 cases), `f64` gradcheck, `0`-alloc, `1T` bench | Defaults to `N(0, 0.02)` init (GPT-2/ViT scale); omits `padding_idx`, `max_norm`/`norm_type`, `scale_grad_by_freq`, and `sparse=True` |
-| `nn.MultiheadAttention` / `F.scaled_dot_product_attention` | `NEEDED-V0.2` | — (`src/nn/attention.blood`, `v0.2`) | — | Composable `Q/K/V/O` `Linear` + scaled dot-product + causal mask; tiled Flash CPU parked |
+| `nn.MultiheadAttention` / `F.scaled_dot_product_attention` | `PARTIAL` | `sdpa`, `sdpa_masked`, `var_sdpa`, `var_sdpa_masked`, `mha_init_f32`, `mha_init_f64`, `mha_init_no_bias_f32`, `mha_init_no_bias_f64`, `mha_from_linears`, `mha_bind`, `mha_forward`, `mha_forward_masked`, `mha_eval`, `mha_eval_masked`, `sgd_add_mha`, `adamw_add_mha`, `checkpoint_add_mha`, `checkpoint_get_mha` (`lib.blood` -> `src/nn/attention.blood`, `src/nn/optim.blood`, `src/io/checkpoint.blood`) | Live PT fwd+bwd (`sdpa`, `sdpa_causal`), live PT fwd (`mha`, `mha_causal`) | Masks follow BloodSpark's `causal_mask`/`masked_fill` contract (`!= 0.0` = masked to `-inf`, `0.0` = kept). Documented differences from PyTorch `F.scaled_dot_product_attention`: additive float `attn_mask` and inverted `True`-means-attend Boolean masks are not accepted. `MultiHeadAttention` is pure attention with no normalization (matches `torch.nn.MultiheadAttention`; Pre-Norm belongs in `TransformerBlock`). No `key_padding_mask`, `need_weights` tuple, `dropout`, `add_bias_kv`, `add_zero_attn`, or cross-attention; tiled Flash CPU parked |
 | `nn.TransformerEncoderLayer` / Decoder Block | `NEEDED-V0.2` | — (`src/nn/transformer.blood`, `v0.2`) | — | Pre-Norm `TransformerBlock` (`Norm -> Attn -> Add -> Norm -> MLP -> Add`) |
 | `nn.Conv2d` / `nn.Conv1d` | `DEFERRED` | — | — | Parked for `v0.3` (`N1`: Conv2d, Pooling & CIFAR-10 CNN) |
 | `nn.MaxPool2d` / `nn.AvgPool2d` / `AdaptiveAvgPool2d` | `DEFERRED` | — | — | Parked for `v0.3` (`N1`) |
