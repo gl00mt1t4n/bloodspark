@@ -1114,6 +1114,33 @@ pub fn cat2(
     bloodspark.ops.shape.cat2(mut pool, a, b, axis)?
 }
 
+pub fn sample_greedy(
+    pool: bloodspark.storage.StoragePool,
+    logits: bloodspark.tensor.Tensor,
+) -> u64 fails {
+    bloodspark.ops.sample.InvalidSampleRank,
+    bloodspark.ops.sample.EmptySampleLogits,
+    bloodspark.ops.sample.NonFiniteLogits,
+    bloodspark.storage.InvalidStorageId,
+} {
+    bloodspark.ops.sample.sample_greedy(pool, logits)?
+}
+pub fn sample_logits(
+    pool: bloodspark.storage.StoragePool,
+    logits: bloodspark.tensor.Tensor,
+    temperature: f64,
+    top_k: u64,
+) -> u64 needs { std.sys.Random } fails {
+    bloodspark.ops.sample.InvalidSampleRank,
+    bloodspark.ops.sample.EmptySampleLogits,
+    bloodspark.ops.sample.InvalidTemperature,
+    bloodspark.ops.sample.NonFiniteLogits,
+    bloodspark.storage.InvalidStorageId,
+    std.os.Errno,
+} {
+    bloodspark.ops.sample.sample_logits(pool, logits, temperature, top_k)?
+}
+
 pub fn var_cat2(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,
