@@ -442,3 +442,288 @@ test "PyTorch golden + 0-alloc + finite-diff check for 1D var_matmul, var_permut
         fi += 1
     }
 }
+
+test "vjp_matmul_b collapses contiguous 3D @ 2D into one zero-copy GEMM (f64 & f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 4096)
+
+    let a_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3, 4],
+        [
+            1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25,
+            -2.0, 0.5, 1.0, -1.5, 0.75, 3.0, -0.25, 0.5, 1.25, -1.75, 0.25, 2.5,
+        ],
+    )?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 5],
+        [
+            0.5, -1.0, 1.25, 0.75, -0.5, 2.0, 0.25, -0.75, 1.5, 0.5,
+            -1.25, 0.5, 0.75, -1.5, 1.0, 0.25, 1.75, -0.25, 0.5, -2.0,
+        ],
+    )?
+    let d_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3, 5],
+        [
+            0.25, -1.5, 2.0, 0.5, -0.75, 1.0, 0.25, -0.5, 1.5, 2.0,
+            -1.25, 0.75, 0.5, -2.0, 0.25, 1.75, -0.25, 1.0, -1.0, 0.5,
+            2.5, -0.25, -1.5, 0.75, 1.25, -0.5, 1.0, 0.25, -1.75, 0.5,
+        ],
+    )?
+
+    let mark0 = bloodspark.storage.pool_mark(pool)
+    let gb = vjp_matmul_b(mut pool, a_t, b_t, d_t)?
+    let mark1 = bloodspark.storage.pool_mark(pool)
+
+    // Collapsed single GEMM allocates exactly the [K, N] = 20 output: no [B, K, N] = 40
+    // temporary slab, no `sum_to_shape` reduction buffer.
+    assert mark1.f64_used - mark0.f64_used == 20
+    assert mark1.f32_used == mark0.f32_used
+    assert mark1.entries_used - mark0.entries_used == 1
+
+    assert gb.layout.rank == 2 && gb.layout.shape[0] == 4 && gb.layout.shape[1] == 5 && gb.layout.contiguous
+    {
+        let g = bloodspark.tensor.tensor_data_f64(pool, gb)?
+        let a = bloodspark.tensor.tensor_data_f64(pool, a_t)?
+        let d = bloodspark.tensor.tensor_data_f64(pool, d_t)?
+        let k: u64 = 0
+        while k < 4 {
+            let n: u64 = 0
+            while n < 5 {
+                // dB[k, n] = sum over the flattened [B*M = 6] rows of a[row, k] * dout[row, n]
+                let acc: f64 = 0.0
+                let row: u64 = 0
+                while row < 6 {
+                    acc += a[row * 4 + k] * d[row * 5 + n]
+                    row += 1
+                }
+                assert abs_diff_f64(g[k * 5 + n], acc) < 1e-12
+                n += 1
+            }
+            k += 1
+        }
+    }
+
+    // f32: same collapse, same zero-temp-slab proof.
+    let a32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3, 4],
+        [
+            1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25,
+            -2.0, 0.5, 1.0, -1.5, 0.75, 3.0, -0.25, 0.5, 1.25, -1.75, 0.25, 2.5,
+        ],
+    )?
+    let b32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 5],
+        [
+            0.5, -1.0, 1.25, 0.75, -0.5, 2.0, 0.25, -0.75, 1.5, 0.5,
+            -1.25, 0.5, 0.75, -1.5, 1.0, 0.25, 1.75, -0.25, 0.5, -2.0,
+        ],
+    )?
+    let d32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3, 5],
+        [
+            0.25, -1.5, 2.0, 0.5, -0.75, 1.0, 0.25, -0.5, 1.5, 2.0,
+            -1.25, 0.75, 0.5, -2.0, 0.25, 1.75, -0.25, 1.0, -1.0, 0.5,
+            2.5, -0.25, -1.5, 0.75, 1.25, -0.5, 1.0, 0.25, -1.75, 0.5,
+        ],
+    )?
+
+    let mark2 = bloodspark.storage.pool_mark(pool)
+    let gb32 = vjp_matmul_b(mut pool, a32_t, b32_t, d32_t)?
+    let mark3 = bloodspark.storage.pool_mark(pool)
+
+    assert mark3.f32_used - mark2.f32_used == 20
+    assert mark3.f64_used == mark2.f64_used
+    assert mark3.entries_used - mark2.entries_used == 1
+
+    assert gb32.layout.rank == 2 && gb32.layout.shape[0] == 4 && gb32.layout.shape[1] == 5
+    {
+        let g32 = bloodspark.tensor.tensor_data_f32(pool, gb32)?
+        let a32 = bloodspark.tensor.tensor_data_f32(pool, a32_t)?
+        let d32 = bloodspark.tensor.tensor_data_f32(pool, d32_t)?
+        let k32: u64 = 0
+        while k32 < 4 {
+            let n32: u64 = 0
+            while n32 < 5 {
+                let acc32: f32 = 0.0
+                let row32: u64 = 0
+                while row32 < 6 {
+                    acc32 += a32[row32 * 4 + k32] * d32[row32 * 5 + n32]
+                    row32 += 1
+                }
+                assert abs_diff_f32(g32[k32 * 5 + n32], acc32) < 1e-5
+                n32 += 1
+            }
+            k32 += 1
+        }
+    }
+
+    // Non-contiguous 3D operand keeps the batched fallback path and stays correct.
+    // `perm_src` is `[2, 4, 3]`; permuting `[0, 2, 1]` yields a non-contiguous `[2, 3, 4]`
+    // view whose element `[b, m, k]` lives at `perm_src[(b * 4 + k) * 3 + m]`.
+    let perm_src = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 4, 3],
+        [
+            1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25,
+            -2.0, 0.5, 1.0, -1.5, 0.75, 3.0, -0.25, 0.5, 1.25, -1.75, 0.25, 2.5,
+        ],
+    )?
+    let a_perm = bloodspark.tensor.tensor_permute(perm_src, [0, 2, 1])?
+    assert !a_perm.layout.contiguous && a_perm.layout.rank == 3 && a_perm.layout.shape[1] == 3
+    let gbf = vjp_matmul_b(mut pool, a_perm, b_t, d_t)?
+    assert gbf.layout.rank == 2 && gbf.layout.shape[0] == 4 && gbf.layout.shape[1] == 5
+    {
+        let gf = bloodspark.tensor.tensor_data_f64(pool, gbf)?
+        let ps = bloodspark.tensor.tensor_data_f64(pool, perm_src)?
+        let d_src = bloodspark.tensor.tensor_data_f64(pool, d_t)?
+        let kf: u64 = 0
+        while kf < 4 {
+            let nf: u64 = 0
+            while nf < 5 {
+                let accf: f64 = 0.0
+                let bf: u64 = 0
+                while bf < 2 {
+                    let mf: u64 = 0
+                    while mf < 3 {
+                        accf += ps[(bf * 4 + kf) * 3 + mf] * d_src[(bf * 3 + mf) * 5 + nf]
+                        mf += 1
+                    }
+                    bf += 1
+                }
+                assert abs_diff_f64(gf[kf * 5 + nf], accf) < 1e-12
+                nf += 1
+            }
+            kf += 1
+        }
+    }
+}
+
+test "var_matmul backward through 3D x @ 2D w matches explicit reference (f64 & f32)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(32)
+    let grads = bloodspark.autograd.grad_store_with_capacity(32)
+
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [2, 3, 4],
+        [
+            1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25,
+            -2.0, 0.5, 1.0, -1.5, 0.75, 3.0, -0.25, 0.5, 1.25, -1.75, 0.25, 2.5,
+        ],
+    )?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 5],
+        [
+            0.5, -1.0, 1.25, 0.75, -0.5, 2.0, 0.25, -0.75, 1.5, 0.5,
+            -1.25, 0.5, 0.75, -1.5, 1.0, 0.25, 1.75, -0.25, 0.5, -2.0,
+        ],
+    )?
+    let x = bloodspark.autograd.tape_param(mut tape, x_t)
+    let w = bloodspark.autograd.tape_param(mut tape, w_t)
+    let y = var_matmul(mut pool, mut tape, x, w)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let gx_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, x)?)?
+    let gw_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, w)?)?
+    assert gx_t.layout.rank == 3 && gx_t.layout.shape[0] == 2 && gx_t.layout.shape[1] == 3 && gx_t.layout.shape[2] == 4
+    assert gw_t.layout.rank == 2 && gw_t.layout.shape[0] == 4 && gw_t.layout.shape[1] == 5
+    {
+        let gx = bloodspark.tensor.tensor_data_f64(pool, gx_t)?
+        let gw = bloodspark.tensor.tensor_data_f64(pool, gw_t)?
+        let xs = bloodspark.tensor.tensor_data_f64(pool, x_t)?
+        let ws = bloodspark.tensor.tensor_data_f64(pool, w_t)?
+        // dout == ones: dW[k, n] = sum_rows x[row, k]; dX[row, k] = sum_n w[k, n]
+        let k: u64 = 0
+        while k < 4 {
+            let acc: f64 = 0.0
+            let row: u64 = 0
+            while row < 6 {
+                acc += xs[row * 4 + k]
+                row += 1
+            }
+            let n: u64 = 0
+            while n < 5 {
+                assert abs_diff_f64(gw[k * 5 + n], acc) < 1e-12
+                n += 1
+            }
+            let rowx: u64 = 0
+            while rowx < 6 {
+                let accx: f64 = 0.0
+                let nx: u64 = 0
+                while nx < 5 {
+                    accx += ws[k * 5 + nx]
+                    nx += 1
+                }
+                assert abs_diff_f64(gx[rowx * 4 + k], accx) < 1e-12
+                rowx += 1
+            }
+            k += 1
+        }
+    }
+
+    // f32 twin
+    bloodspark.autograd.tape_reset(mut tape)
+    let x32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [2, 3, 4],
+        [
+            1.0, -0.5, 2.0, 0.25, 1.5, -1.0, -1.0, 0.75, 0.5, 2.0, -0.25, 1.25,
+            -2.0, 0.5, 1.0, -1.5, 0.75, 3.0, -0.25, 0.5, 1.25, -1.75, 0.25, 2.5,
+        ],
+    )?
+    let w32_t = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 5],
+        [
+            0.5, -1.0, 1.25, 0.75, -0.5, 2.0, 0.25, -0.75, 1.5, 0.5,
+            -1.25, 0.5, 0.75, -1.5, 1.0, 0.25, 1.75, -0.25, 0.5, -2.0,
+        ],
+    )?
+    let x32 = bloodspark.autograd.tape_param(mut tape, x32_t)
+    let w32 = bloodspark.autograd.tape_param(mut tape, w32_t)
+    let y32 = var_matmul(mut pool, mut tape, x32, w32)?
+    let loss32 = bloodspark.autograd.var_sum(mut pool, mut tape, y32)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss32, mut grads)?
+
+    let gx32_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, x32)?)?
+    let gw32_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, w32)?)?
+    {
+        let gx32 = bloodspark.tensor.tensor_data_f32(pool, gx32_t)?
+        let gw32 = bloodspark.tensor.tensor_data_f32(pool, gw32_t)?
+        let xs32 = bloodspark.tensor.tensor_data_f32(pool, x32_t)?
+        let ws32 = bloodspark.tensor.tensor_data_f32(pool, w32_t)?
+        let k32: u64 = 0
+        while k32 < 4 {
+            let acc32: f32 = 0.0
+            let row32: u64 = 0
+            while row32 < 6 {
+                acc32 += xs32[row32 * 4 + k32]
+                row32 += 1
+            }
+            let n32: u64 = 0
+            while n32 < 5 {
+                assert abs_diff_f32(gw32[k32 * 5 + n32], acc32) < 1e-5
+                n32 += 1
+            }
+            let rowx32: u64 = 0
+            while rowx32 < 6 {
+                let accx32: f32 = 0.0
+                let nx32: u64 = 0
+                while nx32 < 5 {
+                    accx32 += ws32[k32 * 5 + nx32]
+                    nx32 += 1
+                }
+                assert abs_diff_f32(gx32[rowx32 * 4 + k32], accx32) < 1e-5
+                rowx32 += 1
+            }
+            k32 += 1
+        }
+    }
+}
