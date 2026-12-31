@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-31 — CI/CD Speedup: Fail-Fast Preflight, Caching, Path-Gated Formal Proofs & Parallel Sourcery/CI
+- Added fail-fast `--fast` preflight to `scripts/verify_release.sh` (`5.42s` real locally: API golden, coverage sync, version/toolchain sync, hygiene, `blood check`/`lint`, debug `blood test`) while keeping full release verification unchanged.
+- Updated `.github/workflows/ci.yml` with Blood/pip/npm caching, per-event concurrency groups (canceling stale PR runs without canceling `push`/`schedule`/`workflow_dispatch` on `main`), full-history checkout + path-gated Z3/Quint formal verification, and Python-patch-keyed `~/.cache/pip` caching for live PyTorch parity.
+- Updated `scripts/ship_pr.sh` to run Sourcery and CI checks in parallel and tightened `AGENTS.md` guidance accordingly.
+
 ### 2026-12-31 — Arc 3 Gate 2: Pre-Norm TransformerBlock, `clip_grad_norm`, Paired `1T` Bench
 - Added Pre-Norm `TransformerBlock` (`Norm -> Attn -> Add -> Norm -> MLP -> Add`) with `NormKind.LayerNorm` or `NormKind.RmsNorm`, configurable `mlp_hidden_dim`, `has_bias`, `eps`, exact `gelu` MLP, masked and unmasked `forward`/`eval`, and `sgd`/`adamw` + checkpoint helpers. Dropout and SwiGLU deferred.
 - Added `clip_grad_norm` (global L2 over `GradStore`, `f64` accumulation, `eps=1e-6`) plus `adamw_clip_grad_norm` and `sgd_clip_grad_norm`. 16 new root exports take `lib.blood` to `243` `pub fn`s; `api.golden` is at `655`.
