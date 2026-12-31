@@ -43,7 +43,7 @@ Index: [`../adr/README.md`](../adr/README.md)
 | :--- | :--- | :--- |
 | [`tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) | `blood test` (`api_manifest_tests.blood`) | Every `pub fn` in `lib.blood`, its category, test file wiring, tier, and `diff` (`var_<name>`) symmetry |
 | [`tests/invariants/api.golden`](../../tests/invariants/api.golden) | `scripts/check_api_golden.py` & `verify_release.sh` `[5/7]` | Normalized signatures of all `pub fn`s across `lib.blood` and non-test `src/**/*.blood` |
-| [`package.blood`](../../package.blood) & [`package.lock`](../../package.lock) | `blood pkg` / `blood check` | Package version (`0.1.2`) and `test_deps` (`verify`) |
+| [`package.blood`](../../package.blood) & [`package.lock`](../../package.lock) | `blood pkg` / `blood check` | Package version and `test_deps` (`verify`) |
 | [`workspace.blood`](../../workspace.blood) | `blood` workspace commands | Workspace members (`.`, `benchmarks/blood`, `benchmarks/neural_shaders`, `examples`, `scripts/parity`) |
 | [`.github/CODEOWNERS`](../../.github/CODEOWNERS) | GitHub PR review routing | Ownership of public API, invariants, governance, CI, ADRs, and handbook |
 | [`CHANGELOG.md`](../../CHANGELOG.md) | Maintainer release checklist | User-facing release history (pre-`1.0` SemVer) |

@@ -1,7 +1,7 @@
 # API Reference (`bloodspark.*`)
 
 > [!NOTE]
-> BloodSpark exposes a flat root namespace in [`lib.blood`](../lib.blood) (`bloodspark.<fn>`). This page is a task-grouped quick reference for `v0.1.2`. For full parameter/error signatures, inspect [`lib.blood`](../lib.blood); for PyTorch parity details and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md).
+> BloodSpark exposes a flat root namespace in [`lib.blood`](../lib.blood) (`bloodspark.<fn>`). This page is a task-grouped quick reference for `v0.1.2`. For full parameter/error signatures, inspect [`lib.blood`](../lib.blood); for PyTorch parity details and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md). <!-- x-release-please-version -->
 
 ---
 

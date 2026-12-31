@@ -136,6 +136,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def is_version_bump_only_diff(base: str, path: str) -> bool:
+    """Return True iff every added/removed diff line in `path` is a release-please version marker."""
+    try:
+        diff = git_output("diff", "-U0", f"{base}...HEAD", "--", path)
+    except subprocess.CalledProcessError:
+        return False
+
+    changed_lines = [
+        line[1:]
+        for line in diff.splitlines()
+        if (line.startswith("+") and not line.startswith("+++"))
+        or (line.startswith("-") and not line.startswith("---"))
+    ]
+    return bool(changed_lines) and all(
+        "x-release-please-version" in line for line in changed_lines
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     base = resolve_base(args.base)
@@ -148,7 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
 
     touches_code = any(
-        f == "lib.blood" or f.startswith("src/") or f.startswith("formal/")
+        f.startswith("src/")
+        or f.startswith("formal/")
+        or (f == "lib.blood" and not is_version_bump_only_diff(base, f))
         for f in changed_paths
     )
     if touches_code:
