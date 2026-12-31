@@ -1,0 +1,450 @@
+namespace bloodspark.ops.mask
+
+// ---------------------------------------------------------------------------
+// Triangular masks, causal mask construction, and masked fill (CPU, f32 + f64)
+//
+//   - `tensor_triu` / `tensor_tril` operate on the last two dims `[..., R, C]`
+//     and always return a fresh contiguous tensor.
+//   - `tensor_masked_fill` broadcasts `x` and `mask` to a common shape, then
+//     runs one of three tiers:
+//       1. Dense: both broadcast operands are contiguous -> flat SIMD select.
+//       2. Tiled mask: `x` is contiguous and the mask is a dense block that
+//          repeats over the leading output dims -> SIMD select per block.
+//       3. General N-D strided odometer (scalar).
+//   - Mask predicate is `m != 0.0`; NaN counts as non-zero and is filled,
+//     matching PyTorch `mask.bool()`.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidTriangularRank {
+    pub got: u64
+}
+
+// Keep predicate: `upper` keeps `c - r >= diagonal`, lower keeps `c - r <= diagonal`.
+priv fn tri_keep(r: u64, c: u64, diagonal: i64, upper: bool) -> bool {
+    let d = c.to_i64() - r.to_i64()
+    if upper { d >= diagonal } else { d <= diagonal }
+}
+
+// Element offset of batch matrix `b` inside a `[..., R, C]` layout (mixed-radix over leading dims).
+priv fn batch_offset(l: bloodspark.layout.Layout, b: u64) -> u64 {
+    let off = l.offset
+    let rem = b
+    let ax = l.rank - 2
+    while ax > 0 {
+        ax -= 1
+        off += (rem % l.shape[ax]) * l.strides[ax]
+        rem = rem / l.shape[ax]
+    }
+    off
+}
+
+priv fn tri_copy_f32(
+    mut slab: [f32],
+    src_base: u64,
+    l: bloodspark.layout.Layout,
+    dst_base: u64,
+    diagonal: i64,
+    upper: bool,
+) {
+    if l.numel == 0 {
+        return
+    }
+    let rr = l.rank - 2
+    let rows = l.shape[rr]
+    let cols = l.shape[rr + 1]
+    let sr = l.strides[rr]
+    let sc = l.strides[rr + 1]
+    let mats = l.numel / (rows * cols)
+    let dst = dst_base
+    let b: u64 = 0
+    while b < mats {
+        let mo = src_base + batch_offset(l, b)
+        let r: u64 = 0
+        while r < rows {
+            let c: u64 = 0
+            while c < cols {
+                slab[dst] = if tri_keep(r, c, diagonal, upper) { slab[mo + r * sr + c * sc] } else { 0.0 }
+                dst += 1
+                c += 1
+            }
+            r += 1
+        }
+        b += 1
+    }
+}
+
+priv fn tri_copy_f64(
+    mut slab: [f64],
+    src_base: u64,
+    l: bloodspark.layout.Layout,
+    dst_base: u64,
+    diagonal: i64,
+    upper: bool,
+) {
+    if l.numel == 0 {
+        return
+    }
+    let rr = l.rank - 2
+    let rows = l.shape[rr]
+    let cols = l.shape[rr + 1]
+    let sr = l.strides[rr]
+    let sc = l.strides[rr + 1]
+    let mats = l.numel / (rows * cols)
+    let dst = dst_base
+    let b: u64 = 0
+    while b < mats {
+        let mo = src_base + batch_offset(l, b)
+        let r: u64 = 0
+        while r < rows {
+            let c: u64 = 0
+            while c < cols {
+                slab[dst] = if tri_keep(r, c, diagonal, upper) { slab[mo + r * sr + c * sc] } else { 0.0 }
+                dst += 1
+                c += 1
+            }
+            r += 1
+        }
+        b += 1
+    }
+}
+
+// Upper-triangular part of the last two dims (`c - r >= diagonal` kept, others zeroed).
+pub fn tensor_triu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    InvalidTriangularRank,
+} {
+    if x.layout.rank < 2 {
+        fail InvalidTriangularRank { got: x.layout.rank }
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    match x.dtype {
+        .F32 => {
+            let sx = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, x.layout.numel)
+            tri_copy_f32(mut pool.f32_slab, sx.base, x.layout, dst.base, diagonal, true)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let sx = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, x.layout.numel)
+            tri_copy_f64(mut pool.f64_slab, sx.base, x.layout, dst.base, diagonal, true)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+// Lower-triangular part of the last two dims (`c - r <= diagonal` kept, others zeroed).
+pub fn tensor_tril(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    InvalidTriangularRank,
+} {
+    if x.layout.rank < 2 {
+        fail InvalidTriangularRank { got: x.layout.rank }
+    }
+    let out_layout = bloodspark.layout.layout_from_shape_arr(x.layout.rank, x.layout.shape)
+    match x.dtype {
+        .F32 => {
+            let sx = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, x.layout.numel)
+            tri_copy_f32(mut pool.f32_slab, sx.base, x.layout, dst.base, diagonal, false)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let sx = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, x.layout.numel)
+            tri_copy_f64(mut pool.f64_slab, sx.base, x.layout, dst.base, diagonal, false)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Causal mask: `[1, 1, n, n]`, 1.0 where col > row (future positions), 0.0 otherwise.
+// ---------------------------------------------------------------------------
+
+pub fn causal_mask_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    let layout = bloodspark.layout.layout_contiguous([1, 1, seq_len, seq_len])?
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
+    let p = dst.base
+    let r: u64 = 0
+    while r < seq_len {
+        let c: u64 = 0
+        while c < seq_len {
+            pool.f32_slab[p] = if c > r { 1.0 } else { 0.0 }
+            p += 1
+            c += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout }
+}
+
+pub fn causal_mask_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    let layout = bloodspark.layout.layout_contiguous([1, 1, seq_len, seq_len])?
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
+    let p = dst.base
+    let r: u64 = 0
+    while r < seq_len {
+        let c: u64 = 0
+        while c < seq_len {
+            pool.f64_slab[p] = if c > r { 1.0 } else { 0.0 }
+            p += 1
+            c += 1
+        }
+        r += 1
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout }
+}
+
+// ---------------------------------------------------------------------------
+// Masked fill
+// ---------------------------------------------------------------------------
+
+// Returns the block length `T` when the mask is a dense tensor whose non-broadcast
+// axes are exactly the trailing axes of `out`, so that `out` is `[..., T]` repeated
+// with the mask block. Returns 0 when the tiled path does not apply.
+priv fn tiled_mask_inner(out: bloodspark.layout.Layout, m: bloodspark.layout.Layout) -> u64 {
+    if !m.contiguous || m.rank > out.rank {
+        return 0
+    }
+    let lead = out.rank - m.rank
+    // Match mask axes against out's trailing axes, right to left.
+    let split = m.rank
+    while split > 0 && m.shape[split - 1] == out.shape[split - 1 + lead] {
+        split -= 1
+    }
+    // Every remaining (unmatched) leading mask axis must be size 1 so it contributes no index.
+    let j: u64 = 0
+    while j < split {
+        if m.shape[j] != 1 {
+            return 0
+        }
+        j += 1
+    }
+    m.numel
+}
+
+priv fn masked_fill_vec_f32(
+    mut slab: [f32],
+    xp: u64,
+    mp: u64,
+    dp: u64,
+    len: u64,
+    value: f32,
+) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let vval = std.simd.f32x8.splat(value)
+    let i: u64 = 0
+    while i + 16 <= len {
+        let vm0 = std.simd.f32x8.load_slice(slab, mp + i)
+        let vm1 = std.simd.f32x8.load_slice(slab, mp + i + 8)
+        let vx0 = std.simd.f32x8.load_slice(slab, xp + i)
+        let vx1 = std.simd.f32x8.load_slice(slab, xp + i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(vm0 == zero, vx0, vval), mut slab, dp + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(vm1 == zero, vx1, vval), mut slab, dp + i + 8)
+        i += 16
+    }
+    while i + 8 <= len {
+        let vm = std.simd.f32x8.load_slice(slab, mp + i)
+        let vx = std.simd.f32x8.load_slice(slab, xp + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(vm == zero, vx, vval), mut slab, dp + i)
+        i += 8
+    }
+    while i < len {
+        let m = slab[mp + i]
+        slab[dp + i] = if m == 0.0 { slab[xp + i] } else { value }
+        i += 1
+    }
+}
+
+priv fn masked_fill_vec_f64(
+    mut slab: [f64],
+    xp: u64,
+    mp: u64,
+    dp: u64,
+    len: u64,
+    value: f64,
+) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let vval = std.simd.f64x4.splat(value)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let vm0 = std.simd.f64x4.load_slice(slab, mp + i)
+        let vm1 = std.simd.f64x4.load_slice(slab, mp + i + 4)
+        let vx0 = std.simd.f64x4.load_slice(slab, xp + i)
+        let vx1 = std.simd.f64x4.load_slice(slab, xp + i + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(vm0 == zero, vx0, vval), mut slab, dp + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(vm1 == zero, vx1, vval), mut slab, dp + i + 4)
+        i += 8
+    }
+    while i + 4 <= len {
+        let vm = std.simd.f64x4.load_slice(slab, mp + i)
+        let vx = std.simd.f64x4.load_slice(slab, xp + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(vm == zero, vx, vval), mut slab, dp + i)
+        i += 4
+    }
+    while i < len {
+        let m = slab[mp + i]
+        slab[dp + i] = if m == 0.0 { slab[xp + i] } else { value }
+        i += 1
+    }
+}
+
+priv fn masked_fill_f32(
+    mut slab: [f32],
+    xb: u64,
+    lx: bloodspark.layout.Layout,
+    mb: u64,
+    lm: bloodspark.layout.Layout,
+    tile: u64,
+    dst: u64,
+    value: f32,
+) {
+    let n = lx.numel
+    if n == 0 {
+        return
+    }
+    if lx.contiguous && lm.contiguous {
+        masked_fill_vec_f32(mut slab, xb + lx.offset, mb + lm.offset, dst, n, value)
+        return
+    }
+    if lx.contiguous && tile > 0 {
+        let blocks = n / tile
+        let b: u64 = 0
+        while b < blocks {
+            masked_fill_vec_f32(mut slab, xb + lx.offset + b * tile, mb + lm.offset, dst + b * tile, tile, value)
+            b += 1
+        }
+        return
+    }
+    let coords: [u64; 8] = [0; 8]
+    let ox = xb + lx.offset
+    let om = mb + lm.offset
+    let p: u64 = 0
+    while p < n {
+        let m = slab[om]
+        slab[dst + p] = if m == 0.0 { slab[ox] } else { value }
+        p += 1
+        let ax = lx.rank
+        while ax > 0 {
+            ax -= 1
+            coords[ax] += 1
+            ox += lx.strides[ax]
+            om += lm.strides[ax]
+            if coords[ax] < lx.shape[ax] {
+                break
+            }
+            ox -= coords[ax] * lx.strides[ax]
+            om -= coords[ax] * lm.strides[ax]
+            coords[ax] = 0
+        }
+    }
+}
+
+priv fn masked_fill_f64(
+    mut slab: [f64],
+    xb: u64,
+    lx: bloodspark.layout.Layout,
+    mb: u64,
+    lm: bloodspark.layout.Layout,
+    tile: u64,
+    dst: u64,
+    value: f64,
+) {
+    let n = lx.numel
+    if n == 0 {
+        return
+    }
+    if lx.contiguous && lm.contiguous {
+        masked_fill_vec_f64(mut slab, xb + lx.offset, mb + lm.offset, dst, n, value)
+        return
+    }
+    if lx.contiguous && tile > 0 {
+        let blocks = n / tile
+        let b: u64 = 0
+        while b < blocks {
+            masked_fill_vec_f64(mut slab, xb + lx.offset + b * tile, mb + lm.offset, dst + b * tile, tile, value)
+            b += 1
+        }
+        return
+    }
+    let coords: [u64; 8] = [0; 8]
+    let ox = xb + lx.offset
+    let om = mb + lm.offset
+    let p: u64 = 0
+    while p < n {
+        let m = slab[om]
+        slab[dst + p] = if m == 0.0 { slab[ox] } else { value }
+        p += 1
+        let ax = lx.rank
+        while ax > 0 {
+            ax -= 1
+            coords[ax] += 1
+            ox += lx.strides[ax]
+            om += lm.strides[ax]
+            if coords[ax] < lx.shape[ax] {
+                break
+            }
+            ox -= coords[ax] * lx.strides[ax]
+            om -= coords[ax] * lm.strides[ax]
+            coords[ax] = 0
+        }
+    }
+}
+
+// `out = where(mask != 0, value, x)` with `x` and `mask` broadcast to a common shape.
+pub fn tensor_masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if x.dtype != mask.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: x.dtype, got: mask.dtype }
+    }
+    let out_layout = bloodspark.layout.layout_broadcast_shapes(x.layout, mask.layout)?
+    let lx = bloodspark.layout.layout_broadcast_to_layout(x.layout, out_layout)?
+    let lm = bloodspark.layout.layout_broadcast_to_layout(mask.layout, out_layout)?
+    let tile = tiled_mask_inner(out_layout, mask.layout)
+    match x.dtype {
+        .F32 => {
+            let sx = bloodspark.storage.pool_resolve_f32(pool, x.id)?
+            let sm = bloodspark.storage.pool_resolve_f32(pool, mask.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+            masked_fill_f32(mut pool.f32_slab, sx.base, lx, sm.base, lm, tile, dst.base, value.to_f32())
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let sx = bloodspark.storage.pool_resolve_f64(pool, x.id)?
+            let sm = bloodspark.storage.pool_resolve_f64(pool, mask.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+            masked_fill_f64(mut pool.f64_slab, sx.base, lx, sm.base, lm, tile, dst.base, value)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}

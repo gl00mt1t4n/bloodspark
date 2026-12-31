@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — Causal Masking (`triu`, `tril`, `causal_mask`, N-D `masked_fill` + VJP) & Softmax NaN Propagation Fix
+- Exported `triu`, `tril` (`diagonal: i64`), `causal_mask_f32` / `causal_mask_f64` (`[1, 1, T, T]`), `masked_fill`, and `var_masked_fill` (masked-gradient VJP) from `lib.blood`; mask ops live in `src/ops/mask.blood` and `src/autograd/tape.blood`, registered in `tests/invariants/manifest.blood`.
+- Fixed Pass-1 `row_max` in all 8 `softmax` / `log_softmax` kernels (`src/ops/activation.blood`): `if v > row_max` and `f32x8.max` / `f64x4.max` swallowed `NaN`. Added private NaN-propagating helpers; regression tests cover f32 `cols` 10/16, f64 `cols` 6/8, and axis-0 strided rows.
+- Coverage: `torch.triu`, `torch.tril`, `causal_mask`, `Tensor.masked_fill` moved to `SHIPPED`; Subsystem 5 now `4 / 2 / 1 / 13`, global `31 / 51 / 10 / 90` (total `182`); resolved softmax `NaN` P0 row removed.
+
 ### 2026-12-30 — AVX2 SIMD `Embedding` (`N(0, 0.02)`), Scatter-Add VJP, Tape `idx_slab` & Live PyTorch Parity
 - Implemented `Embedding` (`src/nn/embedding.blood`, `f32` + `f64`) with `N(0, 0.02)` initialization, `4×`-unrolled AVX2 SIMD contiguous row gather (plus strided weight fallback), and `2×`-unrolled AVX2 SIMD scatter-add VJP (`vjp_embedding`), preserving `@budget(max_heap_allocs: 0)` on warmed loops.
 - Added a flat reusable `idx_slab: Vec<u64>` + `idx_used: u64` on `Tape` (`src/autograd/tape.blood`, reset in `O(1)` by `tape_reset`) and `OpKind.Embedding` dispatch so backward stores lookup indices with zero per-step heap allocations and keeps `StoragePool` float-only.

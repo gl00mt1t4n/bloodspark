@@ -1030,6 +1030,75 @@ pub fn var_log_softmax(
     bloodspark.autograd.reduce_act.var_log_softmax(mut pool, mut tape, a, axis)?
 }
 
+pub fn triu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.mask.InvalidTriangularRank,
+} {
+    bloodspark.ops.mask.tensor_triu(mut pool, x, diagonal)?
+}
+
+pub fn tril(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.mask.InvalidTriangularRank,
+} {
+    bloodspark.ops.mask.tensor_tril(mut pool, x, diagonal)?
+}
+
+pub fn causal_mask_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.ops.mask.causal_mask_f32(mut pool, seq_len)?
+}
+
+pub fn causal_mask_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.ops.mask.causal_mask_f64(mut pool, seq_len)?
+}
+
+pub fn masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.ops.mask.tensor_masked_fill(mut pool, x, mask, value)?
+}
+
+pub fn var_masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.autograd.var_masked_fill(mut pool, mut tape, a, mask, value)?
+}
+
 pub fn var_matmul(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,

@@ -349,6 +349,41 @@ test "public bloodspark.* RMSNorm, LayerNorm, AdamW no-decay, Sgd norm, and chec
     assert ln_restored.normalized_dim == 4
 }
 
+test "public bloodspark.* triu, tril, causal_mask, masked_fill forward and var_masked_fill VJP" {
+    let pool = bloodspark.pool_with_capacity(64, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let x_t = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let u = bloodspark.triu(mut pool, x_t, 0)?
+    let l = bloodspark.tril(mut pool, x_t, 0)?
+    let du = bloodspark.data_f64(pool, u)?
+    let dl = bloodspark.data_f64(pool, l)?
+    assert du[0] == 1.0 && du[1] == 2.0 && du[2] == 0.0 && du[3] == 4.0
+    assert dl[0] == 1.0 && dl[1] == 0.0 && dl[2] == 3.0 && dl[3] == 4.0
+
+    let cm32 = bloodspark.causal_mask_f32(mut pool, 2)?
+    let dc32 = bloodspark.data_f32(pool, cm32)?
+    assert dc32[0] == 0.0 && dc32[1] == 1.0 && dc32[2] == 0.0 && dc32[3] == 0.0
+
+    let cm = bloodspark.causal_mask_f64(mut pool, 3)?
+    let dc = bloodspark.data_f64(pool, cm)?
+    assert dc[0] == 0.0 && dc[1] == 1.0 && dc[2] == 1.0
+    assert dc[3] == 0.0 && dc[4] == 0.0 && dc[5] == 1.0
+    assert dc[6] == 0.0 && dc[7] == 0.0 && dc[8] == 0.0
+
+    let mask_t = bloodspark.from_slice_f64(mut pool, [2, 2], [0.0, 1.0, 0.0, 0.0])?
+    let mf = bloodspark.masked_fill(mut pool, x_t, mask_t, -1.0)?
+    let dm = bloodspark.data_f64(pool, mf)?
+    assert dm[0] == 1.0 && dm[1] == -1.0 && dm[2] == 3.0 && dm[3] == 4.0
+
+    let x = bloodspark.tape_param(mut tape, x_t)
+    let vm = bloodspark.var_masked_fill(mut pool, mut tape, x, mask_t, -1.0)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, vm)?
+    let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+    let gx = bloodspark.grad_of(grads, x)?
+    let dg = bloodspark.data_f64(pool, gx)?
+    assert dg[0] == 1.0 && dg[1] == 0.0 && dg[2] == 1.0 && dg[3] == 1.0
+}
+
 test "public bloodspark.* gelu and gelu_tanh forward and autograd" {
     let pool = bloodspark.pool_with_capacity(64, 4096, 4096)
     let x = bloodspark.from_slice_f64(mut pool, [4], [-1.0, -0.5, 0.0, 1.0])?

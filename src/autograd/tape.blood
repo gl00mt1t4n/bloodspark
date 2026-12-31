@@ -47,6 +47,7 @@ pub enum OpKind {
     AddScalar
     MulScalar
     Sum
+    MaskedFill
     // Reductions, activations, softmax
     Mean
     Max
@@ -918,6 +919,47 @@ pub fn var_mul_scalar_f64(
     tape_push_unary(mut tape, .MulScalar, a, out, 0, 0, false, s)
 }
 
+// `out = where(mask != 0, value, a)` with the mask a non-differentiable constant.
+// The mask is saved in `saved0`, `a`'s layout in `saved1`; grad_a = masked_fill(dout, mask, 0) summed to a's shape.
+pub fn var_masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let out = bloodspark.ops.mask.tensor_masked_fill(mut pool, a.tensor, mask, value)?
+    if !a.requires_grad {
+        return Var { tensor: out, node: 0, requires_grad: false, epoch: 0 }
+    }
+    let node = TapeNode {
+        op: .MaskedFill,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: true,
+        in1: 0,
+        has_in1: false,
+        in1_rg: false,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
+        saved0: tensor_clone(mask),
+        saved1: tensor_clone(a.tensor),
+        out: tensor_clone(out),
+        axis0: 0,
+        axis1: 0,
+        axis2: 0,
+        keepdim: false,
+        scalar_f64: value,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var { tensor: out, node: id, requires_grad: true, epoch: tape.epoch }
+}
+
 pub fn var_sum(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: Tape,
@@ -1103,6 +1145,13 @@ pub fn tape_backward_into(
                             .F32 => bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, dout, s.to_f32())?,
                             .F64 => bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, dout, s)?,
                         }
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .MaskedFill => {
+                    if in0_rg {
+                        let g = bloodspark.ops.mask.tensor_masked_fill(mut pool, dout, tape.nodes[idx].saved0, 0.0)?
+                        let g0 = sum_to_shape(mut pool, g, tape.nodes[idx].saved1.layout)?
                         accumulate_grad(mut pool, mut store, in0, g0)?
                     }
                 },

@@ -51,6 +51,15 @@ priv fn parse_f64_val(s: str) -> f64 fails { std.Malformed } {
     std.num.parse_f64(s)?
 }
 
+priv fn parse_i64(s: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let parts = std.text.split(s, "-")
+    if parts.len() == 2 && parts[0] == "" {
+        let mag = std.num.parse_u64(parts[1])?.to_i64()
+        return 0 - mag
+    }
+    std.num.parse_u64(s)?.to_i64()
+}
+
 priv fn push_f32_val(mut out: str, x: f32) {
     if std.f32.is_nan(x) {
         std.text.push(mut out, "NaN")
@@ -562,7 +571,12 @@ priv fn run_bwd_case(
     } else {
         va
     }
-    let y = bwd_forward(mut pool, mut tape, base, va, vb, param, is_f64)?
+    let y = if base == "masked_fill" {
+        let mask = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        bloodspark.var_masked_fill(mut pool, mut tape, va, mask, parse_f64_val(param)?)?
+    } else {
+        bwd_forward(mut pool, mut tape, base, va, vb, param, is_f64)?
+    }
     let loss = if y.tensor.layout.numel == 1 {
         y
     } else {
@@ -611,6 +625,7 @@ priv fn run_case(
     bloodspark.nn.InvalidEmbeddingShape,
     bloodspark.nn.EmbeddingIndexOutOfBounds,
     bloodspark.nn.EmbeddingIndicesMismatch,
+    bloodspark.ops.mask.InvalidTriangularRank,
 } {
     let case_id = fields[0]
     let op = fields[1]
@@ -780,6 +795,21 @@ priv fn run_case(
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
 
+    // --- Triangular / masking (3) ---
+    if op == "triu" {
+        let y = bloodspark.triu(mut pool, a, parse_i64(param)?)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "tril" {
+        let y = bloodspark.tril(mut pool, a, parse_i64(param)?)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "masked_fill" {
+        let mask = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let y = bloodspark.masked_fill(mut pool, a, mask, parse_f64_val(param)?)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
     // --- Matmul (1) ---
     if op == "matmul" {
         let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
@@ -846,6 +876,7 @@ priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> st
         bloodspark.nn.InvalidEmbeddingShape { .. } => "${case_id}|ERR|InvalidEmbeddingShape"
         bloodspark.nn.EmbeddingIndexOutOfBounds { .. } => "${case_id}|ERR|EmbeddingIndexOutOfBounds"
         bloodspark.nn.EmbeddingIndicesMismatch { .. } => "${case_id}|ERR|EmbeddingIndicesMismatch"
+        bloodspark.ops.mask.InvalidTriangularRank { .. } => "${case_id}|ERR|InvalidTriangularRank"
         ProtocolError { .. } => "${case_id}|ERR|ProtocolError"
     }
 }

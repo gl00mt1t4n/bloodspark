@@ -42,6 +42,7 @@ BWD_BASE_OPS: tuple[str, ...] = (
     "relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh", "softmax", "log_softmax",
     "matmul",
     "rmsnorm", "layernorm", "embedding",
+    "masked_fill",
 )
 BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
 
@@ -85,6 +86,10 @@ ALL_OPS: tuple[str, ...] = (
     "layernorm",
     # Embedding (1)
     "embedding",
+    # Triangular / masking (3)
+    "triu",
+    "tril",
+    "masked_fill",
 ) + BWD_OPS
 
 UNARY_OPS = {"neg", "abs", "sqrt", "exp", "log"}
@@ -689,6 +694,17 @@ def build_test_suite(
             add(op, dt, "err_axis_oob_5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
 
         # -------------------------------------------------------------------
+        # 8b. Triangular / masking: triu, tril, masked_fill
+        for op in ("triu", "tril"):
+            add(op, dt, "2x3_k0", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="0")
+            add(op, dt, "2x3_k1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="1")
+            add(op, dt, "2x3_km1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="-1")
+            add(op, dt, "2x3_k5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
+            add(op, dt, "3x3_k0_negzero", [3, 3], [-1.0, -0.0, 2.0, 0.0, -3.0, 4.0, NAN, INF, -INF], param="0")
+        add("masked_fill", dt, "mixed_mask", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill", dt, "all_false", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
+        add("masked_fill", dt, "nan_fill", [4], [1.0, 2.0, 3.0, 4.0], [4], [0.0, 1.0, 0.0, 1.0], param="NaN")
+        # -------------------------------------------------------------------
         # 9. Matmul
         # -------------------------------------------------------------------
         add(
@@ -882,6 +898,8 @@ def build_test_suite(
         add("div_bwd", dt, "zero_denominator", [3], [1.0, -2.0, 3.0], [3], [0.0, 2.0, -0.0])
         add("mul_bwd", dt, "zero_operand", [3], [0.0, -0.0, 2.0], [3], [NAN, 3.0, INF])
 
+        add("masked_fill_bwd", dt, "mixed_mask", [2, 3], smooth6, [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill_bwd", dt, "all_false", [2, 3], smooth6, [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
         add("add_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="2.5")
         add("add_scalar_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges, param="Inf")
         add("mul_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="-3.25")
@@ -1018,7 +1036,7 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         b = make_torch_tensor(c.shape_b, c.vals_b, dt) if c.shape_b is not None and c.vals_b is not None else None
         if is_bwd:
             a.requires_grad_(True)
-            if b is not None:
+            if b is not None and c.op != "masked_fill_bwd":
                 b.requires_grad_(True)
 
         op = c.op[:-4] if is_bwd else c.op
@@ -1091,6 +1109,15 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         elif op == "log_softmax":
             axis = int(c.param)
             out = F.log_softmax(a, dim=axis)
+        elif op == "triu":
+            out = torch.triu(a, diagonal=int(c.param))
+        elif op == "tril":
+            out = torch.tril(a, diagonal=int(c.param))
+        elif op == "masked_fill":
+            assert b is not None
+            out = a.masked_fill(b.bool(), parse_float_token(c.param))
+            if is_bwd:
+                return pytorch_backward_result(out, [a])
         elif op == "matmul":
             assert b is not None
             out = torch.matmul(a, b)
