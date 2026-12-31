@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`193` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`553` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`830` live PyTorch differential cases: `630` fwd + `200` bwd, `0` unexpected failures).
+> **Audited against:** BloodSpark `v0.1.2` (`Blood 0.0.23`) · `lib.blood` (`203` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`575` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`862` live PyTorch differential cases: `646` fwd + `216` bwd, `0` unexpected failures).
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -34,13 +34,13 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 1 | 12 | 24 |
 | 3 | Activations | 3 | 4 | 0 | 6 | 13 |
 | 4 | Reductions & Linear Algebra | 2 | 7 | 1 | 11 | 21 |
-| 5 | Indexing, Shape & Masking | 0 | 1 | 6 | 13 | 20 |
+| 5 | Indexing, Shape & Masking | 0 | 2 | 5 | 13 | 20 |
 | 6 | Autograd Engine | 3 | 3 | 0 | 6 | 12 |
-| 7 | `nn` Layers & Modules | 0 | 4 | 3 | 11 | 18 |
+| 7 | `nn` Layers & Modules | 0 | 5 | 2 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 0 | 2 | 1 | 7 | 10 |
 | 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **27** | **49** | **16** | **90** | **182** |
+| | **Total** | **27** | **51** | **14** | **90** | **182** |
 
 ---
 
@@ -222,7 +222,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `causal_mask` (attention mask helper) | `NEEDED-V0.2` | — (`src/ops/mask.blood`, `v0.2`) | — | Prebuilt `[1, 1, T, T]` causal mask for `MultiHeadAttention` (`v0.2`) |
 | `Tensor.masked_fill` | `NEEDED-V0.2` | — (`src/ops/mask.blood` + VJP, `v0.2`) | — | Zeroes gradients on masked positions; needed for causal self-attention |
 | `torch.cat` | `NEEDED-V0.2` | — (`src/ops/mask.blood` or `src/ops/shape.blood`, `v0.2`/`v0.2`) | — | Concat along axis + VJP; needed if ViT prepends learnable `[CLS]` token *(optional if ViT uses mean-pooling)* |
-| `torch.index_select` / row gather (Embedding) | `NEEDED-V0.2` | — (`src/nn/embedding.blood`, `v0.2`) | — | Row lookup + scatter-add VJP for `Embedding` (`[u64]` indices) |
+| `torch.index_select` / row gather (Embedding) | `PARTIAL` | `embedding_eval`, `embedding_forward` (`lib.blood` -> `src/nn/embedding.blood`) | `diff_pytorch.py` (`embedding` + `embedding_bwd`, 32 cases), `f64` gradcheck, `0`-alloc | Specialized axis-0 row lookup + scatter-add VJP for `[V, D]` embedding tables (`[u64]` indices); general N-D `index_select(dim=...)` deferred |
 | `torch.stack` | `DEFERRED` | — | — | Composable from `unsqueeze` + `cat`; standalone op deferred |
 | `torch.split` / `torch.chunk` / `torch.unbind` | `DEFERRED` | — | — | Emulable via `slice` / `var_slice` (e.g. splitting fused QKV); convenience wrappers deferred |
 | `torch.gather` (general N-D) | `DEFERRED` | — | — | Specialized gather exists inside `cross_entropy_indices`; general N-D `gather` deferred |
@@ -265,7 +265,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `nn.Linear` | `PARTIAL` | `linear_init_f32`, `linear_init_f64`, `linear_init_no_bias_f32`, `linear_init_no_bias_f64`, `linear_from_tensors`, `linear_from_weight`, `linear_bind`, `linear_forward`, `linear_eval` (`lib.blood` -> `src/nn/linear.blood`) | Kaiming Uniform parity, MNIST + neural shaders lockstep `<= 7.45e-08` | **Weight shape is `[in_features, out_features]`** (transposed vs. PyTorch `[out_features, in_features]` for zero-transpose forward `x @ w + b`); no fused GEMM+bias epilogue |
 | `nn.LayerNorm` | `PARTIAL` | `layernorm_init_f32`, `layernorm_init_f64`, `layernorm_from_params`, `layernorm_bind`, `layernorm_forward`, `layernorm_eval` (`lib.blood` -> `src/nn/norm.blood`) | `f64` gradcheck (`x`/`w`/`b`), `0`-alloc, `1T` bench | Fused 2-pass AVX2 SIMD forward + VJP exported in `lib.blood`; missing `elementwise_affine=False` constructor and multi-dim `normalized_shape` |
 | `nn.RMSNorm` | `PARTIAL` | `rmsnorm_init_f32`, `rmsnorm_init_f64`, `rmsnorm_from_weight`, `rmsnorm_bind`, `rmsnorm_forward`, `rmsnorm_eval` (`lib.blood` -> `src/nn/norm.blood`) | `f64` gradcheck (`x`/`w`), `0`-alloc, `1T` bench | Fused 2-pass AVX2 SIMD forward + VJP exported in `lib.blood`; missing `elementwise_affine=False` constructor and multi-dim `normalized_shape` |
-| `nn.Embedding` | `NEEDED-V0.2` | — (`src/nn/embedding.blood`, `v0.2`) | — | Token & positional embedding lookup + scatter-add VJP |
+| `nn.Embedding` | `PARTIAL` | `embedding_init_f32`, `embedding_init_f64`, `embedding_from_weight`, `embedding_bind`, `embedding_eval`, `embedding_forward` (`lib.blood` -> `src/nn/embedding.blood`) | `diff_pytorch.py` (`embedding` + `embedding_bwd`, 32 cases), `f64` gradcheck, `0`-alloc, `1T` bench | Defaults to `N(0, 0.02)` init (GPT-2/ViT scale); omits `padding_idx`, `max_norm`/`norm_type`, `scale_grad_by_freq`, and `sparse=True` |
 | `nn.MultiheadAttention` / `F.scaled_dot_product_attention` | `NEEDED-V0.2` | — (`src/nn/attention.blood`, `v0.2`) | — | Composable `Q/K/V/O` `Linear` + scaled dot-product + causal mask; tiled Flash CPU parked |
 | `nn.TransformerEncoderLayer` / Decoder Block | `NEEDED-V0.2` | — (`src/nn/transformer.blood`, `v0.2`) | — | Pre-Norm `TransformerBlock` (`Norm -> Attn -> Add -> Norm -> MLP -> Add`) |
 | `nn.Conv2d` / `nn.Conv1d` | `DEFERRED` | — | — | Parked for `v0.3` (`N1`: Conv2d, Pooling & CIFAR-10 CNN) |
@@ -306,8 +306,8 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 
 | PyTorch Surface | Status | BloodSpark API / Module | Parity & Gradcheck | Missing vs. PyTorch / Target |
 | :--- | :---: | :--- | :--- | :--- |
-| `optim.SGD` | `PARTIAL` | `sgd_default`, `sgd_new`, `sgd_with_capacity`, `sgd_add_param`, `sgd_add_linear`, `sgd_add_rmsnorm`, `sgd_add_layernorm`, `sgd_step_tape` (`lib.blood` -> `src/nn/optim.blood`) | Exact PyTorch formula (`lr`, `momentum`, `weight_decay`), `0`-alloc SIMD | **Missing:** `dampening`, `nesterov`, `maximize`, `param_groups`; `sgd_step_tape` requires contiguous params (`NonContiguousView`) and silently skips unbound registered params (returning `stepped: u64`) |
-| `optim.AdamW` | `PARTIAL` | `adamw_default` (`beta1=0.9, beta2=0.999, eps=1e-8, wd=0.01`), `adamw_new`, `adamw_with_capacity`, `adamw_add_param`, `adamw_add_param_no_decay`, `adamw_add_linear`, `adamw_add_rmsnorm`, `adamw_add_layernorm`, `adamw_step_tape` (`lib.blood` -> `src/nn/optim.blood`) | Exact decoupled PyTorch AdamW + per-param no-decay mask, `0`-alloc SIMD, MNIST & neural shaders lockstep `<= 7.45e-08` | **Missing:** `amsgrad`, `maximize`, general per-group `lr`; `adamw_step_tape` requires contiguous params (`NonContiguousView`) and silently skips unbound registered params (returning `stepped: u64`) |
+| `optim.SGD` | `PARTIAL` | `sgd_default`, `sgd_new`, `sgd_with_capacity`, `sgd_add_param`, `sgd_add_linear`, `sgd_add_rmsnorm`, `sgd_add_layernorm`, `sgd_add_embedding`, `sgd_step_tape` (`lib.blood` -> `src/nn/optim.blood`) | Exact PyTorch formula (`lr`, `momentum`, `weight_decay`), `0`-alloc SIMD | **Missing:** `dampening`, `nesterov`, `maximize`, `param_groups`; `sgd_step_tape` requires contiguous params (`NonContiguousView`) and silently skips unbound registered params (returning `stepped: u64`) |
+| `optim.AdamW` | `PARTIAL` | `adamw_default` (`beta1=0.9, beta2=0.999, eps=1e-8, wd=0.01`), `adamw_new`, `adamw_with_capacity`, `adamw_add_param`, `adamw_add_param_no_decay`, `adamw_add_linear`, `adamw_add_rmsnorm`, `adamw_add_layernorm`, `adamw_add_embedding`, `adamw_step_tape` (`lib.blood` -> `src/nn/optim.blood`) | Exact decoupled PyTorch AdamW + per-param no-decay mask, `0`-alloc SIMD, MNIST & neural shaders lockstep `<= 7.45e-08` | **Missing:** `amsgrad`, `maximize`, general per-group `lr`; `adamw_step_tape` requires contiguous params (`NonContiguousView`) and silently skips unbound registered params (returning `stepped: u64`) |
 | `nn.utils.clip_grad_norm_` | `NEEDED-V0.2` | — (`src/nn/optim.blood`, `v0.2`/`v0.2`) | — | Global L2 gradient norm clipping over `GradStore` before `adamw_step_tape` for stable Transformer training |
 | `optim.Adam` (coupled L2) | `DEFERRED` | — | — | `AdamW` is strictly preferred; coupled `Adam` deferred |
 | `optim.RMSprop` / `Adagrad` / `Adadelta` | `DEFERRED` | — | — | Deferred |
@@ -324,7 +324,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | PyTorch Surface | Status | BloodSpark API / Module | Parity & Gradcheck | Missing vs. PyTorch / Target |
 | :--- | :---: | :--- | :--- | :--- |
 | `torch.__version__` | `SHIPPED` | `version` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns exact package version string matching `package.blood` |
-| Native Checkpoint Save/Load (`torch.save`/`load` equiv.) | `SHIPPED` | `checkpoint_new`, `checkpoint_add_tensor`, `checkpoint_add_meta_u64`, `checkpoint_add_linear`, `checkpoint_add_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_add_adamw`, `checkpoint_add_sgd`, `checkpoint_get_tensor`, `checkpoint_get_meta_u64`, `checkpoint_get_linear`, `checkpoint_get_rmsnorm`, `checkpoint_get_layernorm`, `checkpoint_restore_adamw_param`, `checkpoint_restore_adamw_linear`, `checkpoint_restore_sgd_param`, `checkpoint_restore_sgd_linear`, `encode_checkpoint`, `decode_checkpoint`, `save_checkpoint`, `load_checkpoint` (`lib.blood` -> `src/io/checkpoint.blood`) | Atomic `Fs.write_atomic`, SHA-256 trailer, `errdefer` pool rollback, bit-exact train->save->load->resume | Native `BSPK` v1 binary format (`meta_u64` only); positional optimizer state keys (`$prefix.0`, `$prefix.1`, ...) break if registration order changes; no `LayerNorm`/`RMSNorm`/`Embedding`/`MHA` helpers yet|
+| Native Checkpoint Save/Load (`torch.save`/`load` equiv.) | `SHIPPED` | `checkpoint_new`, `checkpoint_add_tensor`, `checkpoint_add_meta_u64`, `checkpoint_add_linear`, `checkpoint_add_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_add_embedding`, `checkpoint_add_adamw`, `checkpoint_add_sgd`, `checkpoint_get_tensor`, `checkpoint_get_meta_u64`, `checkpoint_get_linear`, `checkpoint_get_rmsnorm`, `checkpoint_get_layernorm`, `checkpoint_get_embedding`, `checkpoint_restore_adamw_param`, `checkpoint_restore_adamw_linear`, `checkpoint_restore_sgd_param`, `checkpoint_restore_sgd_linear`, `encode_checkpoint`, `decode_checkpoint`, `save_checkpoint`, `load_checkpoint` (`lib.blood` -> `src/io/checkpoint.blood`) | Atomic `Fs.write_atomic`, SHA-256 trailer, `errdefer` pool rollback, bit-exact train->save->load->resume | Native `BSPK` v1 binary format (`meta_u64` only); positional optimizer state keys (`$prefix.0`, `$prefix.1`, ...) break if registration order changes; no `LayerNorm`/`RMSNorm`/`Embedding`/`MHA` helpers yet|
 | Deterministic Seeded RNG (`torch.manual_seed` / `Generator`) | `SHIPPED` | `bloodspark.rng.SeededRandom(seed)` (`src/core/rng.blood`) | Bit-exact replay via `provide SeededRandom(seed)` + `Atomic<u64>` SplitMix64 counter (`0` heap allocs) | Effect-scoped (`needs { std.sys.Random }`) rather than mutable global state |
 | Library Version | `PARTIAL` | `version()` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns `"0.1.2"`; no `torch.cuda.is_available()` / build-info introspection |
 | `Storage` / `DType` / `Device` Abstraction | `PARTIAL` | `DType.{F32, F64}`, `StoragePool` (`src/core/storage.blood`) | Quint model (`formal/storage_pool.qnt`) | Hardcoded CPU `f32`/`f64` slabs today; backend/device seam scheduled in `v0.2` |

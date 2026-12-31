@@ -93,6 +93,20 @@ priv fn parse_shape(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
     dims
 }
 
+priv fn parse_index_vals(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    if s == "EMPTY" {
+        return Vec.new<u64>()
+    }
+    let parts = std.text.split(s, ",")
+    let vals = Vec.with_capacity<u64>(parts.len())
+    let i: u64 = 0
+    while i < parts.len() {
+        vals.push(std.num.parse_u64(parts[i])?)
+        i += 1
+    }
+    vals
+}
+
 priv fn parse_f32_vals(s: str) -> Vec<f32> fails { std.Malformed } {
     if s == "EMPTY" {
         return Vec.new<f32>()
@@ -465,9 +479,34 @@ priv fn run_bwd_case(
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
     bloodspark.autograd.MissingGrad,
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
 } {
     let tape = bloodspark.tape_new()
     let va = bloodspark.tape_param(mut tape, a)
+    if base == "embedding" {
+        let idx_shape = parse_shape(shape_b)?
+        let idx = parse_index_vals(vals_b)?
+        let layer = bloodspark.embedding_from_weight(a)?
+        let ev = bloodspark.embedding_bind(mut tape, layer)
+        let y = bloodspark.embedding_forward(mut pool, mut tape, ev, idx_shape.view_of(), idx.view_of())?
+        let loss = if y.tensor.layout.numel == 1 {
+            y
+        } else {
+            let w = bwd_weight(mut pool, tensor_dims(y.tensor), y.tensor.layout.numel, is_f64)?
+            let wv = bloodspark.tape_const(mut tape, w)
+            let yw = bloodspark.var_mul(mut pool, mut tape, y, wv)?
+            bloodspark.var_sum(mut pool, mut tape, yw)?
+        }
+        let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+        let out = std.text.with_capacity(128)
+        std.text.push(mut out, case_id)
+        std.text.push(mut out, "|OK_GRAD|")
+        std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, ev.weight)?, is_f64)?)
+        std.text.push(mut out, "|-|-")
+        return out
+    }
     if base == "rmsnorm" {
         let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         let eps = parse_f64_val(param)?
@@ -569,6 +608,9 @@ priv fn run_case(
     bloodspark.autograd.NonScalarBackward,
     bloodspark.autograd.InvalidNodeId,
     bloodspark.autograd.MissingGrad,
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
 } {
     let case_id = fields[0]
     let op = fields[1]
@@ -745,6 +787,15 @@ priv fn run_case(
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
 
+    // --- Embedding (1) ---
+    if op == "embedding" {
+        let idx_shape = parse_shape(shape_b)?
+        let idx = parse_index_vals(vals_b)?
+        let layer = bloodspark.embedding_from_weight(a)?
+        let y = bloodspark.embedding_eval(mut pool, layer, idx_shape.view_of(), idx.view_of())?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+
     // --- Normalization (2) ---
     if op == "rmsnorm" {
         let weight = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
@@ -792,6 +843,9 @@ priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> st
         bloodspark.autograd.MissingGrad { .. } => "${case_id}|ERR|MissingGrad"
         std.Malformed => "${case_id}|ERR|Malformed"
         std.Overflow => "${case_id}|ERR|Overflow"
+        bloodspark.nn.InvalidEmbeddingShape { .. } => "${case_id}|ERR|InvalidEmbeddingShape"
+        bloodspark.nn.EmbeddingIndexOutOfBounds { .. } => "${case_id}|ERR|EmbeddingIndexOutOfBounds"
+        bloodspark.nn.EmbeddingIndicesMismatch { .. } => "${case_id}|ERR|EmbeddingIndicesMismatch"
         ProtocolError { .. } => "${case_id}|ERR|ProtocolError"
     }
 }

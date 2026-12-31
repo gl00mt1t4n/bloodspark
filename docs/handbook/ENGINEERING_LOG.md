@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — AVX2 SIMD `Embedding` (`N(0, 0.02)`), Scatter-Add VJP, Tape `idx_slab` & Live PyTorch Parity
+- Implemented `Embedding` (`src/nn/embedding.blood`, `f32` + `f64`) with `N(0, 0.02)` initialization, `4×`-unrolled AVX2 SIMD contiguous row gather (plus strided weight fallback), and `2×`-unrolled AVX2 SIMD scatter-add VJP (`vjp_embedding`), preserving `@budget(max_heap_allocs: 0)` on warmed loops.
+- Added a flat reusable `idx_slab: Vec<u64>` + `idx_used: u64` on `Tape` (`src/autograd/tape.blood`, reset in `O(1)` by `tape_reset`) and `OpKind.Embedding` dispatch so backward stores lookup indices with zero per-step heap allocations and keeps `StoragePool` float-only.
+- Added `sgd_add_embedding`, `adamw_add_embedding` (`src/nn/optim.blood`), `checkpoint_add_embedding` / `checkpoint_get_embedding` (`src/io/checkpoint.blood`), exported all 10 root functions in `lib.blood` (`203` root `pub fn`s, `575` `api.golden` `pub fn`s), wired 32 `embedding` / `embedding_bwd` cases into `scripts/parity/{runner.blood,diff_pytorch.py}` (`862` total cases, `0` failures), and recorded `embedding_b64_t64_d128` in `benchmarks/README.md` (`134.58 µs` `1T`, `1.17×` faster than Day-1 PyTorch `1T` `157.07 µs` and `1.37×` faster than Day-1 NumPy `1T` `184.24 µs`).
+
 ### 2026-12-30 — Pure-FMA Rational Minimax `simd_erf_f32x8` (`gelu_exact_262k` `3.89×` Speedup, `#1` vs PyTorch `1T`)
 - Replaced `simd_erf_f32x8`'s Abramowitz & Stegun `exp(-z^2)` call in `src/ops/activation.blood` with a branchless `(5, 5)` pure-FMA rational minimax `z * P(z^2) / Q(z^2)` on `[-4.0, 4.0]` (strictly positive coefficients, zero `exp` calls, max abs error `3.6e-7` on `erf` / `1.4e-6` on `gelu`).
 - `gelu_exact_262k` (`512×512 f32`) dropped from `708.85 µs` → **`182.32 µs`** (**`3.89×` faster** than before, **`1.50×` faster than PyTorch `1T` `273.93 µs`**, **`14.15×` faster than PyTorch `16T` `2,579.62 µs`**, checksum diff `5.7e-08`), closing `U1.2.1` with zero upstream `UPR3` dependency.

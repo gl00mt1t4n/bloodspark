@@ -48,6 +48,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     bloodspark.nn.InvalidNormEps,
     bloodspark.nn.InvalidNormShape,
     bloodspark.layout.NonContiguousView,
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
     std.sys.IoError,
 } {
     let pool = bloodspark.storage.pool_with_capacity(64, 2 * 1024 * 1024, 1024)
@@ -194,4 +197,44 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     }
     let us6 = median_ns(mut samples6).to_f64() / 20000.0
     emit_row("gelu_tanh_262k", "512x512 f32", us6, cs6)?
+
+    // 7. embedding_b64_t64_d128: weight [256, 128], indices [64, 64] (V=256, D=128)
+    let pool7 = bloodspark.storage.pool_with_capacity(64, 4 * 1024 * 1024, 1024)
+    let w7_data = Vec.with_capacity<f32>(256 * 128)
+    let iw: u64 = 0
+    while iw < 256 * 128 {
+        w7_data.push((((iw * 17 + 11) % 1024).to_f32() - 512.0) * 0.001)
+        iw += 1
+    }
+    let idx7_data = Vec.with_capacity<u64>(64 * 64)
+    let ii: u64 = 0
+    while ii < 64 * 64 {
+        idx7_data.push((ii * 37 + 5) % 256)
+        ii += 1
+    }
+    let idx7_shape = Vec.with_capacity<u64>(2)
+    idx7_shape.push(64)
+    idx7_shape.push(64)
+    let w7 = bloodspark.tensor.tensor_from_slice_f32(mut pool7, [256, 128], w7_data.view_of())?
+    let emb7 = bloodspark.embedding_from_weight(w7)?
+    let mark7 = bloodspark.storage.pool_mark(pool7)
+    let y7 = bloodspark.embedding_eval(mut pool7, emb7, idx7_shape.view_of(), idx7_data.view_of())?
+    let cs7 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool7, y7)?)
+    bloodspark.storage.pool_reset(mut pool7, mark7)
+
+    let samples7 = Vec.with_capacity<u64>(11)
+    let s7: u64 = 0
+    while s7 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.embedding_eval(mut pool7, emb7, idx7_shape.view_of(), idx7_data.view_of())?
+            bloodspark.storage.pool_reset(mut pool7, mark7)
+            inner += 1
+        }
+        samples7.push(std.sys.Clock.now() - t0)
+        s7 += 1
+    }
+    let us7 = median_ns(mut samples7).to_f64() / 20000.0
+    emit_row("embedding_b64_t64_d128", "V=256, 64x64 -> 128 f32", us7, cs7)?
 }
