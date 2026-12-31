@@ -8,6 +8,46 @@ namespace bloodspark.api.public_surface_tests
 // `var_*` ops, and nn/losses/SGD/checkpointing.
 // ---------------------------------------------------------------------------
 
+test "public bloodspark.* Embedding root API end-to-end" {
+    let pool = bloodspark.pool_with_capacity(128, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let grads = bloodspark.grad_store_new()
+
+    // 1. Init (seeded provider satisfies std.sys.Random), from_weight, eval
+    let emb32 = provide { bloodspark.rng.SeededRandom(7) } {
+        bloodspark.embedding_init_f32(mut pool, 4, 2)?
+    }
+    let emb64 = provide { bloodspark.rng.SeededRandom(7) } {
+        bloodspark.embedding_init_f64(mut pool, 4, 2)?
+    }
+    let emb = bloodspark.embedding_from_weight(emb64.weight)?
+    let y = bloodspark.embedding_eval(mut pool, emb, [2], [0, 2])?
+    assert y.layout.numel == 4
+
+    // 2. SGD + AdamW registration, bind, forward, backward, one step each
+    let sgd = bloodspark.sgd_new(bloodspark.sgd_default(0.01))
+    bloodspark.sgd_add_embedding(mut pool, mut sgd, emb32)?
+    let opt = bloodspark.adamw_new(bloodspark.optim.AdamWConfig { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.5 })
+    bloodspark.adamw_add_embedding(mut pool, mut opt, emb)?
+    bloodspark.tape_reset(mut tape)
+    let ev = bloodspark.embedding_bind(mut tape, emb)
+    let h = bloodspark.embedding_forward(mut pool, mut tape, ev, [2], [0, 2])?
+    let loss = bloodspark.var_sum(mut pool, mut tape, h)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    assert bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)? == 1
+
+    // 3. Checkpoint save -> decode -> restore, bit-exact weight
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_embedding(mut ckpt, "emb", emb)
+    let raw = bloodspark.encode_checkpoint(pool, ckpt)?
+    let dec = bloodspark.decode_checkpoint(mut pool, raw)?
+    let restored = bloodspark.checkpoint_get_embedding(dec, "emb")?
+    let a = bloodspark.data_f64(pool, emb.weight)?
+    let b = bloodspark.data_f64(pool, restored.weight)?
+    assert a[0] == b[0]
+    assert a[7] == b[7]
+}
+
 test "public bloodspark.* core constructors and views" {
     let pool = bloodspark.pool_new()
 
@@ -307,6 +347,41 @@ test "public bloodspark.* RMSNorm, LayerNorm, AdamW no-decay, Sgd norm, and chec
     let ln_restored = bloodspark.checkpoint_get_layernorm(dec, "ln", 1e-5)?
     assert rn_restored.normalized_dim == 4
     assert ln_restored.normalized_dim == 4
+}
+
+test "public bloodspark.* triu, tril, causal_mask, masked_fill forward and var_masked_fill VJP" {
+    let pool = bloodspark.pool_with_capacity(64, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let x_t = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let u = bloodspark.triu(mut pool, x_t, 0)?
+    let l = bloodspark.tril(mut pool, x_t, 0)?
+    let du = bloodspark.data_f64(pool, u)?
+    let dl = bloodspark.data_f64(pool, l)?
+    assert du[0] == 1.0 && du[1] == 2.0 && du[2] == 0.0 && du[3] == 4.0
+    assert dl[0] == 1.0 && dl[1] == 0.0 && dl[2] == 3.0 && dl[3] == 4.0
+
+    let cm32 = bloodspark.causal_mask_f32(mut pool, 2)?
+    let dc32 = bloodspark.data_f32(pool, cm32)?
+    assert dc32[0] == 0.0 && dc32[1] == 1.0 && dc32[2] == 0.0 && dc32[3] == 0.0
+
+    let cm = bloodspark.causal_mask_f64(mut pool, 3)?
+    let dc = bloodspark.data_f64(pool, cm)?
+    assert dc[0] == 0.0 && dc[1] == 1.0 && dc[2] == 1.0
+    assert dc[3] == 0.0 && dc[4] == 0.0 && dc[5] == 1.0
+    assert dc[6] == 0.0 && dc[7] == 0.0 && dc[8] == 0.0
+
+    let mask_t = bloodspark.from_slice_f64(mut pool, [2, 2], [0.0, 1.0, 0.0, 0.0])?
+    let mf = bloodspark.masked_fill(mut pool, x_t, mask_t, -1.0)?
+    let dm = bloodspark.data_f64(pool, mf)?
+    assert dm[0] == 1.0 && dm[1] == -1.0 && dm[2] == 3.0 && dm[3] == 4.0
+
+    let x = bloodspark.tape_param(mut tape, x_t)
+    let vm = bloodspark.var_masked_fill(mut pool, mut tape, x, mask_t, -1.0)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, vm)?
+    let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+    let gx = bloodspark.grad_of(grads, x)?
+    let dg = bloodspark.data_f64(pool, gx)?
+    assert dg[0] == 1.0 && dg[1] == 0.0 && dg[2] == 1.0 && dg[3] == 1.0
 }
 
 test "public bloodspark.* gelu and gelu_tanh forward and autograd" {

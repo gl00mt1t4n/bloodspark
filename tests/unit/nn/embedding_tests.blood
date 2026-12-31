@@ -1,0 +1,323 @@
+namespace bloodspark.nn
+
+priv layer EmbeddingTestRandom(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn embedding_abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn embedding_abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+// Reports whether `embedding_eval` rejects an out-of-range index with the
+// expected error, without collapsing other failures into the same answer.
+priv fn embedding_eval_rejects_oob_f64(mut pool: bloodspark.storage.StoragePool) -> bool fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+    InvalidEmbeddingShape,
+} {
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let layer = embedding_from_weight(w)?
+    try {
+        let _ = embedding_eval(mut pool, layer, [1], [3])?
+        false
+    } catch {
+        EmbeddingIndexOutOfBounds { index, vocab_size } => index == 3 && vocab_size == 3
+        InvalidEmbeddingShape { .. } => false
+        EmbeddingIndicesMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+}
+
+priv fn embedding_eval_rejects_mismatch_f64(mut pool: bloodspark.storage.StoragePool) -> bool fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+    InvalidEmbeddingShape,
+} {
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let layer = embedding_from_weight(w)?
+    try {
+        let _ = embedding_eval(mut pool, layer, [2, 2], [0, 1, 2])?
+        false
+    } catch {
+        EmbeddingIndicesMismatch { expected, actual } => expected == 4 && actual == 3
+        EmbeddingIndexOutOfBounds { .. } => false
+        InvalidEmbeddingShape { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+}
+
+priv fn embedding_init_rejects_zero_dim(mut pool: bloodspark.storage.StoragePool) -> bool {
+    provide { EmbeddingTestRandom(7) } {
+        try {
+            let _ = embedding_init_f32(mut pool, 0, 4)?
+            false
+        } catch {
+            InvalidEmbeddingShape { vocab_size, embed_dim, .. } => vocab_size == 0 && embed_dim == 4
+            bloodspark.layout.RankOverflow { .. } => false
+            std.os.Errno { .. } => false
+            bloodspark.storage.InvalidStorageId { .. } => false
+            bloodspark.storage.DtypeMismatch { .. } => false
+        }
+    }
+}
+
+test "Embedding f64 forward gathers the right rows for 1D, 2D and 3D index shapes" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let layer = embedding_from_weight(w)?
+
+    let out1 = embedding_eval(mut pool, layer, [3], [2, 0, 1])?
+    assert out1.layout.rank == 2
+    assert out1.layout.shape[0] == 3 && out1.layout.shape[1] == 2
+    let s1 = bloodspark.storage.pool_slice_f64(pool, out1.id)?
+    let expect1 = [5.0f64, 6.0, 1.0, 2.0, 3.0, 4.0]
+    let i: u64 = 0
+    while i < 6 {
+        assert embedding_abs_diff_f64(s1[i], expect1[i]) < 1e-12
+        i += 1
+    }
+
+    let out2 = embedding_eval(mut pool, layer, [2, 2], [0, 1, 2, 2])?
+    assert out2.layout.rank == 3
+    assert out2.layout.shape[0] == 2 && out2.layout.shape[1] == 2 && out2.layout.shape[2] == 2
+    let s2 = bloodspark.storage.pool_slice_f64(pool, out2.id)?
+    let expect2 = [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0]
+    let j: u64 = 0
+    while j < 8 {
+        assert embedding_abs_diff_f64(s2[j], expect2[j]) < 1e-12
+        j += 1
+    }
+}
+
+test "Embedding f32 forward gathers the right rows for 1D, 2D and 3D index shapes" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    let w = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let layer = embedding_from_weight(w)?
+
+    let out1 = embedding_eval(mut pool, layer, [3], [2, 0, 1])?
+    let s1 = bloodspark.storage.pool_slice_f32(pool, out1.id)?
+    let expect1 = [5.0f32, 6.0, 1.0, 2.0, 3.0, 4.0]
+    let i: u64 = 0
+    while i < 6 {
+        assert embedding_abs_diff_f32(s1[i], expect1[i]) < 1e-6
+        i += 1
+    }
+
+    let out2 = embedding_eval(mut pool, layer, [2, 2], [0, 1, 2, 2])?
+    assert out2.layout.rank == 3
+    let s2 = bloodspark.storage.pool_slice_f32(pool, out2.id)?
+    let expect2 = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0]
+    let j: u64 = 0
+    while j < 8 {
+        assert embedding_abs_diff_f32(s2[j], expect2[j]) < 1e-6
+        j += 1
+    }
+}
+
+test "Embedding eval reads a transposed (non-contiguous) weight through its strides" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    // Stored row-major as [2, 3] = [1, 2, 3, 4, 5, 6]; viewed as [3, 2] via strides [1, 3].
+    let base = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let view = bloodspark.tensor.Tensor {
+        id: base.id,
+        dtype: .F64,
+        layout: bloodspark.layout.Layout {
+            rank: 2,
+            offset: 0,
+            numel: 6,
+            shape: [3, 2, 0, 0, 0, 0, 0, 0],
+            strides: [1, 3, 0, 0, 0, 0, 0, 0],
+            contiguous: false,
+        },
+    }
+    let layer = embedding_from_weight(view)?
+
+    let out = embedding_eval(mut pool, layer, [2], [2, 0])?
+    let s = bloodspark.storage.pool_slice_f64(pool, out.id)?
+    // Row 2 of the view is [3, 6]; row 0 is [1, 4].
+    assert embedding_abs_diff_f64(s[0], 3.0) < 1e-12
+    assert embedding_abs_diff_f64(s[1], 6.0) < 1e-12
+    assert embedding_abs_diff_f64(s[2], 1.0) < 1e-12
+    assert embedding_abs_diff_f64(s[3], 4.0) < 1e-12
+}
+
+test "Embedding eval with zero indices produces an empty [0, embed_dim] output" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let layer = embedding_from_weight(w)?
+    let out = embedding_eval(mut pool, layer, [0], [])?
+    assert out.layout.numel == 0
+    assert out.layout.shape[0] == 0 && out.layout.shape[1] == 2
+}
+
+test "Embedding eval rejects out-of-range indices and indices/shape mismatches" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    assert embedding_eval_rejects_oob_f64(mut pool)?
+    assert embedding_eval_rejects_mismatch_f64(mut pool)?
+}
+
+test "Embedding init rejects a zero vocab or embedding dimension" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    assert embedding_init_rejects_zero_dim(mut pool)
+}
+
+test "Embedding init draws N(0, 0.02) weights (bounded, nonzero, deterministic per seed)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 4096)
+    let layer = provide { EmbeddingTestRandom(11) } { embedding_init_f64(mut pool, 64, 16)? }
+    let s = bloodspark.storage.pool_slice_f64(pool, layer.weight.id)?
+    let max_abs: f64 = 0.0
+    let nonzero = false
+    let i: u64 = 0
+    while i < 64 * 16 {
+        let a = embedding_abs_diff_f64(s[i], 0.0)
+        if a > max_abs {
+            max_abs = a
+        }
+        if a > 0.0 {
+            nonzero = true
+        }
+        i += 1
+    }
+    // 1024 draws from N(0, 0.02): |x| > 0.1 is a 5-sigma event.
+    assert nonzero
+    assert max_abs < 0.1
+}
+
+test "Embedding VJP sums gradients of duplicate indices and leaves untouched rows at zero" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 256)
+    let tape = bloodspark.autograd.tape_with_capacity(16)
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let wv = bloodspark.autograd.tape_param(mut tape, w)
+    let ev = EmbeddingVars { weight: bloodspark.autograd.var_clone(wv), vocab_size: 3, embed_dim: 2 }
+    let out = embedding_forward(mut pool, mut tape, ev, [4], [1u64, 1, 0, 1])?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, out)?
+    let grads = bloodspark.autograd.tape_backward(mut pool, tape, loss)?
+    let gw = bloodspark.autograd.grad_of(grads, wv)?
+    let s = bloodspark.storage.pool_slice_f64(pool, gw.id)?
+    // Row 0 appears once, row 1 three times, row 2 never.
+    assert embedding_abs_diff_f64(s[0], 1.0) < 1e-12
+    assert embedding_abs_diff_f64(s[1], 1.0) < 1e-12
+    assert embedding_abs_diff_f64(s[2], 3.0) < 1e-12
+    assert embedding_abs_diff_f64(s[3], 3.0) < 1e-12
+    assert embedding_abs_diff_f64(s[4], 0.0) < 1e-12
+    assert embedding_abs_diff_f64(s[5], 0.0) < 1e-12
+}
+
+test "Embedding f64 central finite-difference gradcheck with duplicate indices" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 256, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    let w_data = [0.3f64, -0.2, 0.5, 0.1, -0.4, 0.25]
+    let coeff_data = [0.7f64, -1.1, 0.4, 0.9, -0.6, 1.3, 0.2, -0.8, 1.0, -0.5, 0.35, 0.65]
+    let coeff_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 2], coeff_data)?
+    let indices = [1u64, 1, 0, 2, 1, 0]
+
+    let rep = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [3, 2], w_data, cfg) { mut p, mut t, wv =>
+        let ev = EmbeddingVars { weight: bloodspark.autograd.var_clone(wv), vocab_size: 3, embed_dim: 2 }
+        let out = embedding_forward(mut p, mut t, ev, [2, 3], indices)?
+        let cv = bloodspark.autograd.tape_const(mut t, coeff_t)
+        let weighted = bloodspark.autograd.var_mul(mut p, mut t, out, cv)?
+        bloodspark.autograd.var_sum(mut p, mut t, weighted)?
+    }?
+    assert rep.passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn embedding_step_zero_alloc(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    layer: Embedding,
+    mark: bloodspark.storage.StorageMark,
+) -> f64 fails {
+    InvalidEmbeddingShape,
+    EmbeddingIndexOutOfBounds,
+    EmbeddingIndicesMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.tensor.NonScalarTensor,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let ev = embedding_bind(mut tape, layer)
+    let out = embedding_forward(mut pool, mut tape, ev, [2, 2], [0, 3, 3, 1])?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, out)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let v = bloodspark.tensor.tensor_item_f64(pool, loss.tensor)?
+    bloodspark.storage.pool_reset(mut pool, mark)
+    v
+}
+
+test "Embedding warmed forward and backward run with 0 heap allocations" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 256)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+
+    let w = bloodspark.tensor.tensor_full_f64(mut pool, [4, 8], 0.5)?
+    let layer = embedding_from_weight(w)?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warmup once so the tape, index slab, and grad store reach steady-state capacity.
+    let _ = embedding_step_zero_alloc(mut pool, mut tape, mut grads, layer, mark)?
+
+    let step: u64 = 0
+    while step < 5 {
+        let v = embedding_step_zero_alloc(mut pool, mut tape, mut grads, layer, mark)?
+        // Four gathered rows of 8 values at 0.5 summed: 32 * 0.5.
+        assert embedding_abs_diff_f64(v, 16.0) < 1e-9
+        step += 1
+    }
+}
+
+test "Embedding eval rejects inconsistent struct metadata vs weight shape" {
+    let pool = bloodspark.storage.pool_new()
+    let w = bloodspark.tensor.tensor_zeros_f32(mut pool, [3, 4])?
+
+    let bad_vocab = Embedding { weight: bloodspark.tensor.tensor_clone(w), vocab_size: 9, embed_dim: 4 }
+    let caught_vocab: bool = try {
+        let _ = embedding_eval(mut pool, bad_vocab, [1], [0])?
+        false
+    } catch {
+        InvalidEmbeddingShape { .. } => true
+        EmbeddingIndexOutOfBounds { .. } => false
+        EmbeddingIndicesMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_vocab
+
+    let bad_dim = Embedding { weight: w, vocab_size: 3, embed_dim: 8 }
+    let caught_dim: bool = try {
+        let _ = embedding_eval(mut pool, bad_dim, [1], [0])?
+        false
+    } catch {
+        InvalidEmbeddingShape { .. } => true
+        EmbeddingIndexOutOfBounds { .. } => false
+        EmbeddingIndicesMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_dim
+}

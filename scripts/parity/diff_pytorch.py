@@ -41,7 +41,8 @@ BWD_BASE_OPS: tuple[str, ...] = (
     "sum", "mean", "max", "sum_axis", "mean_axis", "max_axis",
     "relu", "sigmoid", "tanh", "silu", "gelu", "gelu_tanh", "softmax", "log_softmax",
     "matmul",
-    "rmsnorm", "layernorm",
+    "rmsnorm", "layernorm", "embedding",
+    "masked_fill",
 )
 BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
 
@@ -83,6 +84,12 @@ ALL_OPS: tuple[str, ...] = (
     # Normalization (2)
     "rmsnorm",
     "layernorm",
+    # Embedding (1)
+    "embedding",
+    # Triangular / masking (3)
+    "triu",
+    "tril",
+    "masked_fill",
 ) + BWD_OPS
 
 UNARY_OPS = {"neg", "abs", "sqrt", "exp", "log"}
@@ -227,6 +234,12 @@ def fmt_vals(vals: list[float] | None) -> str:
     return ",".join(fmt_float(v) for v in vals)
 
 
+def fmt_index_vals(vals: list[float] | None) -> str:
+    if vals is None or len(vals) == 0:
+        return "EMPTY"
+    return ",".join(str(int(v)) for v in vals)
+
+
 def serialize_case(c: TestCase) -> str:
     assert "|" not in c.id, f"case id contains '|': {c.id}"
     return "|".join(
@@ -237,7 +250,7 @@ def serialize_case(c: TestCase) -> str:
             fmt_shape(c.shape_a),
             fmt_vals(c.vals_a),
             fmt_shape(c.shape_b),
-            fmt_vals(c.vals_b),
+            fmt_index_vals(c.vals_b) if c.op.startswith("embedding") else fmt_vals(c.vals_b),
             c.param,
         ]
     )
@@ -404,6 +417,11 @@ def run_blood_runner(runner_bin: Path, cases_path: Path, out_path: Path) -> dict
 # ---------------------------------------------------------------------------
 # Adversarial test suite generation (all 26 ops x {f32, f64})
 # ---------------------------------------------------------------------------
+
+
+def emb_table(v: int, d: int) -> list[float]:
+    # Exact binary fractions, so the table is identical in f32 and f64.
+    return [0.125 * (((i * 7 + 3) % 13) - 6) for i in range(v * d)]
 
 
 def build_test_suite(
@@ -676,6 +694,17 @@ def build_test_suite(
             add(op, dt, "err_axis_oob_5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
 
         # -------------------------------------------------------------------
+        # 8b. Triangular / masking: triu, tril, masked_fill
+        for op in ("triu", "tril"):
+            add(op, dt, "2x3_k0", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="0")
+            add(op, dt, "2x3_k1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="1")
+            add(op, dt, "2x3_km1", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="-1")
+            add(op, dt, "2x3_k5", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], param="5")
+            add(op, dt, "3x3_k0_negzero", [3, 3], [-1.0, -0.0, 2.0, 0.0, -3.0, 4.0, NAN, INF, -INF], param="0")
+        add("masked_fill", dt, "mixed_mask", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill", dt, "all_false", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
+        add("masked_fill", dt, "nan_fill", [4], [1.0, 2.0, 3.0, 4.0], [4], [0.0, 1.0, 0.0, 1.0], param="NaN")
+        # -------------------------------------------------------------------
         # 9. Matmul
         # -------------------------------------------------------------------
         add(
@@ -818,6 +847,21 @@ def build_test_suite(
         add("layernorm", dt, "err_scalar_0d", [], [1.0], [1], [1.0], param=ln_param("1e-5", [0.0]))
 
     # -------------------------------------------------------------------
+    # Embedding lookup: gather rows of a [V, D] table. Backward scatter-adds
+    # the upstream gradient into the table, so repeated indices must accumulate.
+    # -------------------------------------------------------------------
+    for dt in dtypes:
+        for op in ("embedding", "embedding_bwd"):
+            add(op, dt, "unique_1d", [6, 4], emb_table(6, 4), [3], [2, 0, 5])
+            add(op, dt, "duplicate_1d", [6, 4], emb_table(6, 4), [4], [1, 1, 3, 1])
+            add(op, dt, "batch_2d_unused_rows", [6, 4], emb_table(6, 4), [2, 3], [4, 1, 4, 1, 0, 1])
+            add(op, dt, "indices_3d_2x2x3", [6, 4], emb_table(6, 4), [2, 2, 3], [0, 5, 2, 2, 4, 0, 1, 3, 3, 5, 0, 2])
+            add(op, dt, "single_index", [6, 4], emb_table(6, 4), [1], [3])
+            add(op, dt, "simd_wide_d16", [5, 16], emb_table(5, 16), [4], [4, 0, 2, 4])
+            add(op, dt, "scalar_tail_d19", [5, 19], emb_table(5, 19), [3], [1, 3, 3])
+            add(op, dt, "err_index_oob", [6, 4], emb_table(6, 4), [2], [0, 6])
+
+    # -------------------------------------------------------------------
     # Backward (S2.3.1): smooth interior, kinks, NaN/Inf, broadcasting.
     # -------------------------------------------------------------------
     smooth6 = [-2.0, -0.5, 0.25, 1.5, 2.0, 3.25]
@@ -854,6 +898,8 @@ def build_test_suite(
         add("div_bwd", dt, "zero_denominator", [3], [1.0, -2.0, 3.0], [3], [0.0, 2.0, -0.0])
         add("mul_bwd", dt, "zero_operand", [3], [0.0, -0.0, 2.0], [3], [NAN, 3.0, INF])
 
+        add("masked_fill_bwd", dt, "mixed_mask", [2, 3], smooth6, [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
+        add("masked_fill_bwd", dt, "all_false", [2, 3], smooth6, [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
         add("add_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="2.5")
         add("add_scalar_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges, param="Inf")
         add("mul_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="-3.25")
@@ -969,15 +1015,28 @@ def pytorch_backward_result(out: torch.Tensor, inputs: list[torch.Tensor]) -> Ru
     return res
 
 
+def run_embedding_pytorch(c: TestCase, dt: torch.dtype) -> RunResult:
+    weight = make_torch_tensor(c.shape_a, c.vals_a, dt)
+    indices = torch.tensor([int(v) for v in (c.vals_b or [])], dtype=torch.long).reshape(c.shape_b or [])
+    if c.op.endswith("_bwd"):
+        weight.requires_grad_(True)
+        out = F.embedding(indices, weight)
+        return pytorch_backward_result(out, [weight])
+    out = F.embedding(indices, weight)
+    return RunResult(kind="OK", shape=list(out.shape), vals=[float(x) for x in out.reshape(-1).tolist()])
+
+
 def run_pytorch_case(c: TestCase) -> RunResult:
     dt = torch.float32 if c.dtype == "f32" else torch.float64
     is_bwd = c.op.endswith("_bwd")
     try:
+        if c.op.startswith("embedding"):
+            return run_embedding_pytorch(c, dt)
         a = make_torch_tensor(c.shape_a, c.vals_a, dt)
         b = make_torch_tensor(c.shape_b, c.vals_b, dt) if c.shape_b is not None and c.vals_b is not None else None
         if is_bwd:
             a.requires_grad_(True)
-            if b is not None:
+            if b is not None and c.op != "masked_fill_bwd":
                 b.requires_grad_(True)
 
         op = c.op[:-4] if is_bwd else c.op
@@ -1050,6 +1109,15 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         elif op == "log_softmax":
             axis = int(c.param)
             out = F.log_softmax(a, dim=axis)
+        elif op == "triu":
+            out = torch.triu(a, diagonal=int(c.param))
+        elif op == "tril":
+            out = torch.tril(a, diagonal=int(c.param))
+        elif op == "masked_fill":
+            assert b is not None
+            out = a.masked_fill(b.bool(), parse_float_token(c.param))
+            if is_bwd:
+                return pytorch_backward_result(out, [a])
         elif op == "matmul":
             assert b is not None
             out = torch.matmul(a, b)

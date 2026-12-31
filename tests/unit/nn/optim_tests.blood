@@ -276,6 +276,57 @@ test "@budget(max_heap_allocs: 0) over 20 warmed AdamW steps on [256] f32 + erro
     assert caught_len
 }
 
+test "sgd_add_embedding registers the weight; one step moves only referenced rows" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])?
+    let emb = bloodspark.nn.embedding_from_weight(w)?
+    let sgd = sgd_new(SgdConfig { lr: 0.1, momentum: 0.0, weight_decay: 0.0 })
+    sgd_add_embedding(mut pool, mut sgd, emb)?
+    assert sgd.params.len() == 1
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let ev = bloodspark.nn.embedding_bind(mut tape, emb)
+    let h = bloodspark.nn.embedding_forward(mut pool, mut tape, ev, [2], [0, 2])?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, h)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    assert sgd_step_tape(mut pool, mut sgd, tape, grads)? == 1
+
+    let d = bloodspark.tensor.tensor_data_f64(pool, w)?
+    assert std.f64.abs(d[0] - 0.9) < 1e-12
+    assert std.f64.abs(d[2] - 1.0) < 1e-12
+    assert std.f64.abs(d[4] - 0.9) < 1e-12
+}
+
+test "adamw_add_embedding applies decoupled weight decay to the whole weight" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let w = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0])?
+    let emb = bloodspark.nn.embedding_from_weight(w)?
+    let cfg = AdamWConfig { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.5 }
+    let opt = adamw_new(cfg)
+    adamw_add_embedding(mut pool, mut opt, emb)?
+    assert opt.decay_mask[0]
+
+    // Zero the gradient with a zero-valued multiplier so only decay moves the weight.
+    bloodspark.autograd.tape_reset(mut tape)
+    let ev = bloodspark.nn.embedding_bind(mut tape, emb)
+    let h = bloodspark.nn.embedding_forward(mut pool, mut tape, ev, [2], [0, 2])?
+    let zero = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2], [0.0, 0.0, 0.0, 0.0])?
+    let vz = bloodspark.autograd.tape_const(mut tape, zero)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, h, vz)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    assert adamw_step_tape(mut pool, mut opt, tape, grads)? == 1
+
+    // Unreferenced row 1 is also decayed: 1.0 * (1 - lr * wd) = 0.95.
+    let d = bloodspark.tensor.tensor_data_f64(pool, w)?
+    assert std.f64.abs(d[2] - 0.95) < 1e-12
+    assert std.f64.abs(d[4] - 0.95) < 1e-12
+}
+
 test "Multi-param Sgd (momentum + weight_decay) + checkpoint round-trip + mismatch guards" {
     let pool = bloodspark.storage.pool_new()
     let tape = bloodspark.autograd.tape_new()

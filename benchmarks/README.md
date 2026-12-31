@@ -155,7 +155,8 @@ Source: [`blood/transformer_ops.blood`](./blood/transformer_ops.blood) · [`pyth
 | [`rmsnorm_512x512`](./blood/transformer_ops.blood) | `512x512 f32` | **135.58 µs** | 336.60 µs | 208.93 µs | 209.18 µs | **1.54x** | `<1e-10` |
 | [`gelu_exact_262k`](./blood/transformer_ops.blood) | `512x512 f32` | **182.32 µs** | — | 273.93 µs | 2,579.62 µs | **1.50x** | `5.7e-08` |
 | [`gelu_tanh_262k`](./blood/transformer_ops.blood) | `512x512 f32` | **198.24 µs** | 1,280.04 µs | 909.52 µs | 606.32 µs | **4.59x** | `3.3e-09` |
-| `embedding_b64_t64_d128` | `V=256, 64x64 -> 128 f32` | — | 184.24 µs | 157.07 µs | **54.82 µs** | — | — |
+| [`embedding_b64_t64_d128`](./blood/transformer_ops.blood) | `V=256, 64x64 -> 128 f32` | **134.58 µs** | 184.24 µs | 157.07 µs | 54.82 µs | **1.17x** | `0.0e+00` |
+| [`masked_fill_b8_h4_t64`](./blood/transformer_ops.blood) | `8x4x64x64 f32, [1,1,64,64] mask` | **26.77 µs** | 103.53 µs | 125.86 µs | 226.13 µs | **4.70x** | `<1e-15` |
 | `sdpa_composable_16x4x64x32` | `16x4x64x32 f32` | — | 2,042.61 µs | **1,051.12 µs** | 9,714.62 µs | — | — |
 | `sdpa_fused_pt_16x4x64x32` | `16x4x64x32 f32` | — | — | **1,155.19 µs** | 2,547.33 µs | — | — |
 | `tx_block_fwd_bwd_16x64x128` | `16x64x128 H=4 f32` | — | — | **28,687.83 µs** | 36,080.99 µs | — | — |

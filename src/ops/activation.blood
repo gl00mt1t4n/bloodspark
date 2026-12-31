@@ -968,6 +968,68 @@ pub fn cpu_gelu_tanh_strided_f64(
 }
 
 // ---------------------------------------------------------------------------
+// NaN-propagating max helpers (mirror reduce.blood semantics): a NaN operand
+// wins over any finite value so softmax/log_softmax row max cannot swallow NaN.
+
+priv fn max_nan_f32(a: f32, b: f32) -> f32 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn max_nan_f64(a: f64, b: f64) -> f64 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn simd_max_nan_f32x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let m = std.simd.f32x8.max(a, b)
+    let with_b_nan = std.simd.f32x8.select(b == b, m, b)
+    std.simd.f32x8.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_max_nan_f64x4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    let m = std.simd.f64x4.max(a, b)
+    let with_b_nan = std.simd.f64x4.select(b == b, m, b)
+    std.simd.f64x4.select(a == a, with_b_nan, a)
+}
+
+priv fn simd_reduce_max_nan_f32x8(v: simd<f32, 8>) -> f32 {
+    let lanes: [f32; 8] = [0.0; 8]
+    std.simd.f32x8.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 8 {
+        best = max_nan_f32(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
+priv fn simd_reduce_max_nan_f64x4(v: simd<f64, 4>) -> f64 {
+    let lanes: [f64; 4] = [0.0; 4]
+    std.simd.f64x4.store_slice(v, mut lanes, 0)
+    let best = lanes[0]
+    let k: u64 = 1
+    while k < 4 {
+        best = max_nan_f64(best, lanes[k])
+        k += 1
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
 // CPU Kernels: Numerically Stable Softmax & Log-Softmax
 //   - Innermost contiguous fast-path: 3-pass SIMD (`reduce_max`, `exp`, `mul`/`sub`)
 //   - General strided fallback: arbitrary axis and arbitrary strides
@@ -985,7 +1047,7 @@ pub fn cpu_softmax_inner_f32(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f32x8.reduce_max
+        // Pass 1: NaN-propagating row max with f32x8 lanes
         let row_max: f32 = std.f32.NEG_INFINITY
         let c: u64 = 0
         if cols >= 8 {
@@ -993,16 +1055,13 @@ pub fn cpu_softmax_inner_f32(
             c = 8
             while c + 8 <= cols {
                 let v = std.simd.f32x8.load_slice(slab, row_src + c)
-                vmax = std.simd.f32x8.max(vmax, v)
+                vmax = simd_max_nan_f32x8(vmax, v)
                 c += 8
             }
-            row_max = std.simd.f32x8.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f32x8(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -1056,7 +1115,7 @@ pub fn cpu_softmax_inner_f64(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f64x4.reduce_max
+        // Pass 1: NaN-propagating row max with f64x4 lanes
         let row_max: f64 = std.f64.NEG_INFINITY
         let c: u64 = 0
         if cols >= 4 {
@@ -1064,16 +1123,13 @@ pub fn cpu_softmax_inner_f64(
             c = 4
             while c + 4 <= cols {
                 let v = std.simd.f64x4.load_slice(slab, row_src + c)
-                vmax = std.simd.f64x4.max(vmax, v)
+                vmax = simd_max_nan_f64x4(vmax, v)
                 c += 4
             }
-            row_max = std.simd.f64x4.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f64x4(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -1118,7 +1174,7 @@ pub fn cpu_log_softmax_inner_f32(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f32x8.reduce_max
+        // Pass 1: NaN-propagating row max with f32x8 lanes
         let row_max: f32 = std.f32.NEG_INFINITY
         let c: u64 = 0
         if cols >= 8 {
@@ -1126,16 +1182,13 @@ pub fn cpu_log_softmax_inner_f32(
             c = 8
             while c + 8 <= cols {
                 let v = std.simd.f32x8.load_slice(slab, row_src + c)
-                vmax = std.simd.f32x8.max(vmax, v)
+                vmax = simd_max_nan_f32x8(vmax, v)
                 c += 8
             }
-            row_max = std.simd.f32x8.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f32x8(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -1188,7 +1241,7 @@ pub fn cpu_log_softmax_inner_f64(
         let row_src = src_off + r * cols
         let row_dst = dst_off + r * cols
 
-        // Pass 1: row max with f64x4.reduce_max
+        // Pass 1: NaN-propagating row max with f64x4 lanes
         let row_max: f64 = std.f64.NEG_INFINITY
         let c: u64 = 0
         if cols >= 4 {
@@ -1196,16 +1249,13 @@ pub fn cpu_log_softmax_inner_f64(
             c = 4
             while c + 4 <= cols {
                 let v = std.simd.f64x4.load_slice(slab, row_src + c)
-                vmax = std.simd.f64x4.max(vmax, v)
+                vmax = simd_max_nan_f64x4(vmax, v)
                 c += 4
             }
-            row_max = std.simd.f64x4.reduce_max(vmax)
+            row_max = simd_reduce_max_nan_f64x4(vmax)
         }
         while c < cols {
-            let v = slab[row_src + c]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, slab[row_src + c])
             c += 1
         }
 
@@ -1263,9 +1313,7 @@ pub fn cpu_softmax_strided_f32(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1345,9 +1393,7 @@ pub fn cpu_softmax_strided_f64(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1427,9 +1473,7 @@ pub fn cpu_log_softmax_strided_f32(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f32(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }
@@ -1507,9 +1551,7 @@ pub fn cpu_log_softmax_strided_f64(
         let c: u64 = 0
         while c < axis_len {
             let v = slab[s_pos]
-            if v > row_max {
-                row_max = v
-            }
+            row_max = max_nan_f64(row_max, v)
             s_pos += src_axis_stride
             c += 1
         }

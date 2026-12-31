@@ -27,6 +27,7 @@ pub enum Category {
     Nn,
     Optim,
     Io,
+    Mask,
 }
 
 @derive(Copy)
@@ -163,6 +164,12 @@ pub fn api_manifest() -> Vec<ApiEntry> {
     entries.push(ApiEntry { name: "var_gelu_tanh", category: .AutogradVar, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "var_softmax", category: .AutogradVar, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "var_log_softmax", category: .AutogradVar, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "triu", category: .Mask, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "tril", category: .Mask, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "causal_mask_f32", category: .Mask, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "causal_mask_f64", category: .Mask, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "masked_fill", category: .Mask, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: true })
+    entries.push(ApiEntry { name: "var_masked_fill", category: .AutogradVar, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "var_matmul", category: .AutogradVar, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "var_transpose", category: .AutogradVar, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "var_permute", category: .AutogradVar, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })
@@ -231,6 +238,17 @@ pub fn api_manifest() -> Vec<ApiEntry> {
     entries.push(ApiEntry { name: "checkpoint_add_sgd", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_get_tensor", category: .Io, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_get_meta_u64", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_init_f32", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_init_f64", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_from_weight", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_bind", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_eval", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "embedding_forward", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "sgd_add_embedding", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "adamw_add_embedding", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "checkpoint_add_embedding", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "checkpoint_get_embedding", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+
     entries.push(ApiEntry { name: "checkpoint_get_linear", category: .Io, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_restore_adamw_param", category: .Io, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_restore_adamw_linear", category: .Io, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: false })

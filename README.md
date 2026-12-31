@@ -75,7 +75,7 @@ This is one workload, and BloodSpark is not fastest everywhere — see [`benchma
 
 | | |
 | :--- | :--- |
-| **Works today (`v0.1.2`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints |
+| **Works today (`v0.1.2`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints | <!-- x-release-please-version -->
 | **In progress (`v0.2` Attention & Transformers)** | `RMSNorm` & `LayerNorm` landed on `main`; next: `GELU`, `Embedding`, causal masking, `MultiHeadAttention`, `TransformerBlock`, ViT & Tiny GPT examples, multi-core CPU dispatch, `safetensors` |
 | **Not supported yet** | `Conv2d` / CNN layers, GPU backends, low-precision & integer tensors (`f16`, `bf16`, `int64`, `bool`) |
 

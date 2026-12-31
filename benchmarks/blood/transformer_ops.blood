@@ -48,6 +48,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     bloodspark.nn.InvalidNormEps,
     bloodspark.nn.InvalidNormShape,
     bloodspark.layout.NonContiguousView,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
     std.sys.IoError,
 } {
     let pool = bloodspark.storage.pool_with_capacity(64, 2 * 1024 * 1024, 1024)
@@ -194,4 +198,76 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails {
     }
     let us6 = median_ns(mut samples6).to_f64() / 20000.0
     emit_row("gelu_tanh_262k", "512x512 f32", us6, cs6)?
+
+    // 7. embedding_b64_t64_d128: weight [256, 128], indices [64, 64] (V=256, D=128)
+    let pool7 = bloodspark.storage.pool_with_capacity(64, 4 * 1024 * 1024, 1024)
+    let w7_data = Vec.with_capacity<f32>(256 * 128)
+    let iw: u64 = 0
+    while iw < 256 * 128 {
+        w7_data.push((((iw * 17 + 11) % 1024).to_f32() - 512.0) * 0.001)
+        iw += 1
+    }
+    let idx7_data = Vec.with_capacity<u64>(64 * 64)
+    let ii: u64 = 0
+    while ii < 64 * 64 {
+        idx7_data.push((ii * 37 + 5) % 256)
+        ii += 1
+    }
+    let idx7_shape = Vec.with_capacity<u64>(2)
+    idx7_shape.push(64)
+    idx7_shape.push(64)
+    let w7 = bloodspark.tensor.tensor_from_slice_f32(mut pool7, [256, 128], w7_data.view_of())?
+    let emb7 = bloodspark.embedding_from_weight(w7)?
+    let mark7 = bloodspark.storage.pool_mark(pool7)
+    let y7 = bloodspark.embedding_eval(mut pool7, emb7, idx7_shape.view_of(), idx7_data.view_of())?
+    let cs7 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool7, y7)?)
+    bloodspark.storage.pool_reset(mut pool7, mark7)
+
+    let samples7 = Vec.with_capacity<u64>(11)
+    let s7: u64 = 0
+    while s7 < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.embedding_eval(mut pool7, emb7, idx7_shape.view_of(), idx7_data.view_of())?
+            bloodspark.storage.pool_reset(mut pool7, mark7)
+            inner += 1
+        }
+        samples7.push(std.sys.Clock.now() - t0)
+        s7 += 1
+    }
+    let us7 = median_ns(mut samples7).to_f64() / 20000.0
+    emit_row("embedding_b64_t64_d128", "V=256, 64x64 -> 128 f32", us7, cs7)?
+
+    // 8. masked_fill_b8_h4_t64: scores [8, 4, 64, 64] f32, mask [8, 4, 64, 64] (lower-tri keep)
+    let pool8 = bloodspark.storage.pool_with_capacity(64, 16 * 1024 * 1024, 1024)
+    let n8: u64 = 8 * 4 * 64 * 64
+    let s8_data = Vec.with_capacity<f32>(n8)
+    let is8: u64 = 0
+    while is8 < n8 {
+        s8_data.push((((is8 * 31 + 7) % 1024).to_f32() - 512.0) * 0.001)
+        is8 += 1
+    }
+    let s8 = bloodspark.tensor.tensor_from_slice_f32(mut pool8, [8, 4, 64, 64], s8_data.view_of())?
+    let m8 = bloodspark.causal_mask_f32(mut pool8, 64)?
+    let mark8 = bloodspark.storage.pool_mark(pool8)
+    let y8 = bloodspark.masked_fill(mut pool8, s8, m8, -1.0e9)?
+    let cs8 = checksum_slice(bloodspark.tensor.tensor_data_f32(pool8, y8)?)
+    bloodspark.storage.pool_reset(mut pool8, mark8)
+
+    let samples8 = Vec.with_capacity<u64>(11)
+    let s8i: u64 = 0
+    while s8i < 11 {
+        let t0 = std.sys.Clock.now()
+        let inner: u64 = 0
+        while inner < 20 {
+            let _ = bloodspark.masked_fill(mut pool8, s8, m8, -1.0e9)?
+            bloodspark.storage.pool_reset(mut pool8, mark8)
+            inner += 1
+        }
+        samples8.push(std.sys.Clock.now() - t0)
+        s8i += 1
+    }
+    let us8 = median_ns(mut samples8).to_f64() / 20000.0
+    emit_row("masked_fill_b8_h4_t64", "8x4x64x64 f32, [1,1,64,64] mask", us8, cs8)?
 }

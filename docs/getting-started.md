@@ -12,7 +12,7 @@ This guide covers the core concepts needed to write tensor math and training loo
 Requires [Blood `0.0.23`](https://blood-lang.org) and Clang 16+. Add BloodSpark to your Blood package:
 
 ```sh
-blood pkg add github:gl00mt1t4n/bloodspark@v0.1.2 --caps Fs,Random
+blood pkg add github:gl00mt1t4n/bloodspark@v0.1.2 --caps Fs,Random # x-release-please-version
 ```
 
 - `--caps Fs,Random` grants filesystem and RNG access for `BSPK` checkpoints (`save_checkpoint` / `load_checkpoint`) and random weight initialization (`randn_*`, `linear_init_*`).

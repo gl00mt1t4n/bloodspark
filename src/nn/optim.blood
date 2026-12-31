@@ -811,6 +811,17 @@ pub fn sgd_with_capacity(cfg: SgdConfig, cap: u64) -> Sgd {
     }
 }
 
+pub fn sgd_add_embedding(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    layer: bloodspark.nn.Embedding,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    sgd_add_param(mut pool, mut opt, layer.weight)?
+}
+
 pub fn sgd_add_param(
     mut pool: bloodspark.storage.StoragePool,
     mut opt: Sgd,
@@ -1019,6 +1030,17 @@ pub fn adamw_add_layernorm(
         adamw_add_param_no_decay(mut pool, mut opt, layer.weight)?
         adamw_add_param_no_decay(mut pool, mut opt, layer.bias)?
     }
+}
+
+pub fn adamw_add_embedding(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    layer: bloodspark.nn.Embedding,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    adamw_add_param(mut pool, mut opt, layer.weight)?
 }
 
 pub fn adamw_bind_param_with_state(

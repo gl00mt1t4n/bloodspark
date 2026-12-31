@@ -26,4 +26,4 @@ StoragePool (flat f32/f64 arena slab)
 ```
 
 ## Testing Layout
-Every module's unit and `pkg/verify` property tests live in a sibling `*_tests.blood` file (e.g., `src/ops/matmul_tests.blood`), and cross-module integration/oracle tests live in [`../tests/`](../tests/). Blood places `*_tests.blood` files in its `.Test` batch so downstream `.Git` consumers skip them automatically.
+Every module's unit tests live in [`../tests/unit/`](../tests/unit/) mirroring `src/` (e.g., `tests/unit/ops/matmul_tests.blood`), and cross-module integration/oracle/invariant tests live in [`../tests/`](../tests/). Blood places `*_tests.blood` files in its `.Test` batch so downstream `.Git` consumers skip them automatically.

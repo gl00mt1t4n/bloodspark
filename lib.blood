@@ -1030,6 +1030,75 @@ pub fn var_log_softmax(
     bloodspark.autograd.reduce_act.var_log_softmax(mut pool, mut tape, a, axis)?
 }
 
+pub fn triu(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.mask.InvalidTriangularRank,
+} {
+    bloodspark.ops.mask.tensor_triu(mut pool, x, diagonal)?
+}
+
+pub fn tril(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    diagonal: i64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.mask.InvalidTriangularRank,
+} {
+    bloodspark.ops.mask.tensor_tril(mut pool, x, diagonal)?
+}
+
+pub fn causal_mask_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.ops.mask.causal_mask_f32(mut pool, seq_len)?
+}
+
+pub fn causal_mask_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    seq_len: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+} {
+    bloodspark.ops.mask.causal_mask_f64(mut pool, seq_len)?
+}
+
+pub fn masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.ops.mask.tensor_masked_fill(mut pool, x, mask, value)?
+}
+
+pub fn var_masked_fill(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+    value: f64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    bloodspark.autograd.var_masked_fill(mut pool, mut tape, a, mask, value)?
+}
+
 pub fn var_matmul(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,
@@ -1741,6 +1810,119 @@ pub fn checkpoint_get_linear(
     prefix: str,
 ) -> bloodspark.nn.Linear fails { bloodspark.io.MissingTensor, bloodspark.io.InvalidLinearCheckpoint } {
     bloodspark.io.checkpoint_get_linear(ckpt, prefix)?
+}
+
+// ---------------------------------------------------------------------------
+// Embedding (`bloodspark.nn.Embedding`) & its optimizer/checkpoint helpers
+// ---------------------------------------------------------------------------
+
+pub fn embedding_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab_size: u64,
+    embed_dim: u64,
+) -> bloodspark.nn.Embedding needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.embedding_init_f32(mut pool, vocab_size, embed_dim)?
+}
+
+pub fn embedding_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab_size: u64,
+    embed_dim: u64,
+) -> bloodspark.nn.Embedding needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.embedding_init_f64(mut pool, vocab_size, embed_dim)?
+}
+
+pub fn embedding_from_weight(
+    weight: bloodspark.tensor.Tensor,
+) -> bloodspark.nn.Embedding fails {
+    bloodspark.nn.InvalidEmbeddingShape,
+} {
+    bloodspark.nn.embedding_from_weight(weight)?
+}
+
+pub fn embedding_bind(mut tape: bloodspark.autograd.Tape, layer: bloodspark.nn.Embedding) -> bloodspark.nn.EmbeddingVars {
+    bloodspark.nn.embedding_bind(mut tape, layer)
+}
+
+pub fn embedding_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: bloodspark.nn.Embedding,
+    indices_shape: [u64],
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.embedding_eval(mut pool, layer, indices_shape, indices)?
+}
+
+pub fn embedding_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    ev: bloodspark.nn.EmbeddingVars,
+    indices_shape: [u64],
+    indices: [u64],
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidEmbeddingShape,
+    bloodspark.nn.EmbeddingIndexOutOfBounds,
+    bloodspark.nn.EmbeddingIndicesMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.nn.embedding_forward(mut pool, mut tape, ev, indices_shape, indices)?
+}
+
+pub fn sgd_add_embedding(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.Sgd,
+    layer: bloodspark.nn.Embedding,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.sgd_add_embedding(mut pool, mut opt, layer)?
+}
+
+pub fn adamw_add_embedding(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.Embedding,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_embedding(mut pool, mut opt, layer)?
+}
+
+pub fn checkpoint_add_embedding(mut ckpt: bloodspark.io.Checkpoint, prefix: str, layer: bloodspark.nn.Embedding) {
+    bloodspark.io.checkpoint_add_embedding(mut ckpt, prefix, layer)
+}
+
+pub fn checkpoint_get_embedding(
+    ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.Embedding fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.nn.InvalidEmbeddingShape,
+} {
+    bloodspark.io.checkpoint_get_embedding(ckpt, prefix)?
 }
 
 pub fn checkpoint_restore_adamw_param(

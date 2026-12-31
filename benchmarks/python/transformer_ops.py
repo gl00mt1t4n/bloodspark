@@ -154,6 +154,18 @@ def run_worker(threads: int, include_numpy: bool) -> None:
         np_emb_cs = checksum_flat(np_emb_out)
     record("embedding_b64_t64_d128", "V=256, 64x64 -> 128 f32", pt_emb_us, checksum_flat(pt_emb_out.numpy()), np_emb_us, np_emb_cs)
 
+    # 3b. masked_fill (causal [1, 1, 64, 64] bool mask broadcast over [8, 4, 64, 64] scores)
+    mf_scores_np = make_f32((8, 4, 64, 64))
+    mf_mask_np = np.triu(np.ones((1, 1, 64, 64), dtype=np.bool_), k=1)
+    mf_scores_pt = torch.from_numpy(mf_scores_np.copy())
+    mf_mask_pt = torch.from_numpy(mf_mask_np.copy())
+    pt_mf_us, pt_mf_out = median_us(lambda: mf_scores_pt.masked_fill(mf_mask_pt, -1.0e9))
+    np_mf_us, np_mf_cs = (None, None)
+    if include_numpy:
+        np_mf_us, np_mf_out = median_us(lambda: np.where(mf_mask_np, np.float32(-1.0e9), mf_scores_np))
+        np_mf_cs = checksum_flat(np_mf_out)
+    record("masked_fill_b8_h4_t64", "8x4x64x64 f32, [1,1,64,64] mask", pt_mf_us, checksum_flat(pt_mf_out.numpy()), np_mf_us, np_mf_cs)
+
     # 4. Scaled Dot-Product Attention (composable vs PyTorch fused SDPA)
     q_np = make_f32((16, 4, 64, 32), mul=31, add=3)
     k_np = make_f32((16, 4, 64, 32), mul=17, add=5)
