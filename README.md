@@ -1,5 +1,3 @@
-[![BloodPkg](https://bloodpkg.org/badge/gl00mt1t4n/bloodspark.svg)](https://bloodpkg.org/pkg/gl00mt1t4n/bloodspark/)
-
 <p align="center">
   <img src="./docs/assets/banner.png" alt="BloodSpark — 0 heap allocs / step · AVX2 SIMD · pure Blood" width="100%" />
 </p>
@@ -7,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml"><img src="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.23-9e1b32" alt="Blood 0.0.23" /></a>
+  <a href="https://bloodpkg.org/pkg/gl00mt1t4n/bloodspark/"><img src="https://bloodpkg.org/badge/gl00mt1t4n/bloodspark.svg" alt="BloodPkg" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
