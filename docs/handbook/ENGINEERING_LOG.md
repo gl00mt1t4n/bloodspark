@@ -6,6 +6,13 @@
 
 ## Log
 
+### 2026-12-31 — Arc 3 Gate 2: Pre-Norm TransformerBlock, `clip_grad_norm`, Paired `1T` Bench
+- Added Pre-Norm `TransformerBlock` (`Norm -> Attn -> Add -> Norm -> MLP -> Add`) with `NormKind.LayerNorm` or `NormKind.RmsNorm`, configurable `mlp_hidden_dim`, `has_bias`, `eps`, exact `gelu` MLP, masked and unmasked `forward`/`eval`, and `sgd`/`adamw` + checkpoint helpers. Dropout and SwiGLU deferred.
+- Added `clip_grad_norm` (global L2 over `GradStore`, `f64` accumulation, `eps=1e-6`) plus `adamw_clip_grad_norm` and `sgd_clip_grad_norm`. 16 new root exports take `lib.blood` to `243` `pub fn`s; `api.golden` is at `655`.
+- Live PyTorch differential suite: `922` cases, `0 FAIL`.
+- Paired same-run `1T` (`benchmarks/run_transformer_ops.py`, two runs): BloodSpark wins 6/10 matched ops (`masked_fill` `4.54x`, `gelu_tanh` `3.33x`, `rmsnorm` `1.60x–1.90x`, `gelu_exact` `1.42x`, `layernorm_64x64x128` `1.09x`) and trails on 4/10 (`layernorm_512x512` `0.81x`–`0.99x`, `embedding` `0.80x`–`0.93x`, `sdpa_composable` `0.74x`–`0.96x`, `tx_block_fwd_bwd_16x64x128` `0.60x`–`0.64x`).
+- Open performance gap: `tx_block_fwd_bwd_16x64x128` is `22.26 ms` BloodSpark vs `13.41 ms` PyTorch `1T` (~`8.8 ms` gap). Not a win; tracked as an optimization target. The earlier `1.16x` claim was not reproduced and is withdrawn.
+
 ### 2026-12-31 — Arc 3 Gate 1: Batched GEMM, Composable Attention & `1T` Benchmark
 - `matmul` now runs zero-copy batched `f32` `NT`/`TN`/`TT` GEMM for `out_batch_rank > 0`, removing the scalar transpose copies that 4D attention and 3D `Linear` backward paid on the batched path. `f64` batched inner-contiguous operands are zero-copy; `f64` transposed operands still materialize via `tensor_contiguous`. Contiguous `ND @ 2D` collapses into one 2D GEMM instead of a per-batch loop.
 - Attention masks follow the `causal_mask`/`masked_fill` contract (`!= 0.0` = masked to `-inf`, `0.0` = kept), not PyTorch's additive float or inverted-Boolean `attn_mask`. `MultiHeadAttention` is pure attention with no normalization, matching `torch.nn.MultiheadAttention`; Pre-Norm belongs in `TransformerBlock`.

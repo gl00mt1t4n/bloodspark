@@ -39,6 +39,9 @@ benchmarks/.venv/bin/python benchmarks/neural_shaders/run.py --verify-only
 # Transformer op baselines (BloodSpark 1T vs NumPy 1T, PyTorch 1T, PyTorch 16T)
 (cd benchmarks/blood && BLOOD_CPU=native blood build --opt 3 --lto full bloodspark_bench.transformer_ops.main -o /tmp/bs_transformer_ops && /tmp/bs_transformer_ops)
 benchmarks/.venv/bin/python benchmarks/python/transformer_ops.py
+
+# Paired same-run 1T: BloodSpark vs PyTorch 1T, back-to-back with pinned threads
+python3 benchmarks/run_transformer_ops.py --python benchmarks/.venv/bin/python
 ```
 
 ---
@@ -144,6 +147,31 @@ Bold marks the fastest single-threaded (`1T`) engine in each row. `vs C` and `vs
 ---
 
 ## Transformer Op Benchmarks (`v0.2`)
+
+### Paired Same-Run `1T` (`run_transformer_ops.py`)
+
+Run 1 measured the table below in one window. Run 2 (same command, same machine) kept the same 6 wins and 4 losses; the close ops moved by up to about `0.2x`, so treat ratios near `1.0x` as noise-level. Speedup = PyTorch `1T` / BloodSpark `1T` (`> 1.00x` means BloodSpark is faster). Checksum diff compares the two backends on the benchmark's random inputs.
+
+| Op | Shape | BloodSpark (`1T`) | PyTorch (`1T`) | Speedup | Checksum abs diff |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `masked_fill_b8_h4_t64` | `8x4x64x64 f32, [1,1,64,64] mask` | 14.35 µs | 65.15 µs | **4.54x** | `9.5e-07` |
+| `gelu_tanh_262k` | `512x512 f32` | 131.98 µs | 439.34 µs | **3.33x** | `3.3e-09` |
+| `rmsnorm_64x64x128` | `64x64x128 f32` | 149.40 µs | 283.30 µs | **1.90x** | `8.7e-10` |
+| `rmsnorm_512x512` | `512x512 f32` | 51.73 µs | 82.89 µs | **1.60x** | `0.0e+00` |
+| `gelu_exact_262k` | `512x512 f32` | 105.43 µs | 150.20 µs | **1.42x** | `5.7e-08` |
+| `layernorm_64x64x128` | `64x64x128 f32` | 159.77 µs | 173.75 µs | **1.09x** | `4.3e-08` |
+| `layernorm_512x512` | `512x512 f32` | 64.81 µs | 52.33 µs | 0.81x | `3.7e-08` |
+| `embedding_b64_t64_d128` | `V=256, 64x64 -> 128 f32` | 67.51 µs | 53.96 µs | 0.80x | `0.0e+00` |
+| `sdpa_composable_16x4x64x32` | `16x4x64x32 f32` | 685.66 µs | 508.00 µs | 0.74x | `4.1e-09` |
+| `tx_block_fwd_bwd_16x64x128` | `16x64x128 H=4 f32` | 22,257.69 µs | 13,411.38 µs | **0.60x** | `1.2e-01` |
+
+Run 2 ratios: `tx_block_fwd_bwd` `0.64x`, `sdpa_composable` `0.96x`, `embedding` `0.93x`, `layernorm_512x512` `0.99x`; the other six ops stayed above `1.0x`.
+
+BloodSpark wins 6/10 matched ops in this window and trails PyTorch `1T` on 4/10. The `tx_block` gap (about `8.8 ms`) is a known optimization target, not a shipped win. The `tx_block` checksum `1.2e-01` is expected: this benchmark uses random weights, so it does not compare outputs. Exact-weight parity against PyTorch lives in `scripts/parity/diff_pytorch.py`.
+
+### Day-1 Snapshot (`v0.2` op baselines, NumPy + PyTorch `1T`/`16T`)
+
+Earlier single-process snapshot (`transformer_ops.py`); kept for the NumPy and PyTorch `16T` columns, which the paired runner does not measure. Its `tx_block` PyTorch `1T` figure (`28,687.83 µs`) is from a different run and is not comparable to the paired window above.
 
 Source: [`blood/transformer_ops.blood`](./blood/transformer_ops.blood) · [`python/transformer_ops.py`](./python/transformer_ops.py) (`torch 2.16.0+cpu`, `x86_64` Linux `16` vCPUs, strict IEEE-754, median of `11` samples; `1T` and `16T` run in isolated subprocesses with pinned `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`). Remaining BloodSpark rows are populated as each `v0.2` op lands.
 

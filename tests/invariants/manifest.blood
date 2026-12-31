@@ -276,6 +276,22 @@ pub fn api_manifest() -> Vec<ApiEntry> {
     entries.push(ApiEntry { name: "adamw_add_mha", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_add_mha", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "checkpoint_get_mha", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "clip_grad_norm", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "adamw_clip_grad_norm", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "sgd_clip_grad_norm", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_init_f32", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_init_f64", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_from_parts_ln", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_from_parts_rms", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_bind", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_forward", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_forward_masked", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_eval", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "transformer_block_eval_masked", category: .Nn, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "sgd_add_transformer_block", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "adamw_add_transformer_block", category: .Optim, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "checkpoint_add_transformer_block", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
+    entries.push(ApiEntry { name: "checkpoint_get_transformer_block", category: .Io, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: false })
     entries
 }
 

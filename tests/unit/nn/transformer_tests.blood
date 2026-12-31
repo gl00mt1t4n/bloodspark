@@ -1,0 +1,440 @@
+namespace bloodspark.nn
+
+priv fn tfm_abs_diff_f64(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if d < 0.0 { -d } else { d }
+}
+
+priv fn tfm_input_f64(mut pool: bloodspark.storage.StoragePool) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+}
+
+priv fn tfm_assert_close_f64(
+    pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+    tol: f64,
+) fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.layout.NonContiguousView,
+} {
+    let da = bloodspark.tensor.tensor_data_f64(pool, a)?
+    let db = bloodspark.tensor.tensor_data_f64(pool, b)?
+    let k: u64 = 0
+    while k < 24 {
+        assert tfm_abs_diff_f64(da[k], db[k]) <= tol
+        k += 1
+    }
+}
+
+test "pre-norm block: eval matches forward exactly for LayerNorm and RmsNorm, with and without bias (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let tape = bloodspark.autograd.tape_with_capacity(256)
+    let xt = tfm_input_f64(mut pool)?
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 3)?
+
+    let kinds: [NormKind] = [NormKind.LayerNorm, NormKind.RmsNorm]
+    let biases: [bool] = [true, false]
+    let ki: u64 = 0
+    while ki < 2 {
+        let bi: u64 = 0
+        while bi < 2 {
+            let block = provide { bloodspark.rng.SeededRandom(7) } {
+                transformer_block_init_f64(mut pool, 4, 2, 8, kinds[ki], biases[bi], 1e-5)?
+            }
+            let vars = transformer_block_bind(mut tape, block)
+            let xv = bloodspark.autograd.tape_param(mut tape, xt)
+            let y = transformer_block_forward_masked(mut pool, mut tape, vars, xv, mask)?
+            let ye = transformer_block_eval_masked(mut pool, block, xt, mask)?
+            tfm_assert_close_f64(pool, y.tensor, ye, 1e-12)?
+            bi += 1
+        }
+        ki += 1
+    }
+}
+
+test "pre-norm block: unmasked forward and eval agree and mlp_hidden_dim is honored" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let tape = bloodspark.autograd.tape_with_capacity(256)
+    let xt = tfm_input_f64(mut pool)?
+
+    let block = provide { bloodspark.rng.SeededRandom(11) } {
+        transformer_block_init_f64(mut pool, 4, 2, 16, NormKind.RmsNorm, true, 1e-6)?
+    }
+    assert block.mlp_hidden_dim == 16
+    assert block.mlp_fc1.out_features == 16
+    assert block.mlp_fc2.in_features == 16
+
+    let vars = transformer_block_bind(mut tape, block)
+    let xv = bloodspark.autograd.tape_param(mut tape, xt)
+    let y = transformer_block_forward(mut pool, mut tape, vars, xv)?
+    let ye = transformer_block_eval(mut pool, block, xt)?
+    tfm_assert_close_f64(pool, y.tensor, ye, 1e-12)?
+}
+
+test "pre-norm block: invalid config is rejected" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let rejected_heads = try {
+        let _b = provide { bloodspark.rng.SeededRandom(1) } {
+            transformer_block_init_f64(mut pool, 5, 2, 8, NormKind.LayerNorm, true, 1e-5)?
+        }
+        false
+    } catch {
+        InvalidTransformerConfig { .. } => true,
+        _ => fail InvalidTransformerConfig { embed_dim: 5, num_heads: 2, mlp_hidden_dim: 8 },
+    }
+    assert rejected_heads
+    let rejected_eps = try {
+        let _b = provide { bloodspark.rng.SeededRandom(1) } {
+            transformer_block_init_f64(mut pool, 4, 2, 8, NormKind.LayerNorm, true, 0.0)?
+        }
+        false
+    } catch {
+        InvalidTransformerConfig { .. } => true,
+        _ => fail InvalidTransformerConfig { embed_dim: 4, num_heads: 2, mlp_hidden_dim: 8 },
+    }
+    assert rejected_eps
+}
+
+test "pre-norm block: checkpoint round-trip reproduces eval for both norm kinds" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+    let xt = tfm_input_f64(mut pool)?
+
+    let kinds: [NormKind] = [NormKind.LayerNorm, NormKind.RmsNorm]
+    let ki: u64 = 0
+    while ki < 2 {
+        provide { std.sys.MemFs } {
+            let block = provide { bloodspark.rng.SeededRandom(5) } {
+                transformer_block_init_f64(mut pool, 4, 2, 8, kinds[ki], true, 1e-5)?
+            }
+            let ye = transformer_block_eval(mut pool, block, xt)?
+
+            let ckpt = bloodspark.io.checkpoint_new()
+            bloodspark.io.checkpoint_add_transformer_block(mut ckpt, "blk", block)
+            bloodspark.io.save_checkpoint(pool, "/blk.bspk", ckpt)?
+
+            let pool2 = bloodspark.storage.pool_with_capacity(512, 16384, 16384)
+            let loaded = bloodspark.io.load_checkpoint(mut pool2, "/blk.bspk")?
+            let back = bloodspark.io.checkpoint_get_transformer_block(loaded, "blk")?
+            assert back.norm_kind == kinds[ki]
+            assert back.eps == 1e-5
+            let xt2 = tfm_input_f64(mut pool2)?
+            let yb = transformer_block_eval(mut pool2, back, xt2)?
+            let da = bloodspark.tensor.tensor_data_f64(pool, ye)?
+            let db = bloodspark.tensor.tensor_data_f64(pool2, yb)?
+            let k: u64 = 0
+            while k < 24 {
+                assert da[k] == db[k]
+                k += 1
+            }
+        }
+        ki += 1
+    }
+}
+
+priv fn tfm_copy_f64(d: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+priv fn tfm_bump(base: [f64], idx: u64, delta: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(base.len())
+    let j: u64 = 0
+    while j < base.len() {
+        out.push(if j == idx { base[j] + delta } else { base[j] })
+        j += 1
+    }
+    out
+}
+
+priv fn tfm_replace_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    n: BlockNorm,
+    w: [f64],
+) -> BlockNorm fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    InvalidNormDim,
+    InvalidNormEps,
+    InvalidNormShape,
+} {
+    let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], w)?
+    match n {
+        BlockNorm.Layer(l) => BlockNorm.Layer(layernorm_from_params(wt, l.bias.clone(), l.eps)?),
+        BlockNorm.Rms(r) => BlockNorm.Rms(rmsnorm_from_weight(wt, r.eps)?),
+    }
+}
+
+// Rebuilds the block with one replaced weight: 1 = norm1.weight, 2 = attn.q_proj.weight,
+// 3 = mlp_fc1.weight, 4 = mlp_fc2.weight. Other fields are cloned from `block`.
+priv fn tfm_with_weight(
+    mut pool: bloodspark.storage.StoragePool,
+    block: TransformerBlock,
+    which: u64,
+    w: [f64],
+) -> TransformerBlock fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    InvalidNormDim,
+    InvalidNormEps,
+    InvalidNormShape,
+    InvalidFeatureDim,
+    InvalidLinearShape,
+} {
+    let norm1 = if which == 1 { tfm_replace_norm(mut pool, block.norm1.clone(), w)? } else { block.norm1.clone() }
+    let q = if which == 2 {
+        let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 4], w)?
+        linear_from_tensors(wt, block.attn.q_proj.bias.clone())?
+    } else {
+        block.attn.q_proj.clone()
+    }
+    let attn = MultiHeadAttention {
+        q_proj: q,
+        k_proj: block.attn.k_proj.clone(),
+        v_proj: block.attn.v_proj.clone(),
+        o_proj: block.attn.o_proj.clone(),
+        embed_dim: block.attn.embed_dim,
+        num_heads: block.attn.num_heads,
+    }
+    let fc1 = if which == 3 {
+        let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 8], w)?
+        linear_from_tensors(wt, block.mlp_fc1.bias.clone())?
+    } else {
+        block.mlp_fc1.clone()
+    }
+    let fc2 = if which == 4 {
+        let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [8, 4], w)?
+        linear_from_tensors(wt, block.mlp_fc2.bias.clone())?
+    } else {
+        block.mlp_fc2.clone()
+    }
+    TransformerBlock {
+        norm_kind: block.norm_kind,
+        norm1: norm1,
+        norm2: block.norm2.clone(),
+        attn: attn,
+        mlp_fc1: fc1,
+        mlp_fc2: fc2,
+        embed_dim: block.embed_dim,
+        num_heads: block.num_heads,
+        mlp_hidden_dim: block.mlp_hidden_dim,
+        has_bias: block.has_bias,
+        eps: block.eps,
+    }
+}
+
+priv fn tfm_loss_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    block: TransformerBlock,
+    x: [f64],
+    which: u64,
+    w: [f64],
+) -> f64 fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    InvalidNormDim,
+    InvalidNormEps,
+    InvalidNormShape,
+    InvalidFeatureDim,
+    InvalidLinearShape,
+} {
+    let mark = bloodspark.storage.pool_mark(pool)
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], x)?
+    let b2 = if w.len() == 0 { block } else { tfm_with_weight(mut pool, block, which, w)? }
+    let ye = transformer_block_eval(mut pool, b2, xt)?
+    let d = bloodspark.tensor.tensor_data_f64(pool, ye)?
+    let s: f64 = 0.0
+    let i: u64 = 0
+    while i < d.len() {
+        s += d[i]
+        i += 1
+    }
+    bloodspark.storage.pool_reset(mut pool, mark)
+    s
+}
+
+// Central finite differences of the loss w.r.t. every entry of one target.
+// which == 0 perturbs x; otherwise perturbs the weight selected by tfm_with_weight.
+priv fn tfm_fd_check(
+    mut pool: bloodspark.storage.StoragePool,
+    block: TransformerBlock,
+    x: [f64],
+    which: u64,
+    base: [f64],
+    grad: [f64],
+) fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.tensor.DataLengthMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    InvalidNormDim,
+    InvalidNormEps,
+    InvalidNormShape,
+    InvalidFeatureDim,
+    InvalidLinearShape,
+} {
+    let eps: f64 = 1e-6
+    let no_w: [f64] = []
+    let i: u64 = 0
+    while i < base.len() {
+        let xp = if which == 0 { tfm_bump(x, i, eps) } else { tfm_copy_f64(x) }
+        let xm = if which == 0 { tfm_bump(x, i, -eps) } else { tfm_copy_f64(x) }
+        let wp = if which == 0 { tfm_copy_f64(base) } else { tfm_bump(base, i, eps) }
+        let wm = if which == 0 { tfm_copy_f64(base) } else { tfm_bump(base, i, -eps) }
+        let lp = if which == 0 { tfm_loss_f64(mut pool, block.clone(), xp.view_of(), 0, no_w)? } else { tfm_loss_f64(mut pool, block.clone(), x, which, wp.view_of())? }
+        let lm = if which == 0 { tfm_loss_f64(mut pool, block.clone(), xm.view_of(), 0, no_w)? } else { tfm_loss_f64(mut pool, block.clone(), x, which, wm.view_of())? }
+        let fd = (lp - lm) / (2.0 * eps)
+        assert tfm_abs_diff_f64(fd, grad[i]) < 1e-5
+        i += 1
+    }
+}
+
+test "pre-norm block: f64 gradcheck of x, norm1 weight, q_proj, mlp_fc1, mlp_fc2 (LayerNorm and RmsNorm)" {
+    let pool = bloodspark.storage.pool_with_capacity(1024, 65536, 65536)
+    let xs: [f64] = [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ]
+    let kinds: [NormKind] = [NormKind.LayerNorm, NormKind.RmsNorm]
+    let ki: u64 = 0
+    while ki < 2 {
+        let block = provide { bloodspark.rng.SeededRandom(21) } {
+            transformer_block_init_f64(mut pool, 4, 2, 8, kinds[ki], true, 1e-5)?
+        }
+        let tape = bloodspark.autograd.tape_with_capacity(256)
+        let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], xs)?
+        let xv = bloodspark.autograd.tape_param(mut tape, xt)
+        let vars = transformer_block_bind(mut tape, block.clone())
+        let y = transformer_block_forward(mut pool, mut tape, vars.clone(), xv)?
+        let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+        let store = bloodspark.autograd.tape_backward(mut pool, tape, loss)?
+
+        let g_x = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, xv)?)?)
+        let n1w = match vars.norm1 {
+            BlockNormVars.Layer(l) => l.w,
+            BlockNormVars.Rms(r) => r.w,
+        }
+        let g_n1 = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, n1w)?)?)
+        let g_q = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.attn.q.w)?)?)
+        let g_f1 = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.mlp_fc1.w)?)?)
+        let g_f2 = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, bloodspark.autograd.grad_of(store, vars.mlp_fc2.w)?)?)
+
+        let n1_base = match block.norm1 {
+            BlockNorm.Layer(l) => tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, l.weight)?),
+            BlockNorm.Rms(r) => tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, r.weight)?),
+        }
+        let q_base = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, block.attn.q_proj.weight)?)
+        let f1_base = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, block.mlp_fc1.weight)?)
+        let f2_base = tfm_copy_f64(bloodspark.tensor.tensor_data_f64(pool, block.mlp_fc2.weight)?)
+
+        tfm_fd_check(mut pool, block.clone(), xs, 0, xs, g_x.view_of())?
+        tfm_fd_check(mut pool, block.clone(), xs, 1, n1_base.view_of(), g_n1.view_of())?
+        tfm_fd_check(mut pool, block.clone(), xs, 2, q_base.view_of(), g_q.view_of())?
+        tfm_fd_check(mut pool, block.clone(), xs, 3, f1_base.view_of(), g_f1.view_of())?
+        tfm_fd_check(mut pool, block.clone(), xs, 4, f2_base.view_of(), g_f2.view_of())?
+        ki += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tfm_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    mark: bloodspark.storage.StorageMark,
+    block: TransformerBlock,
+    xt: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.optim.ParamGradMismatch,
+    bloodspark.optim.InvalidMaxNorm,
+    InvalidNormShape,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let xv = bloodspark.autograd.tape_const(mut tape, xt)
+    let vars = transformer_block_bind(mut tape, block)
+    let y = transformer_block_forward_masked(mut pool, mut tape, vars, xv, mask)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let _norm = bloodspark.optim.adamw_clip_grad_norm(mut pool, tape, grads, opt, 1.0)?
+    let stepped = bloodspark.optim.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    assert stepped == 16
+    bloodspark.storage.pool_reset(mut pool, mark)
+}
+
+test "pre-norm block: forward+backward+adamw_clip_grad_norm+adamw_step is allocation-free in steady state (f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 32768, 32768)
+    let tape = bloodspark.autograd.tape_with_capacity(256)
+    let grads = bloodspark.autograd.grad_store_with_capacity(128)
+    let block = provide { bloodspark.rng.SeededRandom(31) } {
+        transformer_block_init_f64(mut pool, 4, 2, 8, NormKind.LayerNorm, true, 1e-5)?
+    }
+    let xt = tfm_input_f64(mut pool)?
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 3)?
+    let opt = bloodspark.optim.adamw_with_capacity(bloodspark.optim.adamw_default(0.01), 32)
+    bloodspark.optim.adamw_add_transformer_block(mut pool, mut opt, block.clone())?
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    // Warm once (initializes optimizer state), then run steady-state steps.
+    tfm_train_step(mut pool, mut tape, mut grads, mut opt, mark, block.clone(), xt, mask)?
+    let s: u64 = 0
+    while s < 5 {
+        tfm_train_step(mut pool, mut tape, mut grads, mut opt, mark, block.clone(), xt, mask)?
+        s += 1
+    }
+}
+
+test "pre-norm block: unknown norm_kind in checkpoint fails with InvalidTransformerParts" {
+    let ckpt = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_meta_u64(mut ckpt, "blk.norm_kind", 99)
+    bloodspark.io.checkpoint_add_meta_u64(mut ckpt, "blk.eps_bits", 0)
+    let rejected = try {
+        let _b = bloodspark.io.checkpoint_get_transformer_block(ckpt, "blk")?
+        false
+    } catch {
+        bloodspark.nn.InvalidTransformerParts { .. } => true,
+        _ => fail bloodspark.nn.InvalidTransformerParts {},
+    }
+    assert rejected
+}

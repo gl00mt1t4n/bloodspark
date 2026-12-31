@@ -1123,6 +1123,240 @@ pub fn adamw_step_tape(
     stepped
 }
 
+// ---------------------------------------------------------------------------
+// Global L2 gradient clipping (torch.nn.utils.clip_grad_norm_ semantics)
+//
+// Grads live in `GradStore`, indexed by tape node, so param -> grad lookup goes
+// through `tape` (as in `sgd_step_tape`). Norms accumulate in f64 for both dtypes.
+// Scaling writes into the grad's own storage, so strided grads are scaled in place.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidMaxNorm {
+    pub max_norm: f64
+}
+
+// Row-major logical element index `lin` -> slab-relative offset (includes layout.offset).
+priv fn strided_elem_offset(layout: bloodspark.layout.Layout, lin: u64) -> u64 {
+    let rem = lin
+    let off = layout.offset
+    let d: u64 = layout.rank
+    while d > 0 {
+        d -= 1
+        off += (rem % layout.shape[d]) * layout.strides[d]
+        rem = rem / layout.shape[d]
+    }
+    off
+}
+
+priv fn grad_sum_sq_f32(
+    pool: bloodspark.storage.StoragePool,
+    g: bloodspark.tensor.Tensor,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let span = bloodspark.storage.pool_resolve_f32(pool, g.id)?
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    if g.layout.contiguous {
+        let base = span.base + g.layout.offset
+        while i < g.layout.numel {
+            let v = pool.f32_slab[base + i].to_f64()
+            acc += v * v
+            i += 1
+        }
+    } else {
+        while i < g.layout.numel {
+            let v = pool.f32_slab[span.base + strided_elem_offset(g.layout, i)].to_f64()
+            acc += v * v
+            i += 1
+        }
+    }
+    acc
+}
+
+priv fn grad_sum_sq_f64(
+    pool: bloodspark.storage.StoragePool,
+    g: bloodspark.tensor.Tensor,
+) -> f64 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let span = bloodspark.storage.pool_resolve_f64(pool, g.id)?
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    if g.layout.contiguous {
+        let base = span.base + g.layout.offset
+        while i < g.layout.numel {
+            let v = pool.f64_slab[base + i]
+            acc += v * v
+            i += 1
+        }
+    } else {
+        while i < g.layout.numel {
+            let v = pool.f64_slab[span.base + strided_elem_offset(g.layout, i)]
+            acc += v * v
+            i += 1
+        }
+    }
+    acc
+}
+
+priv fn grad_scale_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    g: bloodspark.tensor.Tensor,
+    coef: f32,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let span = bloodspark.storage.pool_resolve_f32(pool, g.id)?
+    let i: u64 = 0
+    if g.layout.contiguous {
+        let base = span.base + g.layout.offset
+        while i < g.layout.numel {
+            pool.f32_slab[base + i] = pool.f32_slab[base + i] * coef
+            i += 1
+        }
+    } else {
+        while i < g.layout.numel {
+            let k = span.base + strided_elem_offset(g.layout, i)
+            pool.f32_slab[k] = pool.f32_slab[k] * coef
+            i += 1
+        }
+    }
+}
+
+priv fn grad_scale_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    g: bloodspark.tensor.Tensor,
+    coef: f64,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let span = bloodspark.storage.pool_resolve_f64(pool, g.id)?
+    let i: u64 = 0
+    if g.layout.contiguous {
+        let base = span.base + g.layout.offset
+        while i < g.layout.numel {
+            pool.f64_slab[base + i] = pool.f64_slab[base + i] * coef
+            i += 1
+        }
+    } else {
+        while i < g.layout.numel {
+            let k = span.base + strided_elem_offset(g.layout, i)
+            pool.f64_slab[k] = pool.f64_slab[k] * coef
+            i += 1
+        }
+    }
+}
+
+// GradStore slot of `p` on `tape`, if it was bound and received a gradient.
+priv fn leaf_grad_node(
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    p: bloodspark.tensor.Tensor,
+) -> Option<u64> {
+    if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(node_id) {
+        if node_id < grads.len && grads.present[node_id] {
+            return .Some(node_id)
+        }
+    }
+    .None
+}
+
+// Global L2 clip over the grads of `params` (params without a grad are skipped).
+// Returns the pre-clip norm. When `max_norm / (norm + 1e-6) < 1`, every grad is
+// multiplied by that factor (exact torch.nn.utils.clip_grad_norm_ formula).
+@budget(max_heap_allocs: 0)
+pub fn clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    params: [bloodspark.tensor.Tensor],
+    max_norm: f64,
+) -> f64 fails {
+    InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    // `!(x >= 0.0)` rejects negatives and NaN.
+    if !(max_norm >= 0.0) {
+        fail InvalidMaxNorm { max_norm }
+    }
+
+    let sum_sq: f64 = 0.0
+    let count = params.len()
+    let i: u64 = 0
+    while i < count {
+        if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_clone(params[i])) is .Some(node_id) {
+            let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+            let part = match g.dtype {
+                .F32 => grad_sum_sq_f32(pool, g)?,
+                .F64 => grad_sum_sq_f64(pool, g)?,
+            }
+            sum_sq += part
+        }
+        i += 1
+    }
+
+    let total_norm = std.f64.sqrt(sum_sq)
+    let clip_coef = max_norm / (total_norm + 1.0e-6)
+    // `!(coef >= 1.0)` also matches NaN, as torch's clamp(max=1.0) propagates NaN.
+    if !(clip_coef >= 1.0) {
+        let j: u64 = 0
+        while j < count {
+            if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_clone(params[j])) is .Some(node_id) {
+                let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+                match g.dtype {
+                    .F32 => {
+                        grad_scale_f32(mut pool, g, clip_coef.to_f32())?
+                    },
+                    .F64 => {
+                        grad_scale_f64(mut pool, g, clip_coef)?
+                    },
+                }
+            }
+            j += 1
+        }
+    }
+    total_norm
+}
+
+@budget(max_heap_allocs: 0)
+pub fn adamw_clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    opt: AdamW,
+    max_norm: f64,
+) -> f64 fails {
+    InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let total_norm = clip_grad_norm(mut pool, tape, grads, opt.params, max_norm)?
+    total_norm
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sgd_clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    opt: Sgd,
+    max_norm: f64,
+) -> f64 fails {
+    InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let total_norm = clip_grad_norm(mut pool, tape, grads, opt.params, max_norm)?
+    total_norm
+}
+
 // Registers all four projection layers of a MultiHeadAttention block.
 pub fn sgd_add_mha(
     mut pool: bloodspark.storage.StoragePool,
@@ -1151,4 +1385,48 @@ pub fn adamw_add_mha(
     adamw_add_linear(mut pool, mut opt, mha.k_proj)?
     adamw_add_linear(mut pool, mut opt, mha.v_proj)?
     adamw_add_linear(mut pool, mut opt, mha.o_proj)?
+}
+
+// Registers every parameter of a TransformerBlock with SGD.
+pub fn sgd_add_transformer_block(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    block: bloodspark.nn.TransformerBlock,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    match block.norm1 {
+        bloodspark.nn.BlockNorm.Layer(l) => { sgd_add_layernorm(mut pool, mut opt, l)? },
+        bloodspark.nn.BlockNorm.Rms(r) => { sgd_add_rmsnorm(mut pool, mut opt, r)? },
+    }
+    match block.norm2 {
+        bloodspark.nn.BlockNorm.Layer(l) => { sgd_add_layernorm(mut pool, mut opt, l)? },
+        bloodspark.nn.BlockNorm.Rms(r) => { sgd_add_rmsnorm(mut pool, mut opt, r)? },
+    }
+    sgd_add_mha(mut pool, mut opt, block.attn)?
+    sgd_add_linear(mut pool, mut opt, block.mlp_fc1)?
+    sgd_add_linear(mut pool, mut opt, block.mlp_fc2)?
+}
+
+// Registers every parameter of a TransformerBlock with AdamW. Norm weights get no decay.
+pub fn adamw_add_transformer_block(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    block: bloodspark.nn.TransformerBlock,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    match block.norm1 {
+        bloodspark.nn.BlockNorm.Layer(l) => { adamw_add_layernorm(mut pool, mut opt, l)? },
+        bloodspark.nn.BlockNorm.Rms(r) => { adamw_add_rmsnorm(mut pool, mut opt, r)? },
+    }
+    match block.norm2 {
+        bloodspark.nn.BlockNorm.Layer(l) => { adamw_add_layernorm(mut pool, mut opt, l)? },
+        bloodspark.nn.BlockNorm.Rms(r) => { adamw_add_rmsnorm(mut pool, mut opt, r)? },
+    }
+    adamw_add_mha(mut pool, mut opt, block.attn)?
+    adamw_add_linear(mut pool, mut opt, block.mlp_fc1)?
+    adamw_add_linear(mut pool, mut opt, block.mlp_fc2)?
 }

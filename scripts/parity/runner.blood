@@ -671,6 +671,8 @@ priv fn run_case(
     bloodspark.nn.EmbeddingIndexOutOfBounds,
     bloodspark.nn.EmbeddingIndicesMismatch,
     bloodspark.ops.mask.InvalidTriangularRank,
+    bloodspark.optim.InvalidMaxNorm,
+    bloodspark.nn.InvalidTransformerParts,
 } {
     let case_id = fields[0]
     let op = fields[1]
@@ -694,6 +696,27 @@ priv fn run_case(
     let bwd = std.text.split(op, "_bwd")
     if bwd.len() == 2 && bwd[1] == "" {
         return run_bwd_case(mut pool, case_id, bwd[0], is_f64, a, shape_b, vals_b, param)?
+    }
+    if op == "clip_grad_norm" {
+        // a = grad for p1 [N], b = grad for p2 [M]; param = max_norm.
+        // loss = sum(p1 * a) + sum(p2 * b) so d loss / d p_i equals the given grad.
+        let max_norm = std.num.parse_f64(param)?
+        let tape = bloodspark.tape_new()
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let zp1 = bloodspark.zeros_like(mut pool, a)
+        let zp2 = bloodspark.zeros_like(mut pool, b)
+        let p1 = bloodspark.tape_param(mut tape, zp1)
+        let p2 = bloodspark.tape_param(mut tape, zp2)
+        let c1 = bloodspark.tape_const(mut tape, a)
+        let c2 = bloodspark.tape_const(mut tape, b)
+        let m1 = bloodspark.var_mul(mut pool, mut tape, p1, c1)?
+        let s1 = bloodspark.var_sum(mut pool, mut tape, m1)?
+        let m2 = bloodspark.var_mul(mut pool, mut tape, p2, c2)?
+        let s2 = bloodspark.var_sum(mut pool, mut tape, m2)?
+        let loss = bloodspark.var_add(mut pool, mut tape, s1, s2)?
+        let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+        let _norm = bloodspark.clip_grad_norm(mut pool, tape, grads, [zp1, zp2], max_norm)?
+        return format_tensor_result(mut pool, case_id, bloodspark.grad_of(grads, p1)?, is_f64)?
     }
 
     // --- Unary (5) ---
@@ -868,6 +891,72 @@ priv fn run_case(
         let y = bloodspark.matmul(mut pool, a, bt)?
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
+    if op == "transformer_block_ln" || op == "transformer_block_rms" {
+        // b is packed [6, D, D] = (Wq, Wk, Wv, Wo, fc1, fc2); norms are unit-weight, zero-bias (LN) .
+        // mlp_hidden_dim = D so fc1 and fc2 are both [D, D].
+        let w = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let wd = tensor_dims(w)
+        let d = wd[1]
+        let p = std.text.split(param, ",")
+        if p.len() != 2 {
+            fail ProtocolError { msg: "expected heads,causal" }
+        }
+        let num_heads = std.num.parse_u64(p[0])?
+        let causal = if p[1] == "1" {
+            true
+        } else if p[1] == "0" {
+            false
+        } else {
+            fail ProtocolError { msg: "causal must be 0 or 1" }
+        }
+        let wq = bloodspark.view(bloodspark.slice(w, 0, 0, 1, 1)?, [d, d])?
+        let wk = bloodspark.view(bloodspark.slice(w, 0, 1, 1, 1)?, [d, d])?
+        let wv = bloodspark.view(bloodspark.slice(w, 0, 2, 1, 1)?, [d, d])?
+        let wo = bloodspark.view(bloodspark.slice(w, 0, 3, 1, 1)?, [d, d])?
+        let w1 = bloodspark.view(bloodspark.slice(w, 0, 4, 1, 1)?, [d, d])?
+        let w2 = bloodspark.view(bloodspark.slice(w, 0, 5, 1, 1)?, [d, d])?
+        let t_len = tensor_dims(a)[1]
+        let eps: f64 = 0.00001
+        let ln_w = bloodspark.ones_like(mut pool, bloodspark.view(bloodspark.slice(wq, 0, 0, 1, 1)?, [d])?)
+        let ln_b = bloodspark.zeros_like(mut pool, bloodspark.view(bloodspark.slice(wq, 0, 0, 1, 1)?, [d])?)
+        let attn = bloodspark.mha_from_linears(
+            bloodspark.linear_from_weight(wq)?,
+            bloodspark.linear_from_weight(wk)?,
+            bloodspark.linear_from_weight(wv)?,
+            bloodspark.linear_from_weight(wo)?,
+            num_heads,
+        )?
+        let fc1 = bloodspark.linear_from_weight(w1)?
+        let fc2 = bloodspark.linear_from_weight(w2)?
+        let block = if op == "transformer_block_ln" {
+            bloodspark.transformer_block_from_parts_ln(
+                bloodspark.layernorm_from_params(ln_w, ln_b, eps)?,
+                bloodspark.layernorm_from_params(ln_w, ln_b, eps)?,
+                attn,
+                fc1,
+                fc2,
+            )?
+        } else {
+            bloodspark.transformer_block_from_parts_rms(
+                bloodspark.rmsnorm_from_weight(ln_w, eps)?,
+                bloodspark.rmsnorm_from_weight(ln_w, eps)?,
+                attn,
+                fc1,
+                fc2,
+            )?
+        }
+        let y = if causal {
+            let mask = if is_f64 {
+                bloodspark.causal_mask_f64(mut pool, t_len)?
+            } else {
+                bloodspark.causal_mask_f32(mut pool, t_len)?
+            }
+            bloodspark.transformer_block_eval_masked(mut pool, block, a, mask)?
+        } else {
+            bloodspark.transformer_block_eval(mut pool, block, a)?
+        }
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
     if op == "mha" || op == "mha_causal" {
         // b is packed [4, D, D] = (Wq, Wk, Wv, Wo); slice axis 0, reshape each to [D, D].
         let w = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
@@ -988,6 +1077,8 @@ priv fn run_case_safe(mut pool: bloodspark.storage.StoragePool, line: str) -> st
         bloodspark.nn.EmbeddingIndexOutOfBounds { .. } => "${case_id}|ERR|EmbeddingIndexOutOfBounds"
         bloodspark.nn.EmbeddingIndicesMismatch { .. } => "${case_id}|ERR|EmbeddingIndicesMismatch"
         bloodspark.ops.mask.InvalidTriangularRank { .. } => "${case_id}|ERR|InvalidTriangularRank"
+        bloodspark.optim.InvalidMaxNorm { .. } => "${case_id}|ERR|InvalidMaxNorm"
+        bloodspark.nn.InvalidTransformerParts { .. } => "${case_id}|ERR|InvalidTransformerParts"
         ProtocolError { .. } => "${case_id}|ERR|ProtocolError"
     }
 }
