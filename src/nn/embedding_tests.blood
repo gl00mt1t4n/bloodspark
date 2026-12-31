@@ -288,3 +288,36 @@ test "Embedding warmed forward and backward run with 0 heap allocations" {
         step += 1
     }
 }
+
+test "Embedding eval rejects inconsistent struct metadata vs weight shape" {
+    let pool = bloodspark.storage.pool_new()
+    let w = bloodspark.tensor.tensor_zeros_f32(mut pool, [3, 4])?
+
+    let bad_vocab = Embedding { weight: bloodspark.tensor.tensor_clone(w), vocab_size: 9, embed_dim: 4 }
+    let caught_vocab: bool = try {
+        let _ = embedding_eval(mut pool, bad_vocab, [1], [0])?
+        false
+    } catch {
+        InvalidEmbeddingShape { .. } => true
+        EmbeddingIndexOutOfBounds { .. } => false
+        EmbeddingIndicesMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_vocab
+
+    let bad_dim = Embedding { weight: w, vocab_size: 3, embed_dim: 8 }
+    let caught_dim: bool = try {
+        let _ = embedding_eval(mut pool, bad_dim, [1], [0])?
+        false
+    } catch {
+        InvalidEmbeddingShape { .. } => true
+        EmbeddingIndexOutOfBounds { .. } => false
+        EmbeddingIndicesMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_dim
+}

@@ -362,7 +362,12 @@ pub fn embedding_eval(
     bloodspark.storage.DtypeMismatch,
 } {
     let d = layer.embed_dim
-    if layer.weight.layout.rank != 2 {
+    if layer.weight.layout.rank != 2
+        || layer.vocab_size == 0
+        || d == 0
+        || layer.vocab_size != layer.weight.layout.shape[0]
+        || d != layer.weight.layout.shape[1]
+    {
         fail InvalidEmbeddingShape { vocab_size: layer.vocab_size, embed_dim: d, rank: layer.weight.layout.rank }
     }
     let rank_out = indices_shape.len() + 1
