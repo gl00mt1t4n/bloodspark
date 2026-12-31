@@ -565,6 +565,180 @@ test "cpu_tanh_contig_f32 covers the 16-wide, 8-wide, and scalar parts and write
     }
 }
 
+test "softmax and log_softmax propagate NaN from SIMD lane 0, middle lane, and scalar tail (f32 cols=10, 16)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // Rows 0..2 each hold one NaN (lane 0, middle lane, scalar tail or last lane); row 3 is finite.
+    let x10 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 10],
+        [
+            std.f32.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+            0.0, 1.0, 2.0, 3.0, std.f32.NAN, 5.0, 6.0, 7.0, 8.0, 9.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, std.f32.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
+        ],
+    )?
+    let sm10 = tensor_softmax(mut pool, x10, 1)?
+    let lsm10 = tensor_log_softmax(mut pool, x10, 1)?
+    let s10 = bloodspark.tensor.tensor_data_f32(pool, sm10)?
+    let l10 = bloodspark.tensor.tensor_data_f32(pool, lsm10)?
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 10 {
+            if r < 3 {
+                assert s10[r * 10 + c] != s10[r * 10 + c]
+                assert l10[r * 10 + c] != l10[r * 10 + c]
+            } else {
+                assert s10[r * 10 + c] - s10[r * 10 + c] == 0.0
+                assert l10[r * 10 + c] - l10[r * 10 + c] == 0.0
+            }
+            c += 1
+        }
+        r += 1
+    }
+
+    let x16 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 16],
+        [
+            std.f32.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, std.f32.NAN, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, std.f32.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        ],
+    )?
+    let sm16 = tensor_softmax(mut pool, x16, 1)?
+    let lsm16 = tensor_log_softmax(mut pool, x16, 1)?
+    let s16 = bloodspark.tensor.tensor_data_f32(pool, sm16)?
+    let l16 = bloodspark.tensor.tensor_data_f32(pool, lsm16)?
+    let r16: u64 = 0
+    while r16 < 4 {
+        let c: u64 = 0
+        while c < 16 {
+            if r16 < 3 {
+                assert s16[r16 * 16 + c] != s16[r16 * 16 + c]
+                assert l16[r16 * 16 + c] != l16[r16 * 16 + c]
+            } else {
+                assert s16[r16 * 16 + c] - s16[r16 * 16 + c] == 0.0
+                assert l16[r16 * 16 + c] - l16[r16 * 16 + c] == 0.0
+            }
+            c += 1
+        }
+        r16 += 1
+    }
+}
+
+test "softmax and log_softmax propagate NaN from SIMD lane 0, middle lane, and scalar tail (f64 cols=6, 8)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    let x6 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 6],
+        [
+            std.f64.NAN, 1.0, 2.0, 3.0, 4.0, 5.0,
+            0.0, 1.0, std.f64.NAN, 3.0, 4.0, 5.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, std.f64.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0,
+        ],
+    )?
+    let sm6 = tensor_softmax(mut pool, x6, 1)?
+    let lsm6 = tensor_log_softmax(mut pool, x6, 1)?
+    let s6 = bloodspark.tensor.tensor_data_f64(pool, sm6)?
+    let l6 = bloodspark.tensor.tensor_data_f64(pool, lsm6)?
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 6 {
+            if r < 3 {
+                assert s6[r * 6 + c] != s6[r * 6 + c]
+                assert l6[r * 6 + c] != l6[r * 6 + c]
+            } else {
+                assert s6[r * 6 + c] - s6[r * 6 + c] == 0.0
+                assert l6[r * 6 + c] - l6[r * 6 + c] == 0.0
+            }
+            c += 1
+        }
+        r += 1
+    }
+
+    let x8 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 8],
+        [
+            std.f64.NAN, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+            0.0, 1.0, std.f64.NAN, 3.0, 4.0, 5.0, 6.0, 7.0,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f64.NAN,
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+        ],
+    )?
+    let sm8 = tensor_softmax(mut pool, x8, 1)?
+    let lsm8 = tensor_log_softmax(mut pool, x8, 1)?
+    let s8 = bloodspark.tensor.tensor_data_f64(pool, sm8)?
+    let l8 = bloodspark.tensor.tensor_data_f64(pool, lsm8)?
+    let r8: u64 = 0
+    while r8 < 4 {
+        let c: u64 = 0
+        while c < 8 {
+            if r8 < 3 {
+                assert s8[r8 * 8 + c] != s8[r8 * 8 + c]
+                assert l8[r8 * 8 + c] != l8[r8 * 8 + c]
+            } else {
+                assert s8[r8 * 8 + c] - s8[r8 * 8 + c] == 0.0
+                assert l8[r8 * 8 + c] - l8[r8 * 8 + c] == 0.0
+            }
+            c += 1
+        }
+        r8 += 1
+    }
+}
+
+test "softmax and log_softmax axis=0 strided propagate NaN down only the poisoned column (f32, f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512, 512)
+
+    // [4, 3]: NaN at (row 2, col 1). Axis-0 reduction poisons column 1 only.
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(
+        mut pool,
+        [4, 3],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f32.NAN, 8.0, 9.0, 10.0, 11.0],
+    )?
+    let sm32 = tensor_softmax(mut pool, x32, 0)?
+    let lsm32 = tensor_log_softmax(mut pool, x32, 0)?
+    let s32 = bloodspark.tensor.tensor_data_f32(pool, sm32)?
+    let l32 = bloodspark.tensor.tensor_data_f32(pool, lsm32)?
+    let r: u64 = 0
+    while r < 4 {
+        assert s32[r * 3 + 1] != s32[r * 3 + 1]
+        assert l32[r * 3 + 1] != l32[r * 3 + 1]
+        assert s32[r * 3] - s32[r * 3] == 0.0
+        assert s32[r * 3 + 2] - s32[r * 3 + 2] == 0.0
+        assert l32[r * 3] - l32[r * 3] == 0.0
+        assert l32[r * 3 + 2] - l32[r * 3 + 2] == 0.0
+        r += 1
+    }
+
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(
+        mut pool,
+        [4, 3],
+        [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f64.NAN, 8.0, 9.0, 10.0, 11.0],
+    )?
+    let sm64 = tensor_softmax(mut pool, x64, 0)?
+    let lsm64 = tensor_log_softmax(mut pool, x64, 0)?
+    let s64 = bloodspark.tensor.tensor_data_f64(pool, sm64)?
+    let l64 = bloodspark.tensor.tensor_data_f64(pool, lsm64)?
+    let q: u64 = 0
+    while q < 4 {
+        assert s64[q * 3 + 1] != s64[q * 3 + 1]
+        assert l64[q * 3 + 1] != l64[q * 3 + 1]
+        assert s64[q * 3] - s64[q * 3] == 0.0
+        assert s64[q * 3 + 2] - s64[q * 3 + 2] == 0.0
+        assert l64[q * 3] - l64[q * 3] == 0.0
+        assert l64[q * 3 + 2] - l64[q * 3 + 2] == 0.0
+        q += 1
+    }
+}
+
 test "erf_f64 matches reference across regions and edge inputs" {
     assert approx_f64(erf_f64(0.3), 0.3286267594591274, 1e-15)
     assert approx_f64(erf_f64(0.5), 0.5204998778130465, 1e-15)

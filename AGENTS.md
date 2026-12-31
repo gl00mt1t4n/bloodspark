@@ -25,12 +25,12 @@ Instructions for coding agents working in **BloodSpark**.
 - `src/autograd/` — reverse-mode `Tape`, `GradStore`, VJPs, and `f64` finite-difference `gradcheck`
 - `src/nn/` — `Linear`, losses (`mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_indices`), `Sgd` & `AdamW`
 - `src/io/` — atomic SHA-256 `BSPK` v1 binary checkpoints
-- `tests/` (`api/`, `integration/`, `invariants/`, `language/`, `parity/`) & `src/**/*_tests.blood` — unit, PyTorch/NumPy parity, `pkg/verify` property, and integration tests
+- `tests/` (`unit/`, `api/`, `integration/`, `invariants/`, `language/`, `parity/`) — module unit tests (`tests/unit/<subsys>/*_tests.blood`), PyTorch/NumPy parity, `pkg/verify` property, and integration tests
 
 ## Hard Invariants
 
 1. **Zero-allocation hot paths:** Forward ops, backward passes, and optimizer steps must remain `@budget(max_heap_allocs: 0)` on a warmed `StoragePool`, `Tape`, and `GradStore` using `pool_mark` / `pool_reset`. Zero-copy views (`transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`) must never copy storage.
-2. **External `.Git` consumer rule:** Downstream packages consume BloodSpark via `.Git` (`caps: [.Fs, .Random]`). Blood skips `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test library files (`dbg_in_external`). **Never** put `test` blocks using `verify` or `std.dbg` inside `lib.blood` or non-`*_tests.blood` files under `src/`; place all tests in sibling `*_tests.blood` files or `tests/`.
+2. **External `.Git` consumer rule:** Downstream packages consume BloodSpark via `.Git` (`caps: [.Fs, .Random]`). Blood skips `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test library files (`dbg_in_external`). **Never** put `test` blocks using `verify` or `std.dbg` inside `lib.blood` or `src/`; place all tests under `tests/` (`tests/unit/<subsys>/*_tests.blood` for module unit tests).
 3. **Explicit capabilities & typed errors:** Pure tensor math and autograd must take **no** host capabilities (`std.sys.Fs`, `std.sys.Stdio`, `std.sys.Random`). Propagate typed failure structs (`fails { ... }`) with zero silent catch-all arms (`lint[silent_catch]`; `blood lint` must report `0` findings).
 4. **Numerical parity:** New or modified kernels must match PyTorch/NumPy (`<= 1e-5` for `f32`, `<= 1e-12` for `f64`) and pass `f64` central finite-difference gradient checks (`src/autograd/gradcheck.blood`).
 5. **Public API manifest:** Every `pub fn` exported in `lib.blood` must be registered in `tests/invariants/manifest.blood` and called through `bloodspark.*` in `tests/` (enforced automatically by `blood test`).

@@ -9,10 +9,10 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 | If you change... | You MUST also update / run... |
 | :--- | :--- |
 | A `pub fn` in `lib.blood` | `tests/invariants/manifest.blood`, its referenced test file in `tests/`, `tests/invariants/api.golden` (`--update`), `docs/COVERAGE.md` (verified by `scripts/check_coverage.py`), and `var_<name>` if `diff: true` |
-| A `pub fn` in `src/**/*.blood` | `tests/invariants/api.golden` (`--update`) — or make it `priv fn` if internal-only; sibling `*_tests.blood` |
+| A `pub fn` in `src/**/*.blood` | `tests/invariants/api.golden` (`--update`) — or make it `priv fn` if internal-only; `tests/unit/<subsys>/*_tests.blood` |
 | A math op / kernel in `src/ops/` | SIMD + strided paths, IEEE-754 `NaN` tests, `scripts/parity/diff_pytorch.py` (+ `runner.blood`), `f64` `gradcheck`, `tests/invariants/` op laws, `1T` benchmarks |
-| Autograd, `nn`, or `io` (`src/{autograd,nn,io}/`) | Sibling `*_tests.blood`, `@budget(max_heap_allocs: 0)` check, `BSPK` round-trip tests (if `io`), `examples/` smoke check |
-| Test files (`tests/` or `src/**/*_tests.blood`) | `tests/invariants/manifest.blood` (`test_file` paths if moved/renamed), `src/README.md` or `README.md` if directory layout changes |
+| Autograd, `nn`, or `io` (`src/{autograd,nn,io}/`) | `tests/unit/<subsys>/*_tests.blood`, `@budget(max_heap_allocs: 0)` check, `BSPK` round-trip tests (if `io`), `examples/` smoke check |
+| Test files (`tests/`) | `tests/invariants/manifest.blood` (`test_file` paths if moved/renamed), `src/README.md` or `README.md` if directory layout changes |
 | Scripts, benchmarks, or docs | Relevant index (`docs/handbook/README.md`, `benchmarks/README.md`, `docs/adr/README.md`, `workspace.blood` if new Blood package) |
 | Blood toolchain version | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `benchmarks/README.md`, `docs/handbook/ARCHITECTURE.md`, `docs/handbook/GOVERNANCE.md` (verified by `scripts/check_toolchain_sync.py`) |
 | Architecture / core invariant | New ADR in `docs/adr/NNNN-slug.md` + `docs/adr/README.md` + `docs/handbook/README.md` / `ARCHITECTURE.md` |
