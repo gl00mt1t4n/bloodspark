@@ -6,6 +6,18 @@
 
 ## Log
 
+### 2026-12-31 — Collapse Contiguous 3D Linear Backward `dW` to One GEMM (`vjp_matmul_b`)
+- `vjp_matmul_b` (`src/autograd/matmul_view.blood`) gains case 4a for Linear backward `dW = X^T @ dout` with `a` rank >= 3 contiguous, `b` rank 2, and `dout` contiguous (`X [B, M, K]`, `W [K, N]`, `dout [B, M, N]`). The new `flatten_2d_view` helper turns `a` into a zero-copy `[B*M, K]` view and `dout` into `[B*M, N]`, keeping `StorageId` and `offset`. One `tensor_matmul(a2d^T, dout2d)` then yields `[K, N]`.
+- Removed: the `B` batched GEMMs, the `[B, K, N]` temporary, and the `sum_to_shape` reduction over the batch axis. Any other case (non-contiguous, dtype or shape mismatch, `m_total == 0`) falls through to the previous path unchanged.
+- Tests: `tests/unit/autograd/matmul_view_tests.blood` adds `vjp_matmul_b collapses contiguous 3D @ 2D into one zero-copy GEMM (f64 & f32)` and `var_matmul backward through 3D x @ 2D w matches explicit reference (f64 & f32)`.
+- Verified: `./scripts/verify_release.sh` (full, no `--fast`) exits `0` with `ALL RELEASE CHECKS PASSED`; 7/7 checks; `api.golden` `663` pub fns; `blood test --release` `267/267` passed (HEAD baseline `265/265`); `blood lint` `0` findings; regression example converged and replayed bit-exact; external consumer smoke `1/1`. Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL` (same as the prior entry); `matmul` `26/26`, `matmul_nt` `4/4`, `matmul_bwd` `6/6`.
+- Paired bench `benchmarks/run_transformer_ops.py` (PyTorch `2.16.0+cpu`, 1T, same session, 3 alternating rounds each; base = HEAD `f94ff66` in an ovnfs checkout). Blood 1T µs, per round:
+  - `tx_block_fwd_bwd_16x64x128`: base `19,073.39 / 20,471.68 / 22,715.54` (mean `20,753.54`); after `18,762.69 / 19,714.72 / 19,958.86` (mean `19,478.76`), `-6.1%` mean.
+  - `sdpa_composable_16x4x64x32` (control, no changed code path): base `632.30 / 705.78 / 763.29` (mean `700.46`); after `636.09 / 665.75 / 682.73` (mean `661.52`), `-5.6%` mean.
+  - Verdict: the wall-clock delta is within session noise, since the control op moved by a similar amount. Not a demonstrated wall-clock win.
+- Callgrind (worker-measured by MiniMaxU322TxBlock; not re-run in this ship): `vjp_matmul_b` Ir `-27.6%`, total bench Ir `-5.6%`.
+- `tx_block` checksum abs diff vs PyTorch varies run to run on both base and after (`2.5e-2` to `2.0e-1`, same code); the cause was not investigated. Numerical parity is covered by the `diff_pytorch` rows above.
+
 ### 2026-12-31 — Zero-Copy NT/TN f64 GEMM Fast Path
 - `cpu_gemm_f64` (`src/ops/matmul.blood`) now delegates to `cpu_gemm_f64_ex(a_trans, b_trans)`. Transposed-contiguous `A` (stored `[K, M]`) is read directly by the 4x8 AVX2 micro-kernel. Transposed-contiguous `B` (stored `[N, K]`) is packed one 8-column panel at a time into a 4 KB stack `packed_b` (64 kc x 8 columns). For transposed `B`, the 4x4 SIMD tail is skipped and columns fall to the scalar tail.
 - `matmul_nd_ge2` `f64` branches skip `tensor_contiguous` for transposed-contiguous operands, so `NT`/`TN`/`TT` calls no longer materialize a full-matrix transpose copy.

@@ -223,6 +223,36 @@ priv fn squeeze_view_unchecked(
     }
 }
 
+// Infallible zero-copy helper flattening a contiguous tensor into a rank-2
+// `[rows, cols]` row-major view that keeps the source `StorageId` and `offset`
+// (precondition: `t.layout.contiguous && rows * cols == t.layout.numel`).
+priv fn flatten_2d_view(
+    t: bloodspark.tensor.Tensor,
+    rows: u64,
+    cols: u64,
+) -> bloodspark.tensor.Tensor {
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    shape[0] = rows
+    shape[1] = cols
+    strides[0] = cols
+    strides[1] = 1
+    let numel = rows * cols
+    let contiguous = bloodspark.layout.compute_contiguous(2, numel, shape, strides)
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: 2,
+            offset: t.layout.offset,
+            numel,
+            shape,
+            strides,
+            contiguous,
+        },
+    }
+}
+
 pub fn vjp_matmul_a(
     mut pool: bloodspark.storage.StoragePool,
     a: bloodspark.tensor.Tensor,
@@ -324,6 +354,35 @@ pub fn vjp_matmul_b(
         let dout_row = unsqueeze_view_unchecked(dout, dout.layout.rank - 1)
         let raw = bloodspark.ops.matmul.tensor_matmul(mut pool, a_col, dout_row)?
         return bloodspark.autograd.sum_to_shape(mut pool, raw, b.layout)?
+    }
+    // 4a. Contiguous N-D (`rank >= 3`) @ 2D collapse fast-path — Linear backward
+    //     `dW = X^T @ dout` with `X [B, M, K]` contiguous, `W [K, N]`, `dout [B, M, N]`:
+    //     flattens `a` to `[m_total, K]` and `dout` to `[m_total, N]` as zero-copy rank-2
+    //     views, then runs ONE GEMM `a2d^T @ dout2d -> [K, N]`.
+    //     This drops the `B` separate batched GEMMs, the `B*K*N` temporary slab, and the
+    //     `sum_to_shape` reduction over the batch axis: the contraction axis becomes the
+    //     full `m_total = B*M` row set inside a single blocked GEMM.
+    if a.layout.rank >= 3
+        && b.layout.rank == 2
+        && a.layout.contiguous
+        && dout.layout.contiguous
+        && dout.layout.rank >= 2
+        && a.dtype == b.dtype
+        && a.dtype == dout.dtype {
+        let k = a.layout.shape[a.layout.rank - 1]
+        if k > 0 && b.layout.shape[0] == k {
+            let m_total = a.layout.numel / k
+            let n = b.layout.shape[1]
+            if m_total > 0
+                && n > 0
+                && dout.layout.numel == m_total * n
+                && dout.layout.shape[dout.layout.rank - 1] == n {
+                let a2d = flatten_2d_view(a, m_total, k)
+                let dout2d = flatten_2d_view(dout, m_total, n)
+                let a2d_t = bloodspark.tensor.tensor_transpose(a2d, 0, 1)?
+                return bloodspark.ops.matmul.tensor_matmul(mut pool, a2d_t, dout2d)?
+            }
+        }
     }
     // 4. [..., M, K] @ [..., K, N] -> [..., M, N]
     let a_t = bloodspark.tensor.tensor_transpose(a, a.layout.rank - 2, a.layout.rank - 1)?
