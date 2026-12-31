@@ -216,6 +216,22 @@ test "Bit-exact IEEE-754 specials, 0-D scalar, empty tensor & non-contiguous vie
     assert pool2.f32_slab[smt.base + 5] == 6.0
 }
 
+test "Embedding checkpoint round-trip restores the weight bit-exactly" {
+    let pool = bloodspark.storage.pool_new()
+    let emb = provide { bloodspark.rng.SeededRandom(11) } {
+        bloodspark.nn.embedding_init_f64(mut pool, 3, 2)?
+    }
+    let ckpt = checkpoint_new()
+    checkpoint_add_embedding(mut ckpt, "emb", emb)
+    let raw = encode_checkpoint(pool, ckpt)?
+    let dec = decode_checkpoint(mut pool, raw)?
+    let restored = checkpoint_get_embedding(dec, "emb")?
+    let a = bloodspark.tensor.tensor_data_f64(pool, emb.weight)?
+    let b = bloodspark.tensor.tensor_data_f64(pool, restored.weight)?
+    assert a[0] == b[0]
+    assert a[5] == b[5]
+}
+
 test "Corruption detection (SHA-256, magic, version, truncation, trailing, dupes) + Arena rollback" {
     let pool1 = bloodspark.storage.pool_new()
     let t = bloodspark.tensor.tensor_from_slice_f32(mut pool1, [4], [1.0, 2.0, 3.0, 4.0])?

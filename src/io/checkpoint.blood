@@ -191,6 +191,25 @@ pub fn checkpoint_add_sgd_state(
     ckpt.meta_u64.push(NamedMetaU64 { key: "$prefix.has_stepped", value: stepped })
 }
 
+pub fn checkpoint_add_embedding(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    layer: bloodspark.nn.Embedding,
+) {
+    ckpt.tensors.push(NamedTensor { name: "$prefix.weight", tensor: bloodspark.tensor.tensor_clone(layer.weight) })
+}
+
+pub fn checkpoint_get_embedding(
+    ckpt: Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.Embedding fails {
+    MissingTensor,
+    bloodspark.nn.InvalidEmbeddingShape,
+} {
+    let weight = checkpoint_get_tensor(ckpt, "$prefix.weight")?
+    bloodspark.nn.embedding_from_weight(weight)?
+}
+
 pub fn checkpoint_get_tensor(
     ckpt: Checkpoint,
     name: str,

@@ -1,0 +1,475 @@
+namespace bloodspark.nn
+
+// ---------------------------------------------------------------------------
+// Neural Network Layers — Embedding (f32 + f64)
+//
+// Blood-native design choices:
+//   - Weight layout is `[vocab_size, embed_dim]`; a lookup of `indices` with
+//     shape `S` produces an output of shape `S ++ [embed_dim]`.
+//   - Init draws `N(0, 0.02)` (GPT-2 style) directly into the weight slab via
+//     `tensor_randn_f32` / `tensor_randn_f64` and scales it in place, so no
+//     extra temporary tensor is allocated.
+//   - Contiguous weights take an AVX2 row-gather path (eval) and row-scatter-add
+//     path (VJP); strided weights (e.g. transposed views) fall back to scalar
+//     reads through the layout strides without materializing a copy.
+//   - Indices are recorded on the tape in `Tape.idx_slab` so the backward pass
+//     needs no heap allocation once the tape is warmed.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidEmbeddingShape {
+    pub vocab_size: u64
+    pub embed_dim: u64
+    pub rank: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EmbeddingIndexOutOfBounds {
+    pub index: u64
+    pub vocab_size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EmbeddingIndicesMismatch {
+    pub expected: u64
+    pub actual: u64
+}
+
+pub struct Embedding {
+    pub weight: bloodspark.tensor.Tensor
+    pub vocab_size: u64
+    pub embed_dim: u64
+}
+
+@derive(Eq, Show)
+pub struct EmbeddingVars {
+    pub weight: bloodspark.autograd.Var
+    pub vocab_size: u64
+    pub embed_dim: u64
+}
+
+// ---------------------------------------------------------------------------
+// Row kernels (contiguous `d`-element rows inside one slab)
+// ---------------------------------------------------------------------------
+
+priv fn embedding_copy_row_f32(mut slab: [f32], src: u64, dst: u64, n: u64) {
+    let j: u64 = 0
+    while j + 32 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src + j)
+        let v1 = std.simd.f32x8.load_slice(slab, src + j + 8)
+        let v2 = std.simd.f32x8.load_slice(slab, src + j + 16)
+        let v3 = std.simd.f32x8.load_slice(slab, src + j + 24)
+        std.simd.f32x8.store_slice(v0, mut slab, dst + j)
+        std.simd.f32x8.store_slice(v1, mut slab, dst + j + 8)
+        std.simd.f32x8.store_slice(v2, mut slab, dst + j + 16)
+        std.simd.f32x8.store_slice(v3, mut slab, dst + j + 24)
+        j += 32
+    }
+    while j + 8 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src + j)
+        std.simd.f32x8.store_slice(v0, mut slab, dst + j)
+        j += 8
+    }
+    while j < n {
+        slab[dst + j] = slab[src + j]
+        j += 1
+    }
+}
+
+priv fn embedding_copy_row_f64(mut slab: [f64], src: u64, dst: u64, n: u64) {
+    let j: u64 = 0
+    while j + 8 <= n {
+        let v0 = std.simd.f64x4.load_slice(slab, src + j)
+        let v1 = std.simd.f64x4.load_slice(slab, src + j + 4)
+        std.simd.f64x4.store_slice(v0, mut slab, dst + j)
+        std.simd.f64x4.store_slice(v1, mut slab, dst + j + 4)
+        j += 8
+    }
+    while j + 4 <= n {
+        let v0 = std.simd.f64x4.load_slice(slab, src + j)
+        std.simd.f64x4.store_slice(v0, mut slab, dst + j)
+        j += 4
+    }
+    while j < n {
+        slab[dst + j] = slab[src + j]
+        j += 1
+    }
+}
+
+// dst[j] += src[j] for `n` elements; `dst` and `src` never overlap.
+priv fn embedding_add_row_f32(mut slab: [f32], src: u64, dst: u64, n: u64) {
+    let j: u64 = 0
+    while j + 16 <= n {
+        let a0 = std.simd.f32x8.load_slice(slab, dst + j)
+        let a1 = std.simd.f32x8.load_slice(slab, dst + j + 8)
+        let s0 = std.simd.f32x8.load_slice(slab, src + j)
+        let s1 = std.simd.f32x8.load_slice(slab, src + j + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a0, s0), mut slab, dst + j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a1, s1), mut slab, dst + j + 8)
+        j += 16
+    }
+    while j + 8 <= n {
+        let a0 = std.simd.f32x8.load_slice(slab, dst + j)
+        let s0 = std.simd.f32x8.load_slice(slab, src + j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a0, s0), mut slab, dst + j)
+        j += 8
+    }
+    while j < n {
+        slab[dst + j] = slab[dst + j] + slab[src + j]
+        j += 1
+    }
+}
+
+priv fn embedding_add_row_f64(mut slab: [f64], src: u64, dst: u64, n: u64) {
+    let j: u64 = 0
+    while j + 8 <= n {
+        let a0 = std.simd.f64x4.load_slice(slab, dst + j)
+        let a1 = std.simd.f64x4.load_slice(slab, dst + j + 4)
+        let s0 = std.simd.f64x4.load_slice(slab, src + j)
+        let s1 = std.simd.f64x4.load_slice(slab, src + j + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(a0, s0), mut slab, dst + j)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(a1, s1), mut slab, dst + j + 4)
+        j += 8
+    }
+    while j + 4 <= n {
+        let a0 = std.simd.f64x4.load_slice(slab, dst + j)
+        let s0 = std.simd.f64x4.load_slice(slab, src + j)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(a0, s0), mut slab, dst + j)
+        j += 4
+    }
+    while j < n {
+        slab[dst + j] = slab[dst + j] + slab[src + j]
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gather (forward) and scatter-add (VJP) drivers per dtype
+// ---------------------------------------------------------------------------
+
+priv fn embedding_gather_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    weight: bloodspark.tensor.Tensor,
+    layout: bloodspark.layout.Layout,
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let w = bloodspark.storage.pool_resolve_f32(pool, weight.id)?
+    let d = weight.layout.shape[1]
+    let dst = bloodspark.storage.pool_alloc_f32(mut pool, layout.numel)
+    let wb = w.base + weight.layout.offset
+    let p: u64 = 0
+    if weight.layout.contiguous {
+        while p < indices.len() {
+            embedding_copy_row_f32(mut pool.f32_slab, wb + indices[p] * d, dst.base + p * d, d)
+            p += 1
+        }
+    } else {
+        let s0 = weight.layout.strides[0]
+        let s1 = weight.layout.strides[1]
+        while p < indices.len() {
+            let src = wb + indices[p] * s0
+            let j: u64 = 0
+            while j < d {
+                pool.f32_slab[dst.base + p * d + j] = pool.f32_slab[src + j * s1]
+                j += 1
+            }
+            p += 1
+        }
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: bloodspark.layout.layout_clone(layout) }
+}
+
+priv fn embedding_gather_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    weight: bloodspark.tensor.Tensor,
+    layout: bloodspark.layout.Layout,
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let w = bloodspark.storage.pool_resolve_f64(pool, weight.id)?
+    let d = weight.layout.shape[1]
+    let dst = bloodspark.storage.pool_alloc_f64(mut pool, layout.numel)
+    let wb = w.base + weight.layout.offset
+    let p: u64 = 0
+    if weight.layout.contiguous {
+        while p < indices.len() {
+            embedding_copy_row_f64(mut pool.f64_slab, wb + indices[p] * d, dst.base + p * d, d)
+            p += 1
+        }
+    } else {
+        let s0 = weight.layout.strides[0]
+        let s1 = weight.layout.strides[1]
+        while p < indices.len() {
+            let src = wb + indices[p] * s0
+            let j: u64 = 0
+            while j < d {
+                pool.f64_slab[dst.base + p * d + j] = pool.f64_slab[src + j * s1]
+                j += 1
+            }
+            p += 1
+        }
+    }
+    bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: bloodspark.layout.layout_clone(layout) }
+}
+
+// `dw[indices[p], :] += dout[p, :]` over a zero-filled `[vocab, d]` gradient.
+priv fn embedding_scatter_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab: u64,
+    d: u64,
+    dout: bloodspark.tensor.Tensor,
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let dw_id = bloodspark.storage.pool_alloc_fill_f32(mut pool, vocab * d, 0.0)
+    let dw = bloodspark.storage.pool_resolve_f32(pool, dw_id)?
+    let g = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+    let gb = g.base + dout.layout.offset
+    let p: u64 = 0
+    while p < indices.len() {
+        embedding_add_row_f32(mut pool.f32_slab, gb + p * d, dw.base + indices[p] * d, d)
+        p += 1
+    }
+    let shape: [u64; 8] = [0; 8]
+    shape[0] = vocab
+    shape[1] = d
+    bloodspark.tensor.Tensor {
+        id: dw_id,
+        dtype: .F32,
+        layout: bloodspark.layout.layout_from_shape_arr(2, shape),
+    }
+}
+
+priv fn embedding_scatter_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab: u64,
+    d: u64,
+    dout: bloodspark.tensor.Tensor,
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let dw_id = bloodspark.storage.pool_alloc_fill_f64(mut pool, vocab * d, 0.0)
+    let dw = bloodspark.storage.pool_resolve_f64(pool, dw_id)?
+    let g = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+    let gb = g.base + dout.layout.offset
+    let p: u64 = 0
+    while p < indices.len() {
+        embedding_add_row_f64(mut pool.f64_slab, gb + p * d, dw.base + indices[p] * d, d)
+        p += 1
+    }
+    let shape: [u64; 8] = [0; 8]
+    shape[0] = vocab
+    shape[1] = d
+    bloodspark.tensor.Tensor {
+        id: dw_id,
+        dtype: .F64,
+        layout: bloodspark.layout.layout_from_shape_arr(2, shape),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn embedding_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab_size: u64,
+    embed_dim: u64,
+) -> Embedding needs { std.sys.Random } fails {
+    InvalidEmbeddingShape,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if vocab_size == 0 || embed_dim == 0 {
+        fail InvalidEmbeddingShape { vocab_size, embed_dim, rank: 2 }
+    }
+    let weight = bloodspark.tensor.tensor_randn_f32(mut pool, [vocab_size, embed_dim])?
+    let span = bloodspark.storage.pool_resolve_f32(pool, weight.id)?
+    let scale: f32 = 0.02
+    let i: u64 = 0
+    while i < vocab_size * embed_dim {
+        pool.f32_slab[span.base + i] = pool.f32_slab[span.base + i] * scale
+        i += 1
+    }
+    Embedding { weight, vocab_size, embed_dim }
+}
+
+pub fn embedding_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    vocab_size: u64,
+    embed_dim: u64,
+) -> Embedding needs { std.sys.Random } fails {
+    InvalidEmbeddingShape,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if vocab_size == 0 || embed_dim == 0 {
+        fail InvalidEmbeddingShape { vocab_size, embed_dim, rank: 2 }
+    }
+    let weight = bloodspark.tensor.tensor_randn_f64(mut pool, [vocab_size, embed_dim])?
+    let span = bloodspark.storage.pool_resolve_f64(pool, weight.id)?
+    let scale: f64 = 0.02
+    let i: u64 = 0
+    while i < vocab_size * embed_dim {
+        pool.f64_slab[span.base + i] = pool.f64_slab[span.base + i] * scale
+        i += 1
+    }
+    Embedding { weight, vocab_size, embed_dim }
+}
+
+pub fn embedding_from_weight(weight: bloodspark.tensor.Tensor) -> Embedding fails { InvalidEmbeddingShape } {
+    let rank = weight.layout.rank
+    let vocab_size = weight.layout.shape[0]
+    let embed_dim = weight.layout.shape[1]
+    if rank != 2 || vocab_size == 0 || embed_dim == 0 {
+        fail InvalidEmbeddingShape { vocab_size, embed_dim, rank }
+    }
+    Embedding { weight: bloodspark.tensor.tensor_clone(weight), vocab_size, embed_dim }
+}
+
+pub fn embedding_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: Embedding,
+) -> EmbeddingVars {
+    let w = bloodspark.autograd.tape_param(mut tape, layer.weight)
+    EmbeddingVars { weight: w, vocab_size: layer.vocab_size, embed_dim: layer.embed_dim }
+}
+
+pub fn embedding_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: Embedding,
+    indices_shape: [u64],
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    InvalidEmbeddingShape,
+    EmbeddingIndexOutOfBounds,
+    EmbeddingIndicesMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let d = layer.embed_dim
+    if layer.weight.layout.rank != 2 {
+        fail InvalidEmbeddingShape { vocab_size: layer.vocab_size, embed_dim: d, rank: layer.weight.layout.rank }
+    }
+    let rank_out = indices_shape.len() + 1
+    if rank_out > 8 {
+        fail bloodspark.layout.RankOverflow { got: rank_out, max: 8 }
+    }
+    let expected: u64 = 1
+    let k: u64 = 0
+    while k < indices_shape.len() {
+        expected = expected * indices_shape[k]
+        k += 1
+    }
+    if expected != indices.len() {
+        fail EmbeddingIndicesMismatch { expected, actual: indices.len() }
+    }
+    let p: u64 = 0
+    while p < indices.len() {
+        if indices[p] >= layer.vocab_size {
+            fail EmbeddingIndexOutOfBounds { index: indices[p], vocab_size: layer.vocab_size }
+        }
+        p += 1
+    }
+
+    let shape: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < indices_shape.len() {
+        shape[i] = indices_shape[i]
+        i += 1
+    }
+    shape[indices_shape.len()] = d
+    let layout = bloodspark.layout.layout_from_shape_arr(rank_out, shape)
+
+    match layer.weight.dtype {
+        .F32 => embedding_gather_f32(mut pool, layer.weight, layout, indices)?,
+        .F64 => embedding_gather_f64(mut pool, layer.weight, layout, indices)?,
+    }
+}
+
+pub fn embedding_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    ev: EmbeddingVars,
+    indices_shape: [u64],
+    indices: [u64],
+) -> bloodspark.autograd.Var fails {
+    InvalidEmbeddingShape,
+    EmbeddingIndexOutOfBounds,
+    EmbeddingIndicesMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let layer = Embedding {
+        weight: bloodspark.tensor.tensor_clone(ev.weight.tensor),
+        vocab_size: ev.vocab_size,
+        embed_dim: ev.embed_dim,
+    }
+    let out = embedding_eval(mut pool, layer, indices_shape, indices)?
+    bloodspark.autograd.tape_push_embedding(mut tape, ev.weight, out, indices)
+}
+
+pub fn vjp_embedding(
+    mut pool: bloodspark.storage.StoragePool,
+    weight: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    indices: [u64],
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if weight.layout.rank != 2 {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: weight.layout.rank,
+            dst_rank: 2,
+            axis: 0,
+            src_dim: weight.layout.rank,
+            dst_dim: 2,
+        }
+    }
+    let vocab = weight.layout.shape[0]
+    let d = weight.layout.shape[1]
+    if vocab == 0 || d == 0 || dout.layout.numel != indices.len() * d {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: dout.layout.rank,
+            dst_rank: 2,
+            axis: 0,
+            src_dim: dout.layout.numel,
+            dst_dim: indices.len() * d,
+        }
+    }
+    let p: u64 = 0
+    while p < indices.len() {
+        if indices[p] >= vocab {
+            fail bloodspark.layout.AxisOutOfBounds { axis: indices[p], rank: vocab }
+        }
+        p += 1
+    }
+
+    let dc = if dout.layout.contiguous {
+        bloodspark.tensor.tensor_clone(dout)
+    } else {
+        bloodspark.tensor.tensor_contiguous(mut pool, dout)?
+    }
+    match weight.dtype {
+        .F32 => embedding_scatter_f32(mut pool, vocab, d, dc, indices)?,
+        .F64 => embedding_scatter_f64(mut pool, vocab, d, dc, indices)?,
+    }
+}
