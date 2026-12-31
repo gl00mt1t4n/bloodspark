@@ -406,3 +406,71 @@ test "public bloodspark.* gelu and gelu_tanh forward and autograd" {
     let gx = bloodspark.grad_of(grads, vx)?
     assert gx.layout.numel == 4
 }
+
+test "public bloodspark.* attention root API end-to-end" {
+    let pool = bloodspark.pool_with_capacity(256, 8192, 8192)
+    let tape = bloodspark.tape_new()
+
+    let mha = provide { bloodspark.rng.SeededRandom(5) } {
+        bloodspark.mha_init_f64(mut pool, 4, 2)?
+    }
+    let mha32 = provide { bloodspark.rng.SeededRandom(6) } {
+        bloodspark.mha_init_f32(mut pool, 4, 2)?
+    }
+    let mha_nb32 = provide { bloodspark.rng.SeededRandom(7) } {
+        bloodspark.mha_init_no_bias_f32(mut pool, 4, 2)?
+    }
+    let mha_nb64 = provide { bloodspark.rng.SeededRandom(8) } {
+        bloodspark.mha_init_no_bias_f64(mut pool, 4, 2)?
+    }
+    let rebuilt = bloodspark.mha_from_linears(mha.q_proj.clone(), mha.k_proj.clone(), mha.v_proj.clone(), mha.o_proj.clone(), mha.num_heads)?
+
+    // Pure tensor SDPA (sdpa / sdpa_masked) and autograd SDPA (var_sdpa / var_sdpa_masked).
+    let q = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2, 2], [1.0, 0.0, 0.0, 1.0])?
+    let v = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let cm = bloodspark.causal_mask_f64(mut pool, 2)?
+    let s = bloodspark.sdpa(mut pool, q, q, v)?
+    let sm = bloodspark.sdpa_masked(mut pool, q, q, v, cm)?
+    assert s.layout.numel == 4 && sm.layout.numel == 4
+    let qv = bloodspark.tape_param(mut tape, q)
+    let vv = bloodspark.tape_param(mut tape, v)
+    let vs = bloodspark.var_sdpa(mut pool, mut tape, qv, qv, vv)?
+    let vsm = bloodspark.var_sdpa_masked(mut pool, mut tape, qv, qv, vv, cm)?
+    assert vs.tensor.layout.numel == 4 && vsm.tensor.layout.numel == 4
+
+    // MHA forward (tape) and tape-free eval, masked and unmasked.
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+    ])?
+    let cm3 = bloodspark.causal_mask_f64(mut pool, 3)?
+    let vars = bloodspark.mha_bind(mut tape, mha)
+    let xv = bloodspark.tape_param(mut tape, xt)
+    let y = bloodspark.mha_forward(mut pool, mut tape, vars, xv)?
+    let ym = bloodspark.mha_forward_masked(mut pool, mut tape, vars, xv, cm3)?
+    let ye = bloodspark.mha_eval(mut pool, rebuilt, xt)?
+    let yme = bloodspark.mha_eval_masked(mut pool, mha, xt, cm3)?
+    assert y.tensor.layout.numel == 12 && ym.tensor.layout.numel == 12
+    assert ye.layout.numel == 12 && yme.layout.numel == 12
+
+    // f32 constructors evaluated on f32 input.
+    let x32 = bloodspark.from_slice_f32(mut pool, [1, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+    ])?
+    let e32 = bloodspark.mha_eval(mut pool, mha32, x32)?
+    let en32 = bloodspark.mha_eval(mut pool, mha_nb32, x32)?
+    assert e32.layout.numel == 12 && en32.layout.numel == 12
+    let enb64 = bloodspark.mha_eval(mut pool, mha_nb64, xt)?
+    assert enb64.layout.numel == 12
+
+    // Optimizer registration and checkpoint round-trip helpers.
+    let sgd = bloodspark.sgd_with_capacity(bloodspark.sgd_default(0.1), 16)
+    bloodspark.sgd_add_mha(mut pool, mut sgd, mha)?
+    let adam = bloodspark.adamw_with_capacity(bloodspark.adamw_default(0.01), 16)
+    bloodspark.adamw_add_mha(mut pool, mut adam, mha)?
+
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_mha(mut ckpt, "attn", mha)
+    assert ckpt.tensors.len() == 8
+    let back = bloodspark.checkpoint_get_mha(ckpt, "attn")?
+    assert back.num_heads == 2
+}

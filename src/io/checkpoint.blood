@@ -947,3 +947,35 @@ pub fn load_checkpoint(
 // ---------------------------------------------------------------------------
 // 
 // ---------------------------------------------------------------------------
+
+// Saves the four projection layers and head count of a MultiHeadAttention block under `prefix`.
+pub fn checkpoint_add_mha(
+    mut ckpt: Checkpoint,
+    prefix: str,
+    mha: bloodspark.nn.MultiHeadAttention,
+) {
+    checkpoint_add_linear(mut ckpt, "$prefix.q", mha.q_proj)
+    checkpoint_add_linear(mut ckpt, "$prefix.k", mha.k_proj)
+    checkpoint_add_linear(mut ckpt, "$prefix.v", mha.v_proj)
+    checkpoint_add_linear(mut ckpt, "$prefix.o", mha.o_proj)
+    checkpoint_add_meta_u64(mut ckpt, "$prefix.num_heads", mha.num_heads)
+}
+
+// Inverse of checkpoint_add_mha. The head count is metadata because it cannot be recovered from weights.
+pub fn checkpoint_get_mha(
+    ckpt: Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.MultiHeadAttention fails {
+    MissingTensor,
+    MissingMeta,
+    InvalidLinearCheckpoint,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+} {
+    let num_heads = checkpoint_get_meta_u64(ckpt, "$prefix.num_heads")?
+    let q = checkpoint_get_linear(ckpt, "$prefix.q")?
+    let k = checkpoint_get_linear(ckpt, "$prefix.k")?
+    let v = checkpoint_get_linear(ckpt, "$prefix.v")?
+    let o = checkpoint_get_linear(ckpt, "$prefix.o")?
+    bloodspark.nn.mha_from_linears(q, k, v, o, num_heads)?
+}

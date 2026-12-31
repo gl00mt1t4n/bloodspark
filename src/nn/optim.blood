@@ -1122,3 +1122,33 @@ pub fn adamw_step_tape(
     }
     stepped
 }
+
+// Registers all four projection layers of a MultiHeadAttention block.
+pub fn sgd_add_mha(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: Sgd,
+    mha: bloodspark.nn.MultiHeadAttention,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    sgd_add_linear(mut pool, mut opt, mha.q_proj)?
+    sgd_add_linear(mut pool, mut opt, mha.k_proj)?
+    sgd_add_linear(mut pool, mut opt, mha.v_proj)?
+    sgd_add_linear(mut pool, mut opt, mha.o_proj)?
+}
+
+// Registers all four projection layers of a MultiHeadAttention block with AdamW.
+pub fn adamw_add_mha(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: AdamW,
+    mha: bloodspark.nn.MultiHeadAttention,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    adamw_add_linear(mut pool, mut opt, mha.q_proj)?
+    adamw_add_linear(mut pool, mut opt, mha.k_proj)?
+    adamw_add_linear(mut pool, mut opt, mha.v_proj)?
+    adamw_add_linear(mut pool, mut opt, mha.o_proj)?
+}

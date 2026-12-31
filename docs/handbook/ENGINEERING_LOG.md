@@ -6,6 +6,13 @@
 
 ## Log
 
+### 2026-12-31 — Arc 3 Gate 1: Batched GEMM, Composable Attention & `1T` Benchmark
+- `matmul` now runs zero-copy batched `NT`/`TN`/`TT` GEMM for `out_batch_rank > 0`, removing the scalar transpose copies that 4D attention and 3D `Linear` backward paid on the batched path. Contiguous `ND @ 2D` collapses into one 2D GEMM instead of a per-batch loop.
+- Added composable `sdpa` / `sdpa_masked` (+ `var_` autograd variants) and `MultiHeadAttention` (`mha_init_*`, `mha_from_linears`, `mha_bind`, `mha_forward`/`mha_eval`, masked variants, optimizer and checkpoint hooks). 18 new root exports take `lib.blood` to `227` `pub fn`s; `api.golden` is at `623`.
+- Live PyTorch parity: `diff_pytorch.py` runs `910` cases with `0 FAIL`. `sdpa` / `sdpa_causal` are checked fwd+bwd; `mha` / `mha_causal` forward only.
+- Option A speedups: `simd_exp_neg_f32x8` now squares an in-register `expm1` instead of bitcasting per step; the batched GEMM hoists `packed_b` out of the batch loop; `sdpa` pre-scales `Q` once. `softmax_512` (`512x512 f32`, `1T`) went from `627.79 µs` to `243.26 µs`.
+- `1T` benchmark `sdpa_composable_16x4x64x32` (`16x4x64x32 f32`): BloodSpark `753.97 µs` (from `1,014.53 µs`) vs PyTorch `1,051.12 µs` (`1.39x`) vs NumPy `2,042.61 µs`; max diff `7.7e-08`. Same-run PyTorch `1T` measured `549.05 µs`, so the row is still not a win over same-run PyTorch; the composable score matrix is the remaining open item.
+
 ### 2026-12-30 — `f32` `tanh`: Late Saturation & Layout-Independent Results
 - `simd_tanh_f32x8` returned `1` for some inputs just below `9.011`, where `std.f32.tanh` is still below `1`, so `1 - y^2` in `vjp_tanh` became `0` too early. It now returns `±1` only where `std.f32.tanh` also rounds to `±1` (checked on every `f32` from `0` to `10.5`; the error stays at most `6 ulp`).
 - Scalar tails and strided `f32` views now use the same kernel through `scalar_tanh_f32`, so one value gives the same bits in every layout. A transposed `256x128` view went from `196 µs` to `91 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).

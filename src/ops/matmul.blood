@@ -56,6 +56,7 @@ priv fn zero_slice_f64(mut slab: [f64], base: u64, len: u64) {
 // When `pc == 0`, accumulators initialize to 0.0 in registers (skipping zero-fill).
 priv fn cpu_gemm_f32_ex(
     mut slab: [f32],
+    mut packed_b: [f32],
     a_off: u64,
     a_trans: bool,
     b_off: u64,
@@ -74,7 +75,6 @@ priv fn cpu_gemm_f32_ex(
     }
 
     let kc: u64 = 128
-    let packed_b: [f32; 2048] = [0.0; 2048] // 128 * 16 = 8 KB L1-resident panel
     let zero = std.simd.f32x8.splat(0.0)
 
     let pc: u64 = 0
@@ -452,7 +452,8 @@ pub fn cpu_gemm_f32(
     k: u64,
     n: u64,
 ) {
-    cpu_gemm_f32_ex(mut slab, a_off, false, b_off, false, c_off, m, k, n)
+    let packed_b: [f32; 2048] = [0.0; 2048] // 128 * 16 = 8 KB L1-resident panel
+    cpu_gemm_f32_ex(mut slab, mut packed_b, a_off, false, b_off, false, c_off, m, k, n)
 }
 
 // Cache-blocked + 4x8 AVX2 FMA f64 GEMM: C[m, n] = A[m, k] @ B[k, n].
@@ -922,6 +923,30 @@ priv fn matmul_dot_1d(
     }
 }
 
+priv fn is_inner_2d_contig(layout: bloodspark.layout.Layout) -> bool {
+    let r = layout.rank
+    let rows = layout.shape[r - 2]
+    let cols = layout.shape[r - 1]
+    if rows == 0 || cols == 0 {
+        return true
+    }
+    let sr = layout.strides[r - 2]
+    let sc = layout.strides[r - 1]
+    (cols <= 1 || sc == 1) && (rows <= 1 || sr == cols)
+}
+
+priv fn is_inner_2d_transposed(layout: bloodspark.layout.Layout) -> bool {
+    let r = layout.rank
+    let rows = layout.shape[r - 2]
+    let cols = layout.shape[r - 1]
+    if rows == 0 || cols == 0 {
+        return false
+    }
+    let sr = layout.strides[r - 2]
+    let sc = layout.strides[r - 1]
+    (rows <= 1 || sr == 1) && (cols <= 1 || sc == rows)
+}
+
 priv fn matmul_nd_ge2(
     mut pool: bloodspark.storage.StoragePool,
     a: bloodspark.tensor.Tensor,
@@ -990,66 +1015,110 @@ priv fn matmul_nd_ge2(
         }
     }
 
-    // Zero-copy 2D transposed-contiguous fast-path for f32 (`NN`, `NT`, `TN`, `TT`).
-    // Hits Linear forward (`x @ W^T`) and autograd MatMul backward (`dout @ B^T`, `A^T @ dout`)
-    // without allocating or copying a contiguous transpose slab.
-    if out_batch_rank == 0 && a.dtype == .F32 {
-        let a_is_t = !a.layout.contiguous
-            && a.layout.shape[0] > 0
-            && a.layout.shape[1] > 0
-            && a.layout.strides[0] == 1
-            && a.layout.strides[1] == a.layout.shape[0]
-        let b_is_t = !b.layout.contiguous
-            && b.layout.shape[0] > 0
-            && b.layout.shape[1] > 0
-            && b.layout.strides[0] == 1
-            && b.layout.strides[1] == b.layout.shape[0]
-
-        let a_id = a.id
-        let a_off_l = a.layout.offset
-        if !a.layout.contiguous && !a_is_t {
-            let ac = bloodspark.tensor.tensor_contiguous(mut pool, a)?
-            a_id = ac.id
-            a_off_l = ac.layout.offset
+    // Contiguous ND @ 2D collapse fast-path (`f32` and `f64`):
+    // Collapses `[d0, ..., d_{r-2}, K] @ [K, N]` into ONE `[m_total, K] @ [K, N]` GEMM
+    // directly into `out_layout` with zero copy of `a` (and zero copy of `b` when 2D
+    // contiguous or f32 transposed-contiguous).
+    if a.layout.rank >= 3 && a.layout.contiguous && b.layout.rank == 2 {
+        let m_total = compute_batch_count(out_batch_rank, out_shape) * m
+        match a.dtype {
+            .F32 => {
+                let b_is_contig = is_inner_2d_contig(b.layout)
+                let b_is_t = !b_is_contig && is_inner_2d_transposed(b.layout)
+                let b_use = if b_is_contig || b_is_t {
+                    b
+                } else {
+                    bloodspark.tensor.tensor_contiguous(mut pool, b)?
+                }
+                let a_span = bloodspark.storage.pool_resolve_f32(pool, a.id)?
+                let b_span = bloodspark.storage.pool_resolve_f32(pool, b_use.id)?
+                let a_base = a_span.base + a.layout.offset
+                let b_base = b_span.base + b_use.layout.offset
+                let dst_span = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+                if out_layout.numel > 0 {
+                    let packed_b: [f32; 2048] = [0.0; 2048]
+                    cpu_gemm_f32_ex(
+                        mut pool.f32_slab,
+                        mut packed_b,
+                        a_base,
+                        false,
+                        b_base,
+                        b_is_t,
+                        dst_span.base,
+                        m_total,
+                        k_a,
+                        n,
+                    )
+                }
+                return bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F32, layout: out_layout }
+            }
+            .F64 => {
+                let b_use = if is_inner_2d_contig(b.layout) {
+                    b
+                } else {
+                    bloodspark.tensor.tensor_contiguous(mut pool, b)?
+                }
+                let a_span = bloodspark.storage.pool_resolve_f64(pool, a.id)?
+                let b_span = bloodspark.storage.pool_resolve_f64(pool, b_use.id)?
+                let a_base = a_span.base + a.layout.offset
+                let b_base = b_span.base + b_use.layout.offset
+                let dst_span = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+                if out_layout.numel > 0 {
+                    cpu_gemm_f64(mut pool.f64_slab, a_base, b_base, dst_span.base, m_total, k_a, n)
+                }
+                return bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F64, layout: out_layout }
+            }
         }
-        let b_id = b.id
-        let b_off_l = b.layout.offset
-        if !b.layout.contiguous && !b_is_t {
-            let bc = bloodspark.tensor.tensor_contiguous(mut pool, b)?
-            b_id = bc.id
-            b_off_l = bc.layout.offset
-        }
-
-        let a_span = bloodspark.storage.pool_resolve_f32(pool, a_id)?
-        let b_span = bloodspark.storage.pool_resolve_f32(pool, b_id)?
-        let a_base = a_span.base + a_off_l
-        let b_base = b_span.base + b_off_l
-        let dst_span = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
-        if out_layout.numel > 0 {
-            cpu_gemm_f32_ex(mut pool.f32_slab, a_base, a_is_t, b_base, b_is_t, dst_span.base, m, k_a, n)
-        }
-        return bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F32, layout: out_layout }
     }
-
-    let ac = bloodspark.tensor.tensor_contiguous(mut pool, a)?
-    let bc = bloodspark.tensor.tensor_contiguous(mut pool, b)?
 
     match a.dtype {
         .F32 => {
-            let a_span = bloodspark.storage.pool_resolve_f32(pool, ac.id)?
-            let b_span = bloodspark.storage.pool_resolve_f32(pool, bc.id)?
-            let a_base = a_span.base + ac.layout.offset
-            let b_base = b_span.base + bc.layout.offset
+            // Zero-copy 2D and batched N-D `NN`/`NT`/`TN`/`TT` fast-path for f32.
+            // Hits Linear forward (`x @ W^T`), MHA (`Q @ K^T`, `P @ V`), and autograd
+            // MatMul backward (`dout @ B^T`, `A^T @ dout`) without copying any operand
+            // whose inner 2D slice is row-major contiguous or transposed-contiguous.
+            let a_is_contig = is_inner_2d_contig(a.layout)
+            let a_is_t = !a_is_contig && is_inner_2d_transposed(a.layout)
+            let a_use = if a_is_contig || a_is_t {
+                a
+            } else {
+                bloodspark.tensor.tensor_contiguous(mut pool, a)?
+            }
+
+            let b_is_contig = is_inner_2d_contig(b.layout)
+            let b_is_t = !b_is_contig && is_inner_2d_transposed(b.layout)
+            let b_use = if b_is_contig || b_is_t {
+                b
+            } else {
+                bloodspark.tensor.tensor_contiguous(mut pool, b)?
+            }
+
+            let a_span = bloodspark.storage.pool_resolve_f32(pool, a_use.id)?
+            let b_span = bloodspark.storage.pool_resolve_f32(pool, b_use.id)?
+            let a_base = a_span.base + a_use.layout.offset
+            let b_base = b_span.base + b_use.layout.offset
             let dst_span = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
             let c_base = dst_span.base
 
             if out_layout.numel > 0 {
+                let packed_b: [f32; 2048] = [0.0; 2048]
                 if out_batch_rank == 0 {
-                    cpu_gemm_f32(mut pool.f32_slab, a_base, b_base, c_base, m, k_a, n)
+                    cpu_gemm_f32_ex(
+                        mut pool.f32_slab,
+                        mut packed_b,
+                        a_base,
+                        a_is_t,
+                        b_base,
+                        b_is_t,
+                        c_base,
+                        m,
+                        k_a,
+                        n,
+                    )
                 } else {
                     let num_batches = compute_batch_count(out_batch_rank, out_shape)
-                    let a_bstrides = fill_batch_strides(ac.layout, out_batch_rank)
-                    let b_bstrides = fill_batch_strides(bc.layout, out_batch_rank)
+                    let a_bstrides = fill_batch_strides(a_use.layout, out_batch_rank)
+                    let b_bstrides = fill_batch_strides(b_use.layout, out_batch_rank)
                     let c_mat_stride = m * n
                     let coords: [u64; 8] = [0; 8]
                     let batch: u64 = 0
@@ -1063,7 +1132,18 @@ priv fn matmul_nd_ge2(
                             d += 1
                         }
                         let c_off = c_base + batch * c_mat_stride
-                        cpu_gemm_f32(mut pool.f32_slab, a_off, b_off, c_off, m, k_a, n)
+                        cpu_gemm_f32_ex(
+                            mut pool.f32_slab,
+                            mut packed_b,
+                            a_off,
+                            a_is_t,
+                            b_off,
+                            b_is_t,
+                            c_off,
+                            m,
+                            k_a,
+                            n,
+                        )
 
                         let od: u64 = out_batch_rank
                         while od > 0 {
@@ -1083,6 +1163,16 @@ priv fn matmul_nd_ge2(
             bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F32, layout: out_layout }
         }
         .F64 => {
+            let ac = if is_inner_2d_contig(a.layout) {
+                a
+            } else {
+                bloodspark.tensor.tensor_contiguous(mut pool, a)?
+            }
+            let bc = if is_inner_2d_contig(b.layout) {
+                b
+            } else {
+                bloodspark.tensor.tensor_contiguous(mut pool, b)?
+            }
             let a_span = bloodspark.storage.pool_resolve_f64(pool, ac.id)?
             let b_span = bloodspark.storage.pool_resolve_f64(pool, bc.id)?
             let a_base = a_span.base + ac.layout.offset

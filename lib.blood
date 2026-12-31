@@ -2043,3 +2043,257 @@ pub fn load_checkpoint(
 } {
     bloodspark.io.load_checkpoint(mut pool, path)?
 }
+// ---------------------------------------------------------------------------
+// Attention (bloodspark.nn.attention, bloodspark.nn.optim, bloodspark.io.checkpoint)
+// ---------------------------------------------------------------------------
+
+pub fn sdpa(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    bloodspark.nn.tensor_sdpa(mut pool, q, k, v)?
+}
+
+pub fn sdpa_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    bloodspark.nn.tensor_sdpa_masked(mut pool, q, k, v, mask)?
+}
+
+pub fn var_sdpa(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    bloodspark.nn.var_sdpa(mut pool, mut tape, q, k, v)?
+}
+
+pub fn var_sdpa_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    bloodspark.nn.var_sdpa_masked(mut pool, mut tape, q, k, v, mask)?
+}
+
+pub fn mha_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+) -> bloodspark.nn.MultiHeadAttention needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.mha_init_f32(mut pool, embed_dim, num_heads)?
+}
+
+pub fn mha_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+) -> bloodspark.nn.MultiHeadAttention needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.mha_init_f64(mut pool, embed_dim, num_heads)?
+}
+
+pub fn mha_init_no_bias_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+) -> bloodspark.nn.MultiHeadAttention needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.mha_init_no_bias_f32(mut pool, embed_dim, num_heads)?
+}
+
+pub fn mha_init_no_bias_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+) -> bloodspark.nn.MultiHeadAttention needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.mha_init_no_bias_f64(mut pool, embed_dim, num_heads)?
+}
+
+pub fn mha_from_linears(
+    move q_proj: bloodspark.nn.Linear,
+    move k_proj: bloodspark.nn.Linear,
+    move v_proj: bloodspark.nn.Linear,
+    move o_proj: bloodspark.nn.Linear,
+    num_heads: u64,
+) -> bloodspark.nn.MultiHeadAttention fails {
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+} {
+    bloodspark.nn.mha_from_linears(q_proj, k_proj, v_proj, o_proj, num_heads)?
+}
+
+pub fn mha_bind(
+    mut tape: bloodspark.autograd.Tape,
+    layer: bloodspark.nn.MultiHeadAttention,
+) -> bloodspark.nn.MhaVars {
+    bloodspark.nn.mha_bind(mut tape, layer)
+}
+
+pub fn mha_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mv: bloodspark.nn.MhaVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.mha_forward(mut pool, mut tape, mv, x)?
+}
+
+pub fn mha_forward_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mv: bloodspark.nn.MhaVars,
+    x: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.mha_forward_masked(mut pool, mut tape, mv, x, mask)?
+}
+
+pub fn mha_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: bloodspark.nn.MultiHeadAttention,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.mha_eval(mut pool, layer, x)?
+}
+
+pub fn mha_eval_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    layer: bloodspark.nn.MultiHeadAttention,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.mha_eval_masked(mut pool, layer, x, mask)?
+}
+
+pub fn sgd_add_mha(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.Sgd,
+    layer: bloodspark.nn.MultiHeadAttention,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.sgd_add_mha(mut pool, mut opt, layer)?
+}
+
+pub fn adamw_add_mha(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    layer: bloodspark.nn.MultiHeadAttention,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_mha(mut pool, mut opt, layer)?
+}
+
+pub fn checkpoint_add_mha(
+    mut ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+    layer: bloodspark.nn.MultiHeadAttention,
+) {
+    bloodspark.io.checkpoint_add_mha(mut ckpt, prefix, layer)
+}
+
+pub fn checkpoint_get_mha(
+    ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.MultiHeadAttention fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.io.MissingMeta,
+    bloodspark.io.InvalidLinearCheckpoint,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+} {
+    bloodspark.io.checkpoint_get_mha(ckpt, prefix)?
+}

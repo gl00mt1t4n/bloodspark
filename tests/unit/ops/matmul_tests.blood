@@ -638,3 +638,365 @@ test "6x16 BLIS B-pack GEMM + zero-copy NT/TN/TT parity across kc=128 & odd shap
         r += 1
     }
 }
+
+test "3D/4D contiguous ND @ 2D collapse (NN and NT, f32 and f64) with zero extra arena growth" {
+    let pool = bloodspark.storage.pool_new()
+
+    // 1. 3D f32: [2, 5, 19] @ [19, 17] (NN and NT)
+    let a3_raw = gen_pattern_f32(2 * 5 * 19, 101)
+    let b2_raw = gen_pattern_f32(19 * 17, 102)
+    let a3 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 5, 19], a3_raw)?
+    let b2 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [19, 17], b2_raw)?
+    let b2_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b2, 0, 1)?)?
+    let b2_t_view = bloodspark.tensor.tensor_transpose(b2_t_src, 0, 1)?
+    assert !b2_t_view.layout.contiguous
+
+    let m0 = bloodspark.storage.pool_mark(pool)
+    let c3_nn = tensor_matmul(mut pool, a3, b2)?
+    let m1 = bloodspark.storage.pool_mark(pool)
+    let c3_nt = tensor_matmul(mut pool, a3, b2_t_view)?
+    let m2 = bloodspark.storage.pool_mark(pool)
+
+    assert c3_nn.layout.rank == 3 && c3_nn.layout.shape[0] == 2 && c3_nn.layout.shape[1] == 5 && c3_nn.layout.shape[2] == 17
+    assert c3_nt.layout.rank == 3 && c3_nt.layout.shape[0] == 2 && c3_nt.layout.shape[1] == 5 && c3_nt.layout.shape[2] == 17
+    assert m1.f32_used - m0.f32_used == 2 * 5 * 17
+    assert m2.f32_used - m1.f32_used == 2 * 5 * 17
+
+    let ref3 = ref_gemm_f32(a3_raw, b2_raw, 10, 19, 17)
+    let d3_nn = bloodspark.tensor.tensor_data_f32(pool, c3_nn)?
+    let d3_nt = bloodspark.tensor.tensor_data_f32(pool, c3_nt)?
+    let idx: u64 = 0
+    while idx < 170 {
+        assert std.f32.abs(d3_nn[idx] - ref3[idx]) < 1e-4
+        assert std.f32.abs(d3_nt[idx] - ref3[idx]) < 1e-4
+        idx += 1
+    }
+
+    // 2. 4D f32: [2, 3, 5, 19] @ [19, 17] (NN and NT) + non-zero offset contiguous slice on dim 0
+    let a4_raw = gen_pattern_f32(2 * 3 * 5 * 19, 103)
+    let a4 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 3, 5, 19], a4_raw)?
+    let m3 = bloodspark.storage.pool_mark(pool)
+    let c4_nn = tensor_matmul(mut pool, a4, b2)?
+    let m4 = bloodspark.storage.pool_mark(pool)
+    let c4_nt = tensor_matmul(mut pool, a4, b2_t_view)?
+    let m5 = bloodspark.storage.pool_mark(pool)
+
+    assert c4_nn.layout.rank == 4 && c4_nn.layout.shape[0] == 2 && c4_nn.layout.shape[1] == 3
+    assert c4_nn.layout.shape[2] == 5 && c4_nn.layout.shape[3] == 17
+    assert m4.f32_used - m3.f32_used == 2 * 3 * 5 * 17
+    assert m5.f32_used - m4.f32_used == 2 * 3 * 5 * 17
+
+    let ref4 = ref_gemm_f32(a4_raw, b2_raw, 30, 19, 17)
+    let d4_nn = bloodspark.tensor.tensor_data_f32(pool, c4_nn)?
+    let d4_nt = bloodspark.tensor.tensor_data_f32(pool, c4_nt)?
+    let i4: u64 = 0
+    while i4 < 510 {
+        assert std.f32.abs(d4_nn[i4] - ref4[i4]) < 1e-4
+        assert std.f32.abs(d4_nt[i4] - ref4[i4]) < 1e-4
+        i4 += 1
+    }
+
+    // Non-zero offset contiguous slice: a4[1:2, :, :, :] -> [1, 3, 5, 19] @ [19, 17]
+    let a4_sl = bloodspark.tensor.tensor_slice(a4, 0, 1, 1, 1)?
+    assert a4_sl.layout.contiguous && a4_sl.layout.offset == 3 * 5 * 19
+    let ms0 = bloodspark.storage.pool_mark(pool)
+    let c4_sl = tensor_matmul(mut pool, a4_sl, b2_t_view)?
+    let ms1 = bloodspark.storage.pool_mark(pool)
+    assert ms1.f32_used - ms0.f32_used == 3 * 5 * 17
+    let d4_sl = bloodspark.tensor.tensor_data_f32(pool, c4_sl)?
+    let is4: u64 = 0
+    while is4 < 255 {
+        assert std.f32.abs(d4_sl[is4] - ref4[255 + is4]) < 1e-4
+        is4 += 1
+    }
+
+    // 3. 3D and 4D f64: NN (zero extra f64_used) and NT (transposed 2D weight)
+    let a3_64_raw = gen_pattern_f64(2 * 4 * 9, 104)
+    let b2_64_raw = gen_pattern_f64(9 * 11, 105)
+    let a3_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 4, 9], a3_64_raw)?
+    let b2_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [9, 11], b2_64_raw)?
+    let b2_64_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b2_64, 0, 1)?)?
+    let b2_64_t_view = bloodspark.tensor.tensor_transpose(b2_64_t_src, 0, 1)?
+
+    let mf0 = bloodspark.storage.pool_mark(pool)
+    let c3_64_nn = tensor_matmul(mut pool, a3_64, b2_64)?
+    let mf1 = bloodspark.storage.pool_mark(pool)
+    assert mf1.f64_used - mf0.f64_used == 2 * 4 * 11
+
+    let c3_64_nt = tensor_matmul(mut pool, a3_64, b2_64_t_view)?
+    let ref3_64 = ref_gemm_f64(a3_64_raw, b2_64_raw, 8, 9, 11)
+    let d3_64_nn = bloodspark.tensor.tensor_data_f64(pool, c3_64_nn)?
+    let d3_64_nt = bloodspark.tensor.tensor_data_f64(pool, c3_64_nt)?
+    let i64: u64 = 0
+    while i64 < 88 {
+        assert std.f64.abs(d3_64_nn[i64] - ref3_64[i64]) < 1e-12
+        assert std.f64.abs(d3_64_nt[i64] - ref3_64[i64]) < 1e-12
+        i64 += 1
+    }
+
+    // 4D f64: [2, 2, 3, 9] @ [9, 11]
+    let a4_64_raw = gen_pattern_f64(2 * 2 * 3 * 9, 106)
+    let a4_64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2, 3, 9], a4_64_raw)?
+    let mf2 = bloodspark.storage.pool_mark(pool)
+    let c4_64_nn = tensor_matmul(mut pool, a4_64, b2_64)?
+    let mf3 = bloodspark.storage.pool_mark(pool)
+    assert mf3.f64_used - mf2.f64_used == 2 * 2 * 3 * 11
+    let ref4_64 = ref_gemm_f64(a4_64_raw, b2_64_raw, 12, 9, 11)
+    let d4_64_nn = bloodspark.tensor.tensor_data_f64(pool, c4_64_nn)?
+    let j64: u64 = 0
+    while j64 < 132 {
+        assert std.f64.abs(d4_64_nn[j64] - ref4_64[j64]) < 1e-12
+        j64 += 1
+    }
+}
+
+test "4D batched zero-copy NT/TN/TT f32 GEMM (MHA Q@K^T, broadcasts, offset slices, mixed strided, zero dims)" {
+    let pool = bloodspark.storage.pool_new()
+
+    // 1. 4D MHA shapes: [B=2, H=3, M=13, K=19] @ [B=2, H=3, K=19, N=17]
+    let bsz: u64 = 2
+    let heads: u64 = 3
+    let m: u64 = 13
+    let k: u64 = 19
+    let n: u64 = 17
+    let out_numel = bsz * heads * m * n
+
+    let a_raw = gen_pattern_f32(bsz * heads * m * k, 201)
+    let b_raw = gen_pattern_f32(bsz * heads * k * n, 202)
+    let a = bloodspark.tensor.tensor_from_slice_f32(mut pool, [bsz, heads, m, k], a_raw)?
+    let b = bloodspark.tensor.tensor_from_slice_f32(mut pool, [bsz, heads, k, n], b_raw)?
+
+    // Prepare transposed backing storage for inner dims (2, 3):
+    // a_t_view has logical shape [B, H, M, K] backed by [B, H, K, M]
+    // b_t_view has logical shape [B, H, K, N] backed by [B, H, N, K] (just like K^T in MHA!)
+    let a_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(a, 2, 3)?)?
+    let b_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b, 2, 3)?)?
+    let a_t_view = bloodspark.tensor.tensor_transpose(a_t_src, 2, 3)?
+    let b_t_view = bloodspark.tensor.tensor_transpose(b_t_src, 2, 3)?
+    assert !a_t_view.layout.contiguous && !b_t_view.layout.contiguous
+
+    let m0 = bloodspark.storage.pool_mark(pool)
+    let c_nn = tensor_matmul(mut pool, a, b)?
+    let m1 = bloodspark.storage.pool_mark(pool)
+    let c_nt = tensor_matmul(mut pool, a, b_t_view)?
+    let m2 = bloodspark.storage.pool_mark(pool)
+    let c_tn = tensor_matmul(mut pool, a_t_view, b)?
+    let m3 = bloodspark.storage.pool_mark(pool)
+    let c_tt = tensor_matmul(mut pool, a_t_view, b_t_view)?
+    let m4 = bloodspark.storage.pool_mark(pool)
+
+    // Zero-copy proof: every batched NN/NT/TN/TT call allocates ONLY out_numel floats!
+    assert m1.f32_used - m0.f32_used == out_numel
+    assert m2.f32_used - m1.f32_used == out_numel
+    assert m3.f32_used - m2.f32_used == out_numel
+    assert m4.f32_used - m3.f32_used == out_numel
+
+    let d_nn = bloodspark.tensor.tensor_data_f32(pool, c_nn)?
+    let d_nt = bloodspark.tensor.tensor_data_f32(pool, c_nt)?
+    let d_tn = bloodspark.tensor.tensor_data_f32(pool, c_tn)?
+    let d_tt = bloodspark.tensor.tensor_data_f32(pool, c_tt)?
+    let idx: u64 = 0
+    while idx < out_numel {
+        assert std.f32.abs(d_nt[idx] - d_nn[idx]) < 1e-4
+        assert std.f32.abs(d_tn[idx] - d_nn[idx]) < 1e-4
+        assert std.f32.abs(d_tt[idx] - d_nn[idx]) < 1e-4
+        idx += 1
+    }
+
+    // 2. Broadcast batch dims: [2, 1, 5, 7] @ [1, 3, 7, 9] -> [2, 3, 5, 9] with NT, TN, TT
+    let ba_raw = gen_pattern_f32(2 * 1 * 5 * 7, 203)
+    let bb_raw = gen_pattern_f32(1 * 3 * 7 * 9, 204)
+    let ba = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 1, 5, 7], ba_raw)?
+    let bb = bloodspark.tensor.tensor_from_slice_f32(mut pool, [1, 3, 7, 9], bb_raw)?
+    let ba_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(ba, 2, 3)?)?
+    let bb_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(bb, 2, 3)?)?
+    let ba_t = bloodspark.tensor.tensor_transpose(ba_t_src, 2, 3)?
+    let bb_t = bloodspark.tensor.tensor_transpose(bb_t_src, 2, 3)?
+
+    let bc_ref = tensor_matmul(mut pool, ba, bb)?
+    let mb0 = bloodspark.storage.pool_mark(pool)
+    let bc_nt = tensor_matmul(mut pool, ba, bb_t)?
+    let mb1 = bloodspark.storage.pool_mark(pool)
+    let bc_tn = tensor_matmul(mut pool, ba_t, bb)?
+    let mb2 = bloodspark.storage.pool_mark(pool)
+    let bc_tt = tensor_matmul(mut pool, ba_t, bb_t)?
+    let mb3 = bloodspark.storage.pool_mark(pool)
+
+    let bc_numel: u64 = 2 * 3 * 5 * 9
+    assert mb1.f32_used - mb0.f32_used == bc_numel
+    assert mb2.f32_used - mb1.f32_used == bc_numel
+    assert mb3.f32_used - mb2.f32_used == bc_numel
+
+    let dr = bloodspark.tensor.tensor_data_f32(pool, bc_ref)?
+    let dnt = bloodspark.tensor.tensor_data_f32(pool, bc_nt)?
+    let dtn = bloodspark.tensor.tensor_data_f32(pool, bc_tn)?
+    let dtt = bloodspark.tensor.tensor_data_f32(pool, bc_tt)?
+    let bi: u64 = 0
+    while bi < bc_numel {
+        assert std.f32.abs(dnt[bi] - dr[bi]) < 1e-4
+        assert std.f32.abs(dtn[bi] - dr[bi]) < 1e-4
+        assert std.f32.abs(dtt[bi] - dr[bi]) < 1e-4
+        bi += 1
+    }
+
+    // 3. Non-zero offset slices on batch dims + transposed inner dims (zero copy!)
+    let a_sl = bloodspark.tensor.tensor_slice(a_t_view, 1, 1, 2, 1)? // [2, 2, 13, 19], offset > 0
+    let b_sl = bloodspark.tensor.tensor_slice(b_t_view, 1, 1, 2, 1)? // [2, 2, 19, 17], offset > 0
+    assert a_sl.layout.offset > 0 && b_sl.layout.offset > 0
+
+    let ms0 = bloodspark.storage.pool_mark(pool)
+    let c_sl = tensor_matmul(mut pool, a_sl, b_sl)?
+    let ms1 = bloodspark.storage.pool_mark(pool)
+    let sl_numel: u64 = 2 * 2 * m * n
+    assert ms1.f32_used - ms0.f32_used == sl_numel
+
+    let c_sl_ref = tensor_matmul(
+        mut pool,
+        bloodspark.tensor.tensor_contiguous(mut pool, a_sl)?,
+        bloodspark.tensor.tensor_contiguous(mut pool, b_sl)?,
+    )?
+    let d_sl = bloodspark.tensor.tensor_data_f32(pool, c_sl)?
+    let d_sl_ref = bloodspark.tensor.tensor_data_f32(pool, c_sl_ref)?
+    let si: u64 = 0
+    while si < sl_numel {
+        assert std.f32.abs(d_sl[si] - d_sl_ref[si]) < 1e-4
+        si += 1
+    }
+
+    // 4. Mixed strided + inner-transposed: only strided operand is materialized
+    let a_inner_sl = bloodspark.tensor.tensor_slice(a, 3, 1, 14, 1)? // [2, 3, 13, 14] strided inner cols
+    let b_sub_t_src = bloodspark.tensor.tensor_contiguous(
+        mut pool,
+        bloodspark.tensor.tensor_slice(b_t_src, 3, 0, 14, 1)?,
+    )? // [2, 3, 17, 14] contiguous
+    let b_sub_t = bloodspark.tensor.tensor_transpose(b_sub_t_src, 2, 3)? // [2, 3, 14, 17] inner-transposed
+
+    let mm0 = bloodspark.storage.pool_mark(pool)
+    let c_mix = tensor_matmul(mut pool, a_inner_sl, b_sub_t)?
+    let mm1 = bloodspark.storage.pool_mark(pool)
+    // Expect ONLY a_inner_sl.numel + out_numel (b_sub_t stays zero-copy!)
+    assert mm1.f32_used - mm0.f32_used == a_inner_sl.layout.numel + out_numel
+
+    let c_mix_ref = tensor_matmul(
+        mut pool,
+        bloodspark.tensor.tensor_contiguous(mut pool, a_inner_sl)?,
+        bloodspark.tensor.tensor_contiguous(mut pool, b_sub_t)?,
+    )?
+    let d_mix = bloodspark.tensor.tensor_data_f32(pool, c_mix)?
+    let d_mix_ref = bloodspark.tensor.tensor_data_f32(pool, c_mix_ref)?
+    let mi: u64 = 0
+    while mi < out_numel {
+        assert std.f32.abs(d_mix[mi] - d_mix_ref[mi]) < 1e-4
+        mi += 1
+    }
+
+    // 5. Zero-sized edge cases (m=0, k=0, n=0) in both ND@2D and 4D batched
+    let z_k0_a = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 3, 0])?
+    let z_k0_b = bloodspark.tensor.tensor_zeros_f32(mut pool, [0, 4])?
+    let z_k0_out = tensor_matmul(mut pool, z_k0_a, z_k0_b)?
+    assert z_k0_out.layout.rank == 3 && z_k0_out.layout.numel == 24
+    let z_k0_data = bloodspark.tensor.tensor_data_f32(pool, z_k0_out)?
+    let zi: u64 = 0
+    while zi < 24 {
+        assert z_k0_data[zi] == 0.0
+        zi += 1
+    }
+
+    let z4_k0_a = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 3, 0])?
+    let z4_k0_b = bloodspark.tensor.tensor_transpose(
+        bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 4, 0])?,
+        2,
+        3,
+    )?
+    let z4_k0_out = tensor_matmul(mut pool, z4_k0_a, z4_k0_b)?
+    assert z4_k0_out.layout.rank == 4 && z4_k0_out.layout.numel == 48
+    let z4_k0_data = bloodspark.tensor.tensor_data_f32(pool, z4_k0_out)?
+    let z4i: u64 = 0
+    while z4i < 48 {
+        assert z4_k0_data[z4i] == 0.0
+        z4i += 1
+    }
+
+    let z4_m0_a = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 0, 5])?
+    let z4_m0_b = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 5, 4])?
+    let z4_m0_out = tensor_matmul(mut pool, z4_m0_a, z4_m0_b)?
+    assert z4_m0_out.layout.rank == 4 && z4_m0_out.layout.numel == 0
+
+    let z4_n0_a = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 3, 5])?
+    let z4_n0_b = bloodspark.tensor.tensor_zeros_f32(mut pool, [2, 2, 5, 0])?
+    let z4_n0_out = tensor_matmul(mut pool, z4_n0_a, z4_n0_b)?
+    assert z4_n0_out.layout.rank == 4 && z4_n0_out.layout.numel == 0
+}
+
+test "f64 autograd gradcheck on 3D ND @ 2D and 4D Q @ K^T" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 4096, 8192)
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // 1. 3D ND @ 2D: [2, 3, 4] @ [4, 5] -> [2, 3, 5]
+    let a3 = gen_pattern_f64(2 * 3 * 4, 301)
+    let b2 = gen_pattern_f64(4 * 5, 302)
+    let w3 = gen_pattern_f64(2 * 3 * 5, 303)
+    let rep3 = bloodspark.gradcheck.gradcheck_binary_f64(
+        mut pool,
+        mut tape,
+        mut grads,
+        [2, 3, 4],
+        a3,
+        [4, 5],
+        b2,
+        [2, 3, 5],
+        w3,
+        .MatMul,
+        cfg,
+    )?
+    assert rep3.passed
+
+    // 2. 4D Q @ K^T: Q [2, 2, 3, 4], K [2, 2, 3, 4], K^T = transpose(K, 2, 3) -> [2, 2, 3, 3]
+    let q_data = gen_pattern_f64(2 * 2 * 3 * 4, 304)
+    let k_data = gen_pattern_f64(2 * 2 * 3 * 4, 305)
+    let w4_data = gen_pattern_f64(2 * 2 * 3 * 3, 306)
+
+    // Gradcheck wrt Q
+    let rep_q = bloodspark.gradcheck.gradcheck_fn_f64(
+        mut pool,
+        mut tape,
+        mut grads,
+        [2, 2, 3, 4],
+        q_data,
+        cfg,
+        |mut p, mut t, q_var| {
+            let k_t = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 2, 3, 4], k_data)?
+            let k_var = bloodspark.autograd.tape_const(mut t, k_t)
+            let kt_var = bloodspark.autograd.matmul_view.var_transpose(mut t, k_var, 2, 3)?
+            let scores = bloodspark.autograd.matmul_view.var_matmul(mut p, mut t, q_var, kt_var)?
+            let w_t = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 2, 3, 3], w4_data)?
+            let w_var = bloodspark.autograd.tape_const(mut t, w_t)
+            let weighted = bloodspark.autograd.var_mul(mut p, mut t, scores, w_var)?
+            bloodspark.autograd.var_sum(mut p, mut t, weighted)?
+        },
+    )?
+    assert rep_q.passed
+
+    // Gradcheck wrt K
+    let rep_k = bloodspark.gradcheck.gradcheck_fn_f64(
+        mut pool,
+        mut tape,
+        mut grads,
+        [2, 2, 3, 4],
+        k_data,
+        cfg,
+        |mut p, mut t, k_var| {
+            let q_t = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 2, 3, 4], q_data)?
+            let q_var = bloodspark.autograd.tape_const(mut t, q_t)
+            let kt_var = bloodspark.autograd.matmul_view.var_transpose(mut t, k_var, 2, 3)?
+            let scores = bloodspark.autograd.matmul_view.var_matmul(mut p, mut t, q_var, kt_var)?
+            let w_t = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 2, 3, 3], w4_data)?
+            let w_var = bloodspark.autograd.tape_const(mut t, w_t)
+            let weighted = bloodspark.autograd.var_mul(mut p, mut t, scores, w_var)?
+            bloodspark.autograd.var_sum(mut p, mut t, weighted)?
+        },
+    )?
+    assert rep_k.passed
+}
