@@ -6,6 +6,16 @@
 
 ## Log
 
+### 2026-12-31 — BLIS-Blocked 6x16 f32 GEMM for Large Shapes (`cpu_gemm_f32_blocked`)
+- `cpu_gemm_f32_blocked` (`src/ops/matmul.blood`) runs f32 GEMM in BLIS loop order (`jc -> pc -> ic -> j-panel -> 6-row strip -> p`) with the 6x16 AVX2 FMA micro-kernel (12 accumulators). It packs one `kc = 128` by `nc = 256` B block (128 KB, stack) per `(jc, pc)` pass and one 6-row A strip (3 KB, stack) per strip, zero-padding the row tail. No heap allocations. The p-loop is single-step; there is no 2x unroll in this change.
+- Gate: `n % 16 == 0 && n >= 128 && m >= 64 && k >= 64 && m*k*n >= 4194304`. All other shapes, including `matmul_64`, stay on the previous `cpu_gemm_f32_ex` path.
+- Tests: `tests/unit/ops/matmul_tests.blood` adds 2 tests. The first checks four shapes against the naive oracle (`<= 1e-3`), covering `nc = 256` block boundaries, the `kc = 128` pass boundary, and an `m % 6 != 0` row tail. The second checks NN/NT/TN/TT parity, spot-checked entries, and zero heap growth in the matmul.
+- Verified: `./scripts/verify_release.sh` (full) exits `0`, `ALL RELEASE CHECKS PASSED`, 7/7 checks (`api.golden` `663` pub fns; `blood test --release` `263/263` passed; `0` lint findings; regression example bit-exact; external consumer smoke passed). Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL`.
+- Paired `1T` before/after, same window, `ops_blood` built from `b715188` (before) and from this change (after), alternating: `matmul_256` `309.70 µs -> 269.13 µs` (`-13.1%`, 4 pairs); `matmul_512` `2,448.42 µs -> 2,081.83 µs` (`-15.0%`, 4 pairs); `matmul_64` `5.70 µs -> 5.91 µs` (`+3.7%`, 12 pairs, on a path this change does not take; cause not isolated, likely code layout).
+- `benchmarks/run.py ops` (4 runs, `1T`, Blood-side medians): `matmul_64` `6.11 µs` (NumPy `5.23`, PyTorch `4.85`); `matmul_256` `288.65 µs` (NumPy `271.07`, PyTorch `270.91`); `matmul_512` `2,216.7 µs` (NumPy `2,099.5`, PyTorch `2,115.4`). Run-to-run spread on the same binary reaches about 24%; Blood was ahead of NumPy/PyTorch at `512` in run 1 and behind in runs 2-4. Treat the Blood-vs-NumPy/PyTorch ordering at `256`/`512` as not settled by these runs.
+- The assignment's recorded baseline (`5.22` / `289.18` / `2,285.07` µs) does not match this window's before-binary or the logged `2026-12-28` row (`10.18` / `564.23` / `4,454.98` µs); the same-window paired numbers above are the baseline used here.
+- Remaining gap: `matmul_64` still uses the old path. `matmul_256` and `matmul_512` are at roughly parity with NumPy/PyTorch `1T` in these runs, not clearly ahead.
+
 ### 2026-12-31 — Fused Last-Axis SIMD `vjp_softmax` / `vjp_log_softmax`
 - `vjp_softmax` / `vjp_log_softmax` (`src/autograd/reduce_act.blood`) take a fused SIMD path for `f32` and `f64` when `out` and `dout` are same-dtype, contiguous, and reduce over the last axis; the result is written directly into the returned `dx` slab. All other cases (strided or non-contiguous `dout`, non-last axis, mixed dtype) use the unchanged composed path.
 - `tests/unit/autograd/reduce_act_tests.blood` adds scalar-reference checks for `f32` and `f64` at row widths `1, 7, 8, 17` (scalar tail, exact-lane, mixed lane+tail), a composed-fallback check for non-contiguous and non-last-axis inputs, and a `@budget(max_heap_allocs: 0)` check over the fused VJPs on a warmed pool.

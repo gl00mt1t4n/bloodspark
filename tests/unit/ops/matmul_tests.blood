@@ -1000,3 +1000,96 @@ test "f64 autograd gradcheck on 3D ND @ 2D and 4D Q @ K^T" {
     )?
     assert rep_k.passed
 }
+
+test "L2-blocked BLIS GEMM (packed A strips + packed B blocks, zero-padded row tail) matches the naive oracle" {
+    // `cpu_gemm_f32_blocked` is gated on `n % 16 == 0 && n >= 128 && m >= 64 && k >= 64`
+    // with `m * k * n >= 4194304`. These shapes cross every block boundary it has:
+    // several `nc = 256` column blocks, the `kc = 128` pass boundary, `mc = 144`
+    // row blocks, and an `m % 6 != 0` zero-padded row tail.
+    let d_nc4 = check_2d_f32(64, 67, 1024, 21)?
+    let d_nc2 = check_2d_f32(256, 64, 272, 22)?
+    let d_tail5 = check_2d_f32(65, 65, 1024, 23)?
+    let d_kc2 = check_2d_f32(145, 129, 256, 24)?
+    // f32 accumulation order differs from the oracle by the kc/mc blocking, so
+    // the absolute bound is looser than the single-pass 1e-4 check above.
+    assert d_nc4 < 0.001
+    assert d_nc2 < 0.001
+    assert d_tail5 < 0.001
+    assert d_kc2 < 0.001
+}
+
+test "L2-blocked BLIS GEMM zero-copy NN/NT/TN/TT parity and zero heap growth" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 16777216, 16)
+    let m: u64 = 128
+    let k: u64 = 256
+    let n: u64 = 256
+    let a_data = Vec.with_capacity<f32>(m * k)
+    let b_data = Vec.with_capacity<f32>(k * n)
+    let i: u64 = 0
+    while i < m * k {
+        a_data.push((((i * 29 + 3) % 97).to_f32() - 48.0) * 0.02)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < k * n {
+        b_data.push((((j * 17 + 11) % 89).to_f32() - 44.0) * 0.02)
+        j += 1
+    }
+    let a = bloodspark.tensor.tensor_from_slice_f32(mut pool, [m, k], a_data)?
+    let b = bloodspark.tensor.tensor_from_slice_f32(mut pool, [k, n], b_data)?
+
+    // Transposed backing storage: a_src is [k, m] so transpose(0,1) is [m, k] (TN)
+    let a_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(a, 0, 1)?)?
+    let b_t_src = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.tensor.tensor_transpose(b, 0, 1)?)?
+    let a_t_view = bloodspark.tensor.tensor_transpose(a_t_src, 0, 1)?
+    let b_t_view = bloodspark.tensor.tensor_transpose(b_t_src, 0, 1)?
+
+    let mark_before = bloodspark.storage.pool_mark(pool)
+    let allocs_before = std.perf.heap_allocs()
+    let c_nn = tensor_matmul(mut pool, a, b)?
+    let mark_nn = bloodspark.storage.pool_mark(pool)
+    let c_nt = tensor_matmul(mut pool, a, b_t_view)?
+    let mark_nt = bloodspark.storage.pool_mark(pool)
+    let c_tn = tensor_matmul(mut pool, a_t_view, b)?
+    let mark_tn = bloodspark.storage.pool_mark(pool)
+    let c_tt = tensor_matmul(mut pool, a_t_view, b_t_view)?
+    let mark_tt = bloodspark.storage.pool_mark(pool)
+    let allocs_delta = std.perf.heap_allocs() - allocs_before
+
+    assert mark_nn.f32_used - mark_before.f32_used == m * n
+    assert mark_nt.f32_used - mark_nn.f32_used == m * n
+    assert mark_tn.f32_used - mark_nt.f32_used == m * n
+    assert mark_tt.f32_used - mark_tn.f32_used == m * n
+    assert allocs_delta == 0
+
+    let d_nn = bloodspark.tensor.tensor_data_f32(pool, c_nn)?
+    let d_nt = bloodspark.tensor.tensor_data_f32(pool, c_nt)?
+    let d_tn = bloodspark.tensor.tensor_data_f32(pool, c_tn)?
+    let d_tt = bloodspark.tensor.tensor_data_f32(pool, c_tt)?
+
+    // Spot-check strides of the blocked path against a k-ordered oracle: the
+    // first row, the last padded-row-tail row, and both corner columns.
+    let rows: [u64; 3] = [0, 126, 127]
+    let cols: [u64; 3] = [0, 255, 128]
+    let ri: u64 = 0
+    while ri < 3 {
+        let r = rows[ri]
+        let ci: u64 = 0
+        while ci < 3 {
+            let c = cols[ci]
+            let ref_v: f32 = 0.0
+            let p: u64 = 0
+            while p < k {
+                ref_v += a_data[r * k + p] * b_data[p * n + c]
+                p += 1
+            }
+            let idx = r * n + c
+            assert std.f32.abs(d_nn[idx] - ref_v) < 0.001
+            assert std.f32.abs(d_nt[idx] - ref_v) < 0.001
+            assert std.f32.abs(d_tn[idx] - ref_v) < 0.001
+            assert std.f32.abs(d_tt[idx] - ref_v) < 0.001
+            ci += 1
+        }
+        ri += 1
+    }
+}

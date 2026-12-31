@@ -74,6 +74,14 @@ priv fn cpu_gemm_f32_ex(
         return
     }
 
+    // Large square-ish shapes with 16-column-aligned `n` take the L2-blocked
+    // packed-A/packed-B path (`packed_b` would otherwise be re-read from the
+    // slab once per 16-column j-panel, and A re-read once per j-panel).
+    if n % 16 == 0 && n >= 128 && m >= 64 && k >= 64 && m * k * n >= 4194304 {
+        cpu_gemm_f32_blocked(mut slab, a_off, a_trans, b_off, b_trans, c_off, m, k, n)
+        return
+    }
+
     let kc: u64 = 128
     let zero = std.simd.f32x8.splat(0.0)
 
@@ -440,6 +448,228 @@ priv fn cpu_gemm_f32_ex(
         }
 
         pc += kc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BLIS L2-blocked f32 GEMM for large shapes.
+//
+// Loop order `jc -> pc -> ic -> j-panel -> 6-row strip -> p` so that
+//   * one packed B column block (`kc * nc` floats, L2-resident) is built per
+//     `(jc, pc)` pass and reused by every row strip, and
+//   * one packed 6-row A strip (`6 * kc` floats, L1-resident) is built per
+//     `(ic, pc)` pass and reused by every j-panel inside the block.
+//
+// Same 6x16 AVX2 FMA micro-kernel (12 YMM accumulators) as `cpu_gemm_f32_ex`,
+// stack panels only (zero heap allocations). Requires `n % 16 == 0`; callers
+// gate on that and fall back to `cpu_gemm_f32_ex` otherwise.
+priv fn cpu_gemm_f32_blocked(
+    mut slab: [f32],
+    a_off: u64,
+    a_trans: bool,
+    b_off: u64,
+    b_trans: bool,
+    c_off: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+) {
+    let kc: u64 = 128
+    let mc: u64 = 144
+    let packed_a: [f32; 768] = [0.0; 768] // 6 rows * 128 = 3 KB L1-resident strip
+    let packed_b: [f32; 32768] = [0.0; 32768] // 256 cols * 128 = 128 KB L2-resident block
+
+    let zero = std.simd.f32x8.splat(0.0)
+
+    let nc_cap: u64 = 32768 / 128
+    let nc = min_u64(n, nc_cap)
+
+    let jc: u64 = 0
+    while jc < n {
+        let ncb = min_u64(nc, n - jc)
+        let pc: u64 = 0
+        while pc < k {
+            let p_end = min_u64(pc + kc, k)
+            let p_len = min_u64(p_end - pc, kc)
+            let first_k = pc == 0
+
+            // Pack B[pc..p_end, jc..jc+ncb] panel-major: panel j occupies
+            // `packed_b[j * kc + p * 16 + jj]`.
+            let j: u64 = 0
+            while j < ncb {
+                let dst_base = j * kc
+                if !b_trans {
+                    let p: u64 = 0
+                    while p < p_len {
+                        let b_row = b_off + (pc + p) * n + jc + j
+                        let dst_p = dst_base + p * 16
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row), mut packed_b, dst_p)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row + 8), mut packed_b, dst_p + 8)
+                        p += 1
+                    }
+                } else {
+                    // B is stored as [N, K] row-major: B^T[p, jc+j+jj] == B[jc+j+jj, p]
+                    let jj: u64 = 0
+                    while jj < 16 {
+                        let b_row = b_off + (jc + j + jj) * k + pc
+                        let p: u64 = 0
+                        while p < p_len {
+                            packed_b[dst_base + p * 16 + jj] = slab[b_row + p]
+                            p += 1
+                        }
+                        jj += 1
+                    }
+                }
+                j += 16
+            }
+
+            let ic: u64 = 0
+            while ic < m {
+                let i_end = min_u64(ic + mc, m)
+                let i = ic
+
+                // --- 6-row strips against the packed B block (last strip zero-padded) ---
+                while i < i_end {
+                    let rows = min_u64(i_end - i, 6)
+                    // Pack the 6-row A strip for this (ic, pc) pass: row r lives at
+                    // `packed_a[r * kc + p]`, contiguous per row. Rows beyond `rows`
+                    // are zero-filled so the padded strip contributes an exact 0.0.
+                    if !a_trans {
+                        let a0_base = a_off + i * k + pc
+                        let r: u64 = 0
+                        while r < 6 {
+                            let dst = r * kc
+                            if r < rows {
+                                let src = a0_base + r * k
+                                let p: u64 = 0
+                                while p + 8 <= p_len {
+                                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, src + p), mut packed_a, dst + p)
+                                    p += 8
+                                }
+                                while p < p_len {
+                                    packed_a[dst + p] = slab[src + p]
+                                    p += 1
+                                }
+                            } else {
+                                let p: u64 = 0
+                                while p + 8 <= p_len {
+                                    std.simd.f32x8.store_slice(zero, mut packed_a, dst + p)
+                                    p += 8
+                                }
+                                while p < p_len {
+                                    packed_a[dst + p] = 0.0
+                                    p += 1
+                                }
+                            }
+                            r += 1
+                        }
+                    } else {
+                        // A is stored as [K, M] row-major: A^T[i+0..5, pc+p] are 6 contiguous floats
+                        let a_col = a_off + pc * m + i
+                        let p: u64 = 0
+                        while p < p_len {
+                            packed_a[p] = if rows > 0 { slab[a_col] } else { 0.0 }
+                            packed_a[kc + p] = if rows > 1 { slab[a_col + 1] } else { 0.0 }
+                            packed_a[2 * kc + p] = if rows > 2 { slab[a_col + 2] } else { 0.0 }
+                            packed_a[3 * kc + p] = if rows > 3 { slab[a_col + 3] } else { 0.0 }
+                            packed_a[4 * kc + p] = if rows > 4 { slab[a_col + 4] } else { 0.0 }
+                            packed_a[5 * kc + p] = if rows > 5 { slab[a_col + 5] } else { 0.0 }
+                            a_col += m
+                            p += 1
+                        }
+                    }
+
+                    let j2: u64 = 0
+                    while j2 < ncb {
+                        let c0_base = c_off + i * n + jc + j2
+                        let c1_base = c0_base + n
+                        let c2_base = c1_base + n
+                        let c3_base = c2_base + n
+                        let c4_base = c3_base + n
+                        let c5_base = c4_base + n
+
+                        let c00 = if first_k { zero } else { std.simd.f32x8.load_slice(slab, c0_base) }
+                        let c01 = if first_k { zero } else { std.simd.f32x8.load_slice(slab, c0_base + 8) }
+                        let c10 = if first_k || rows < 2 { zero } else { std.simd.f32x8.load_slice(slab, c1_base) }
+                        let c11 = if first_k || rows < 2 { zero } else { std.simd.f32x8.load_slice(slab, c1_base + 8) }
+                        let c20 = if first_k || rows < 3 { zero } else { std.simd.f32x8.load_slice(slab, c2_base) }
+                        let c21 = if first_k || rows < 3 { zero } else { std.simd.f32x8.load_slice(slab, c2_base + 8) }
+                        let c30 = if first_k || rows < 4 { zero } else { std.simd.f32x8.load_slice(slab, c3_base) }
+                        let c31 = if first_k || rows < 4 { zero } else { std.simd.f32x8.load_slice(slab, c3_base + 8) }
+                        let c40 = if first_k || rows < 5 { zero } else { std.simd.f32x8.load_slice(slab, c4_base) }
+                        let c41 = if first_k || rows < 5 { zero } else { std.simd.f32x8.load_slice(slab, c4_base + 8) }
+                        let c50 = if first_k || rows < 6 { zero } else { std.simd.f32x8.load_slice(slab, c5_base) }
+                        let c51 = if first_k || rows < 6 { zero } else { std.simd.f32x8.load_slice(slab, c5_base + 8) }
+
+                        let pb = j2 * kc
+                        let p: u64 = 0
+                        while p < p_len {
+                            let bp = pb + p * 16
+                            let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                            let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+
+                            let a0 = std.simd.f32x8.splat(packed_a[p])
+                            c00 = std.simd.f32x8.fma(a0, b0, c00)
+                            c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                            let a1 = std.simd.f32x8.splat(packed_a[kc + p])
+                            c10 = std.simd.f32x8.fma(a1, b0, c10)
+                            c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                            let a2 = std.simd.f32x8.splat(packed_a[2 * kc + p])
+                            c20 = std.simd.f32x8.fma(a2, b0, c20)
+                            c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                            let a3 = std.simd.f32x8.splat(packed_a[3 * kc + p])
+                            c30 = std.simd.f32x8.fma(a3, b0, c30)
+                            c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                            let a4 = std.simd.f32x8.splat(packed_a[4 * kc + p])
+                            c40 = std.simd.f32x8.fma(a4, b0, c40)
+                            c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                            let a5 = std.simd.f32x8.splat(packed_a[5 * kc + p])
+                            c50 = std.simd.f32x8.fma(a5, b0, c50)
+                            c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                            p += 1
+                        }
+
+                        // Padded rows carry no output: store only the `rows` valid rows.
+                        std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+                        std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+                        if rows > 1 {
+                            std.simd.f32x8.store_slice(c10, mut slab, c1_base)
+                            std.simd.f32x8.store_slice(c11, mut slab, c1_base + 8)
+                        }
+                        if rows > 2 {
+                            std.simd.f32x8.store_slice(c20, mut slab, c2_base)
+                            std.simd.f32x8.store_slice(c21, mut slab, c2_base + 8)
+                        }
+                        if rows > 3 {
+                            std.simd.f32x8.store_slice(c30, mut slab, c3_base)
+                            std.simd.f32x8.store_slice(c31, mut slab, c3_base + 8)
+                        }
+                        if rows > 4 {
+                            std.simd.f32x8.store_slice(c40, mut slab, c4_base)
+                            std.simd.f32x8.store_slice(c41, mut slab, c4_base + 8)
+                        }
+                        if rows > 5 {
+                            std.simd.f32x8.store_slice(c50, mut slab, c5_base)
+                            std.simd.f32x8.store_slice(c51, mut slab, c5_base + 8)
+                        }
+
+                        j2 += 16
+                    }
+                    i += 6
+                }
+
+                ic += mc
+            }
+
+            pc += kc
+        }
+        jc += nc
     }
 }
 
