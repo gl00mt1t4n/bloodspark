@@ -19,7 +19,7 @@ BloodSpark is a pure-Blood (`0.0.23`) N-D tensor, reverse-mode autograd, neural 
 | [`benchmarks/`](../../benchmarks/) | `bloodspark_bench.*`, `neural_shader_bench.*` + external harnesses | `1T` strict IEEE-754 micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`), MNIST, and neural-shader MLPs |
 | [`scripts/`](../../scripts/) | — | `verify_release.sh`, `check_api_golden.py`, and `parity/` (`diff_pytorch.py` + `runner.blood`) |
 
-Module-level unit and `pkg/verify` property tests live in sibling `*_tests.blood` files next to each module under `src/` (e.g., `src/ops/matmul_tests.blood`).
+Module-level unit tests live under `tests/unit/<subsys>/*_tests.blood` mirroring `src/` (e.g., `tests/unit/ops/matmul_tests.blood`).
 
 ---
 
@@ -77,7 +77,7 @@ These invariants are non-negotiable and mechanically checked by `blood check`, `
 ### 3.4 External `.Git` Consumer Rule (`dbg_in_external` & `test_deps`)
 - Downstream packages depend on BloodSpark via `.Git` (`caps: [.Fs, .Random]`).
 - Blood skips `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test library files (`dbg_in_external`).
-- **Rule:** Never place `test` blocks using `verify` or any `std.dbg` calls inside `lib.blood` or non-`*_tests.blood` files under `src/`. Place all unit/property tests in sibling `*_tests.blood` files or under `tests/`.
+- **Rule:** Never place `test` blocks using `verify` or any `std.dbg` calls inside `lib.blood` or `src/`. Place all unit/property tests under `tests/` (`tests/unit/<subsys>/*_tests.blood` for module unit tests).
 - Verified on every run by `./scripts/verify_release.sh` step `[4/6]`.
 
 ### 3.5 IEEE-754 `NaN` Propagation vs. Strict Typed Errors
