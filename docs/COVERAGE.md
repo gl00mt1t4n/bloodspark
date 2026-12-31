@@ -11,15 +11,15 @@
 | :--- | :--- |
 | `SHIPPED` | Implemented, exported in `lib.blood`, verified against PyTorch/NumPy (`f32 <= 1e-5`, `f64 <= 1e-12`), and complete for BloodSpark's core contract (`f32`/`f64`, CPU, unsigned `u64` shapes/axes). |
 | `PARTIAL` | Implemented and verified, but omits notable PyTorch parameters, overloads, return fields, or autograd wrappers (every omission is listed explicitly in `Missing vs. PyTorch / Target`). |
-| `NEEDED-V0.2` | Not yet implemented; required on the `v0.2` critical path (ViT on MNIST, Tiny Character GPT, multi-core CPU, `safetensors`). Targeted for the `v0.2` Attention & Transformers milestone. |
-| `DEFERRED` | Intentionally out of scope for `v0.2`; parked for `v0.3+` (see [`docs/roadmap.md`](./roadmap.md)). |
+| `NEEDED-V0.2` | Reserved status name required by `scripts/check_coverage.py`. No row uses it since `v0.2.0` shipped; every former `v0.2` item is either `SHIPPED` or re-filed as `DEFERRED`. |
+| `DEFERRED` | Intentionally out of scope for `v0.2.0`; parked for `v0.3+` or `v0.4` (see [`docs/roadmap.md`](./roadmap.md)). |
 
 ### Global Cross-Cutting Differences vs. PyTorch (Apply Across All Tables)
 
 To avoid repeating the same boilerplate on every row, these architectural constraints apply uniformly across `v0.2.0`: <!-- x-release-please-version -->
 
 1. **DTypes:** `DType.F32` and `DType.F64` only. No `f16`, `bf16`, `int64`, `int32`, `uint8`, `bool`, or complex tensors. No mixed-dtype auto-promotion (`a.dtype != b.dtype` fails with `DtypeMismatch`). Integer indices live in raw Blood slices (`[u64]`) or `Vec<u64>`.
-2. **Device & Threads:** Single-threaded CPU only (`v0.2` adds the device/multi-core seam). No `device=` argument.
+2. **Device & Threads:** Single-threaded CPU only (device/multi-core seam parked for `v0.4`). No `device=` argument.
 3. **Shapes & Axes:** Stack-inline `Layout` with `MAX_RANK = 8` (`RankOverflow` above 8D). All `axis`, `d0`/`d1`, `new_dims`, `order`, `start`/`len`/`step` parameters are unsigned `u64` — no negative axis indexing (`-1`) and no `-1` inferred dimension in `view`/`reshape`.
 4. **Arena, Effects & In-Place Ops:** Callers pass `mut pool: StoragePool` (and `mut tape: Tape` for autograd). Pure math takes zero host capabilities; RNG/FS ops declare explicit `needs { std.sys.Random | std.sys.Fs }`. No `out=` kwargs and no in-place `*_` tensor ops (only optimizer updates mutate parameter slabs in place).
 5. **Strict Error Contracts (`20` `EXPECTED_DIFFS` in `diff_pytorch.py`):** Empty `mean` / `mean_axis` returns typed `EmptyReduction` instead of silent `NaN`; 0-D scalar `axis=0` reductions and `softmax`/`log_softmax` return `AxisOutOfBounds` instead of succeeding.
@@ -31,7 +31,7 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | # | Subsystem | `SHIPPED` | `PARTIAL` | `NEEDED-V0.2` | `DEFERRED` | Total |
 | :-: | :--- | ---: | ---: | ---: | ---: | ---: |
 | 1 | Tensors, Creation, Storage & Views | 11 | 15 | 0 | 9 | 35 |
-| 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 1 | 12 | 24 |
+| 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 0 | 13 | 24 |
 | 3 | Activations | 3 | 4 | 0 | 6 | 13 |
 | 4 | Reductions & Linear Algebra | 2 | 8 | 0 | 11 | 21 |
 | 5 | Indexing, Shape & Masking | 4 | 3 | 0 | 13 | 20 |
@@ -39,14 +39,14 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 7 | `nn` Layers & Modules | 0 | 7 | 0 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 1 | 2 | 0 | 7 | 10 |
-| 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **32** | **55** | **5** | **90** | **182** |
+| 10 | I/O, Data, Random & Hardware/DTypes | 4 | 2 | 0 | 11 | 17 |
+| | **Total** | **33** | **55** | **0** | **94** | **182** |
 
 ---
 
 ## Bucket 2 — Real Semantic Traps & Divergences Fix Queue
 
-Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=`), these `PARTIAL` rows hide real behavioral or performance traps. These `PARTIAL` rows hide real behavioral or performance traps and are queued to be fixed opportunistically as `v0.2` touches adjacent modules:
+Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=`), these `PARTIAL` rows hide real behavioral or performance traps. These `PARTIAL` rows hide real behavioral or performance traps and are queued to be fixed opportunistically as later milestones touch adjacent modules:
 
 | Priority | Surface | Trap / Divergence | Target Area |
 | :---: | :--- | :--- | :--- |
@@ -58,28 +58,28 @@ Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=
 
 ---
 
-## `v0.2` Critical Path (Minimal Primitives for ViT on MNIST & Tiny Character GPT)
+## `v0.2.0` Shipped Critical Path (ViT on MNIST & Tiny Character GPT)
 
-Everything required to train `examples/vit_mnist.blood` (`v0.2`) and `examples/tiny_gpt.blood` (`v0.2`) end-to-end in pure Blood with `@budget(max_heap_allocs: 0)` steps, plus ``v0.2`` scale & weight interop:
+Everything required to train `examples/vit_mnist.blood` and `examples/tiny_gpt.blood` end-to-end in pure Blood with `@budget(max_heap_allocs: 0)` steps shipped in `v0.2.0`. Items 10-12 were planned for this milestone and moved to `v0.4`.
 
-| Priority | Target | Primitive | Proposed Module & Root Exports (`lib.blood`) | Needed By |
+| # | Status | Primitive | Root exports (`lib.blood`) | Needed By |
 | :---: | :---: | :--- | :--- | :--- |
-| 1 | `v0.2` | `LayerNorm` & `RMSNorm` (fwd + VJP) | `src/nn/norm.blood` -> `layer_norm_*`, `rms_norm_*` | ViT, Tiny GPT, `TransformerBlock` |
-| 2 | `v0.2` | `gelu` (`tanh` & exact `erf`) + VJP | `src/ops/activation.blood` + `src/autograd/reduce_act.blood` -> `gelu`, `var_gelu` | ViT MLP, Tiny GPT MLP |
-| 3 | `v0.2` | `Embedding` table + scatter-add VJP | `src/nn/embedding.blood` -> `embedding_init_*`, `embedding_bind`, `embedding_forward`, `embedding_eval` | Tiny GPT tokens + pos emb, ViT pos emb |
-| 4 | `v0.2` | `triu`, `tril`, `causal_mask`, `masked_fill` + VJP | `src/ops/mask.blood` + `src/autograd/` -> `triu`, `tril`, `causal_mask`, `masked_fill`, `var_masked_fill` | Causal self-attention in Tiny GPT |
-| 5 | `v0.2` | `cat` (concat along axis) + VJP | `src/ops/shape.blood` (or `src/ops/mask.blood`) -> `cat`, `var_cat` | ViT `[CLS]` token prepend *(skippable only if ViT uses global mean-pool over patches)* |
-| 6 | `v0.2` | `MultiHeadAttention` (`Q/K/V/O` + SDPA) | `src/nn/attention.blood` -> `mha_init_*`, `mha_bind`, `mha_forward`, `mha_eval` | ViT, Tiny GPT |
-| 7 | `v0.2` | Pre-Norm `TransformerBlock` | `src/nn/transformer.blood` -> `transformer_block_init_*`, `transformer_block_bind`, `transformer_block_forward` | ViT, Tiny GPT |
-| 8 | `v0.2` | `clip_grad_norm` (in-place over `GradStore`) | `src/nn/optim.blood` -> `clip_grad_norm` | Transformer training stability (ViT + GPT) |
-| 9 | `v0.2` | `pow_scalar` / `rsqrt` (or `sqrt` + `div`) & `topk` / sampling | `src/ops/unary.blood` (`rsqrt` optional helper), `examples/tiny_gpt.blood` or `src/ops/reduce.blood` (`topk`) | `LayerNorm`/`RMSNorm` speed + GPT temperature/top-k decoding |
-| 10 | `v0.2` | `Storage` / `DType` / `Device` seam | `src/core/storage.blood` (internal backend trait/enum seam) | Multi-core CPU (`v0.2`) & future GPU |
-| 11 | `v0.2` | Multi-core CPU backend dispatch | `src/ops/` backend dispatch via Blood task pools | Parallel GEMM / attention / large batches |
-| 12 | `v0.2` | Native `safetensors` reader & writer | `src/io/safetensors.blood` -> `save_safetensors`, `load_safetensors` | HF / PyTorch weight interop *(note: transpose `Linear` `[in, out]` <-> `[out, in]`)* |
+| 1 | `SHIPPED` | `LayerNorm` & `RMSNorm` (fwd + VJP) | `layernorm_forward`, `rmsnorm_forward`, `layernorm_init_f32`, `rmsnorm_init_f32` | ViT, Tiny GPT, `TransformerBlock` |
+| 2 | `SHIPPED` | `gelu` (`tanh` & exact `erf`) + VJP | `gelu`, `gelu_tanh`, `var_gelu` | ViT MLP, Tiny GPT MLP |
+| 3 | `SHIPPED` | `Embedding` table + scatter-add VJP | `embedding_init_f32`, `embedding_bind`, `embedding_forward`, `embedding_eval` | Tiny GPT tokens + pos emb, ViT pos emb |
+| 4 | `SHIPPED` | `triu`, `tril`, `causal_mask_f32`, `masked_fill` + VJP | `triu`, `tril`, `causal_mask_f32`, `masked_fill`, `var_masked_fill` | Causal self-attention in Tiny GPT |
+| 5 | `SHIPPED` | Two-input concat (`cat2`) + VJP | `cat2`, `var_cat2` | ViT `[CLS]` token prepend |
+| 6 | `SHIPPED` | `MultiHeadAttention` (`Q/K/V/O` + SDPA) | `mha_init_f32`, `mha_bind`, `mha_forward`, `mha_eval`, `sdpa`, `var_sdpa` | ViT, Tiny GPT |
+| 7 | `SHIPPED` | Pre-Norm `TransformerBlock` | `transformer_block_init_f32`, `transformer_block_bind`, `transformer_block_forward`, `transformer_block_eval` | ViT, Tiny GPT |
+| 8 | `SHIPPED` | `clip_grad_norm` (global L2 over `GradStore`) | `clip_grad_norm` | Transformer training stability (ViT + GPT) |
+| 9 | `SHIPPED` | Host-side sampling: `sample_logits` (temperature + top-k), `sample_greedy` | `sample_logits`, `sample_greedy` | Tiny GPT decoding |
+| 10 | `DEFERRED` | `Storage` / `DType` / `Device` seam | — | Multi-core CPU & GPU (`v0.4`) |
+| 11 | `DEFERRED` | Multi-core CPU backend dispatch | — | Parallel GEMM / attention / large batches (`v0.4`) |
+| 12 | `DEFERRED` | Native `safetensors` reader & writer | — | HF / PyTorch weight interop (`v0.4`; note: transpose `Linear` `[in, out]` <-> `[out, in]`) |
 
 ### What We Consciously Leave `PARTIAL` in `v0.2`
 
-To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships focused versions of these primitives and records the exact omissions:
+To avoid scope creep while keeping zero illusions, `v0.2.0` shipped focused versions of these primitives and records the exact omissions:
 - **`LayerNorm` / `RMSNorm`:** Last-axis normalization only (`normalized_shape = [D]`); no arbitrary trailing-tuple normalization, no `elementwise_affine=False` toggle unless needed.
 - **`Embedding`:** Contiguous `[vocab_size, embed_dim]` table + `[u64]` indices + scatter-add VJP; no `padding_idx`, `max_norm`, `norm_type`, `scale_grad_by_freq`, or `sparse=True`.
 - **`masked_fill` / `causal_mask`:** Float/u8 mask tensor or specialized upper-triangular causal mask; no general `bool` `Tensor` dtype yet.
@@ -124,7 +124,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `Tensor.flatten` / `unflatten` | `DEFERRED` | — | — | Emulate via `reshape` / `var_reshape` |
 | `Tensor.repeat` / `tile` | `DEFERRED` | — | — | Emulate via `broadcast_to` + `contiguous` |
 | `Tensor.expand_as` | `DEFERRED` | — | — | Emulate via `broadcast_to(t, other.layout.shape)` |
-| `Tensor.to` / `type` / `cast` | `DEFERRED` | — | — | No `f32 <-> f64` cast op or device transfer yet (`v0.2` seam first) |
+| `Tensor.to` / `type` / `cast` | `DEFERRED` | — | — | No `f32 <-> f64` cast op or device transfer yet (parked for `v0.4` with the `Storage`/`Device` seam) |
 | `Tensor.detach` (eager) | `SHIPPED` | `var_detach` (`lib.blood` -> `src/autograd/tape.blood`) | PublicUnit | Lives on `Var` (eager `Tensor` has no tape attachment by design) |
 | `torch.isfinite` / `isnan` / `isinf` | `DEFERRED` | — | — | Blocked on `bool` tensor dtype (`v0.3+`) |
 | `torch.allclose` / `isclose` / `equal` | `DEFERRED` | — | — | Test helpers only; no public tensor comparison ops (`v0.3+`) |
@@ -146,11 +146,11 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.log` | `PARTIAL` | `log`, `var_log` (`lib.blood` -> `src/ops/unary.blood`, `src/autograd/tape.blood`) | Live PT fwd+bwd, `f64` gradcheck | Natural `ln` only; missing `log2`, `log10`, `log1p`, `expm1` |
 | Scalar add (`x + s`) | `PARTIAL` | `add_scalar_f32`, `add_scalar_f64`, `var_add_scalar_f32`, `var_add_scalar_f64` (`lib.blood` -> `src/ops/unary.blood`) | Live PT fwd+bwd, `f64` gradcheck, 500-trial `pkg/verify` | Dtype-split functions (`_f32`/`_f64`); no operator overloading |
 | Scalar mul (`x * s`) | `PARTIAL` | `mul_scalar_f32`, `mul_scalar_f64`, `var_mul_scalar_f32`, `var_mul_scalar_f64` (`lib.blood` -> `src/ops/unary.blood`) | Live PT fwd+bwd, `f64` gradcheck, 500-trial `pkg/verify` | Dtype-split functions (`_f32`/`_f64`); no `div_scalar` (use `mul_scalar(1/s)`) |
-| `torch.rsqrt` | `NEEDED-V0.2` | — (`src/ops/unary.blood` helper for `v0.2` `LayerNorm`/`RMSNorm`) | — | Fast `1 / sqrt(x + eps)` path for `LayerNorm` & `RMSNorm` (`v0.2`) |
+| `torch.rsqrt` | `DEFERRED` | — | — | Standalone op parked for `v0.3+`; `LayerNorm` & `RMSNorm` ship without it in `v0.2.0` |
 | `torch.pow` / `square` | `DEFERRED` | — | — | Not implemented (only `mul(x, x)` for square; upstream Blood issue tracks scalar `powi`) |
 | `torch.clamp` / `clip` | `DEFERRED` | — | — | Not implemented (internal `select` clamp exists inside `losses.blood` only) |
 | `torch.sin` / `cos` | `DEFERRED` | — | — | Not implemented (needed later for `RotaryEmbedding` / sinusoidal PE) |
-| `torch.erf` | `DEFERRED` | — | — | Exact `erf` helper will land internally for `gelu` (`v0.2`); standalone op deferred |
+| `torch.erf` | `DEFERRED` | — | — | Exact `erf` ships internally inside `gelu` (`v0.2.0`); standalone op deferred |
 | `torch.sign` | `DEFERRED` | — | — | Not implemented as standalone op |
 | `torch.floor` / `ceil` / `round` | `DEFERRED` | — | — | Not implemented |
 | `torch.maximum` / `minimum` | `DEFERRED` | — | — | Elementwise two-tensor max/min not implemented |
@@ -197,10 +197,10 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.dot` / `mv` / `mm` / `bmm` | `SHIPPED` | Subsumed by `matmul` / `var_matmul` (`src/ops/matmul.blood`) | Live PT fwd+bwd | No separate rank-restricted `mm`/`bmm`/`dot` wrappers (unified in `matmul`) |
 | `torch.min` / `argmin` | `DEFERRED` | — | — | Not implemented (emulable via `-max(-x)`) |
 | `torch.prod` / `cumsum` / `cumprod` | `DEFERRED` | — | — | Not implemented |
-| `torch.var` / `std` | `DEFERRED` | — | — | Internal variance computed inside `LayerNorm` (`v0.2`); standalone `var`/`std` (`correction=`) deferred |
+| `torch.var` / `std` | `DEFERRED` | — | — | Internal variance computed inside `LayerNorm` (`v0.2.0`); standalone `var`/`std` (`correction=`) deferred |
 | `torch.logsumexp` | `DEFERRED` | — | — | Internal to `log_softmax` / `cross_entropy_indices`; standalone op deferred |
-| `torch.topk` / `sort` / `argsort` | `DEFERRED` | — | — | Scalar/host top-k sampling helper sufficient for `tiny_gpt.blood` (`v0.2`); tensor `topk`/`sort` deferred |
-| `torch.linalg.norm` / `vector_norm` | `DEFERRED` | — | — | `clip_grad_norm` (`v0.2`/`v0.2`) computes global L2 norm; general `ord` norms deferred |
+| `torch.topk` / `sort` / `argsort` | `DEFERRED` | — | — | Host-side top-k sampling (`sample_logits`) ships for `tiny_gpt.blood` in `v0.2.0`; tensor `topk`/`sort` deferred |
+| `torch.linalg.norm` / `vector_norm` | `DEFERRED` | — | — | `clip_grad_norm` (`v0.2.0`) computes global L2 norm; general `ord` norms deferred |
 | `torch.einsum` | `DEFERRED` | — | — | Parked for `v0.3+` ([`docs/roadmap.md`](./roadmap.md)) |
 | `torch.addmm` / `baddbmm` | `DEFERRED` | — | — | Fused `Linear` GEMM+bias epilogue tracked as planned optimization |
 | `torch.linalg.inv` / `solve` / `svd` / `qr` / `cholesky` | `DEFERRED` | — | — | Dense matrix decompositions out of scope for `v0.2` |
@@ -224,7 +224,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.stack` | `DEFERRED` | — | — | Composable from `unsqueeze` + `cat`; standalone op deferred |
 | `torch.split` / `torch.chunk` / `torch.unbind` | `DEFERRED` | — | — | Emulable via `slice` / `var_slice` (e.g. splitting fused QKV); convenience wrappers deferred |
 | `torch.gather` (general N-D) | `DEFERRED` | — | — | Specialized gather exists inside `cross_entropy_indices`; general N-D `gather` deferred |
-| `torch.scatter` / `scatter_add` (general N-D) | `DEFERRED` | — | — | Specialized row scatter-add will live in `Embedding` VJP (`v0.2`); general N-D deferred |
+| `torch.scatter` / `scatter_add` (general N-D) | `DEFERRED` | — | — | Specialized row scatter-add ships in the `Embedding` VJP (`v0.2.0`); general N-D deferred |
 | `torch.where` | `DEFERRED` | — | — | Blocked on `bool` tensor dtype (`v0.3+`) |
 | `torch.nonzero` / boolean mask indexing (`x[mask]`) | `DEFERRED` | — | — | Dynamic output shape + `bool` dtype (`v0.3+`) |
 | `F.pad` | `DEFERRED` | — | — | Needed for `Conv2d` (`v0.3+` / `N1`) |
@@ -325,11 +325,11 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | Native Checkpoint Save/Load (`torch.save`/`load` equiv.) | `SHIPPED` | `checkpoint_new`, `checkpoint_add_tensor`, `checkpoint_add_meta_u64`, `checkpoint_add_linear`, `checkpoint_add_rmsnorm`, `checkpoint_add_layernorm`, `checkpoint_add_embedding`, `checkpoint_add_adamw`, `checkpoint_add_sgd`, `checkpoint_get_tensor`, `checkpoint_get_meta_u64`, `checkpoint_get_linear`, `checkpoint_get_rmsnorm`, `checkpoint_get_layernorm`, `checkpoint_get_embedding`, `checkpoint_restore_adamw_param`, `checkpoint_restore_adamw_linear`, `checkpoint_restore_sgd_param`, `checkpoint_restore_sgd_linear`, `encode_checkpoint`, `decode_checkpoint`, `save_checkpoint`, `load_checkpoint` (`lib.blood` -> `src/io/checkpoint.blood`) | Atomic `Fs.write_atomic`, SHA-256 trailer, `errdefer` pool rollback, bit-exact train->save->load->resume | Native `BSPK` v1 binary format (`meta_u64` only); positional optimizer state keys (`$prefix.0`, `$prefix.1`, ...) break if registration order changes; no `MHA`/`TransformerBlock` helpers yet|
 | Deterministic Seeded RNG (`torch.manual_seed` / `Generator`) | `SHIPPED` | `bloodspark.rng.SeededRandom(seed)` (`src/core/rng.blood`) | Bit-exact replay via `provide SeededRandom(seed)` + `Atomic<u64>` SplitMix64 counter (`0` heap allocs) | Effect-scoped (`needs { std.sys.Random }`) rather than mutable global state |
 | Library Version | `PARTIAL` | `version()` (`lib.blood`) | PublicUnit, `check_version_sync.py` | Returns `"0.2.0"`; no `torch.cuda.is_available()` / build-info introspection | <!-- x-release-please-version -->
-| `Storage` / `DType` / `Device` Abstraction | `PARTIAL` | `DType.{F32, F64}`, `StoragePool` (`src/core/storage.blood`) | Quint model (`formal/storage_pool.qnt`) | Hardcoded CPU `f32`/`f64` slabs today; backend/device seam scheduled in `v0.2` |
-| Multi-Core CPU Threading (`torch.set_num_threads`) | `NEEDED-V0.2` | — (`v0.2`) | — | Single-threaded CPU only today; parallel CPU backend dispatch via Blood task pools in `v0.2` |
-| `safetensors` Reader & Writer | `NEEDED-V0.2` | — (`src/io/safetensors.blood`, `v0.2`) | — | Zero-FFI native `safetensors` interop with PyTorch / HuggingFace weights |
-| `Storage` / `DType` / `Device` Seam Refactor | `NEEDED-V0.2` | — (`src/core/storage.blood`, `v0.2`) | — | Clean backend seam decoupling ops from concrete `StoragePool` slabs |
-| `BSPK` Checkpoint & Optimizer Helpers for `v0.2` Transformer Modules | `NEEDED-V0.2` | — (`src/io/checkpoint.blood`, `src/nn/optim.blood`, `v0.2`) | — | `checkpoint_add_*`/`get_*` and `adamw_add_*` helpers for `LayerNorm`, `RMSNorm`, `Embedding`, `MultiHeadAttention`, `TransformerBlock` |
+| `Storage` / `DType` / `Device` Abstraction | `PARTIAL` | `DType.{F32, F64}`, `StoragePool` (`src/core/storage.blood`) | Quint model (`formal/storage_pool.qnt`) | Hardcoded CPU `f32`/`f64` slabs today; backend/device seam parked for `v0.4` |
+| Multi-Core CPU Threading (`torch.set_num_threads`) | `DEFERRED` | — | — | Single-threaded CPU only in `v0.2.0`; parallel CPU backend dispatch via Blood task pools parked for `v0.4` |
+| `safetensors` Reader & Writer | `DEFERRED` | — | — | Not in `v0.2.0`; zero-FFI `safetensors` interop with PyTorch / HuggingFace weights parked for `v0.4` |
+| `Storage` / `DType` / `Device` Seam Refactor | `DEFERRED` | — | — | Not in `v0.2.0`; clean backend seam decoupling ops from concrete `StoragePool` slabs parked for `v0.4` |
+| `BSPK` Checkpoint & Optimizer Helpers for Transformer Modules | `SHIPPED` | `checkpoint_add_layernorm`, `checkpoint_add_rmsnorm`, `checkpoint_add_embedding`, `checkpoint_add_mha`, `checkpoint_add_transformer_block`, `adamw_add_transformer_block` | — | Save/load and AdamW state for `LayerNorm`, `RMSNorm`, `Embedding`, `MultiHeadAttention`, `TransformerBlock` (`get_*` counterparts included) |
 | `torch.float16` / `torch.bfloat16` | `DEFERRED` | — | — | Parked for `v0.3+` (`N4` in [`docs/roadmap.md`](./roadmap.md)) |
 | `torch.int8` / `uint8` / Quantization | `DEFERRED` | — | — | Parked for `v0.3+` (`N4` in [`docs/roadmap.md`](./roadmap.md)) |
 | `torch.int64` / `torch.bool` Tensors | `DEFERRED` | — | — | Indices currently passed as `[u64]` / `Vec<u64>` (`v0.3+`) |

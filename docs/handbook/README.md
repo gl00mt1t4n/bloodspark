@@ -16,7 +16,7 @@ Start here to navigate the BloodSpark repository, understand its architecture an
 
 | Path | Role | Index / Entry |
 | :--- | :--- | :--- |
-| `lib.blood` | Flat root public API (`bloodspark.*`, `168` forwarding `pub fn`s) | [`../../lib.blood`](../../lib.blood) |
+| `lib.blood` | Flat root public API (`bloodspark.*`, `247` forwarding `pub fn`s) | [`../../lib.blood`](../../lib.blood) |
 | `src/` | Pure-Blood runtime library (`core/`, `ops/`, `autograd/`, `nn/`, `io/`) | [`../../src/README.md`](../../src/README.md) |
 | `tests/` | Cross-module suites (`api/`, `integration/`, `invariants/`, `language/`, `parity/`) | [`../../tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) |
 | `examples/` | Standalone runnable pure-Blood programs (`regression`, `mnist`) | [`../../examples/README.md`](../../examples/README.md) |
@@ -43,7 +43,7 @@ Index: [`../adr/README.md`](../adr/README.md)
 | File | Enforced By | What It Tracks |
 | :--- | :--- | :--- |
 | [`tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) | `blood test` (`api_manifest_tests.blood`) | Every `pub fn` in `lib.blood`, its category, test file wiring, tier, and `diff` (`var_<name>`) symmetry |
-| [`tests/invariants/api.golden`](../../tests/invariants/api.golden) | `scripts/check_api_golden.py` & `verify_release.sh` `[5/7]` | Normalized signatures of all `pub fn`s across `lib.blood` and non-test `src/**/*.blood` |
+| [`tests/invariants/api.golden`](../../tests/invariants/api.golden) | `scripts/check_api_golden.py` & `verify_release.sh` `[1/7]` | Normalized signatures of all `pub fn`s across `lib.blood` and non-test `src/**/*.blood` |
 | [`package.blood`](../../package.blood) & [`package.lock`](../../package.lock) | `blood pkg` / `blood check` | Package version and `test_deps` (`verify`) |
 | [`workspace.blood`](../../workspace.blood) | `blood` workspace commands | Workspace members (`.`, `benchmarks/blood`, `benchmarks/neural_shaders`, `examples`, `scripts/parity`) |
 | [`.github/CODEOWNERS`](../../.github/CODEOWNERS) | GitHub PR review routing | Ownership of public API, invariants, governance, CI, ADRs, and handbook |
@@ -61,7 +61,7 @@ blood test --release
 # Full 7-step deterministic release gate (required before every PR)
 ./scripts/verify_release.sh
 # Optional flags: --with-bench (also runs mlp_step micro-benchmark),
-# --skip-hygiene (skips step [7/7] for pre-untrack local runs)
+# --skip-hygiene (skips step [3/7] for pre-untrack local runs)
 
 # Verify or regenerate the public API golden snapshot
 python3 scripts/check_api_golden.py

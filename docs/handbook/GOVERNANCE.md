@@ -14,7 +14,7 @@ Every non-trivial issue should state:
 1. **Acceptance Criteria:** Exact observable outcomes (tests, parity tolerances, `1T` benchmark targets, API surface).
 2. **Non-Goals:** Explicit boundaries on what is out of scope for that issue so PRs stay focused and reviewable.
 
-Optional GitHub Projects boards can group issues into milestone tracks (`v0.2`, `v0.3`, `v0.4` per [`docs/roadmap.md`](../roadmap.md)), while the issue itself remains the source of truth for scope.
+Optional GitHub Projects boards can group issues into milestone tracks (`v0.3`, `v0.4` per [`docs/roadmap.md`](../roadmap.md)), while the issue itself remains the source of truth for scope.
 
 ---
 
@@ -96,13 +96,13 @@ Every PR, CI run, Blood toolchain upgrade, and tagged release executes the same 
 
 | Step | Check | What It Guarantees |
 | :--- | :--- | :--- |
-| **`[1/7]`** | `blood pkg fetch && blood check && blood lint` | Clean compilation across the workspace with `0` lint findings |
-| **`[2/7]`** | `blood test --release` | Full unit, PyTorch/NumPy parity, `f64` gradcheck, invariant/manifest, and integration suites pass in release mode |
-| **`[3/7]`** | `blood run bloodspark_examples.regression.main --release` | Standalone example converges, replays bit-exact, and obeys `@budget(max_heap_allocs: 0)` |
-| **`[4/7]`** | External `.Git` consumer smoke test | Fresh temp Blood package depending on BloodSpark via `.Git` (`caps: [.Fs, .Random]`) compiles and passes a `0`-alloc AdamW training step |
-| **`[5/7]`** | `python3 scripts/check_api_golden.py` | Every `pub fn` signature across `lib.blood` and non-test `src/**/*.blood` matches `tests/invariants/api.golden` |
-| **`[6/7]`** | `python3 scripts/check_version_sync.py` | Version strings stay synchronized across `package.blood`, `lib.blood`, and Release Please metadata |
-| **`[7/7]`** | Public repo hygiene & private-leak guard | Zero local-only workflow files or private filesystem paths are tracked in git |
+| **`[1/7]`** | `python3 scripts/check_api_golden.py` & `python3 scripts/check_coverage.py` | Every `pub fn` signature across `lib.blood` and `src/**/*.blood` matches `tests/invariants/api.golden`, and the PyTorch coverage ledger is in sync |
+| **`[2/7]`** | `python3 scripts/check_version_sync.py` & `python3 scripts/check_toolchain_sync.py` | Version strings stay synchronized across `package.blood`, `lib.blood`, and Release Please metadata; the pinned Blood toolchain matches |
+| **`[3/7]`** | Public repo hygiene & private-leak guard | Zero local-only workflow files or private filesystem paths are tracked in git (skippable only with `--skip-hygiene`) |
+| **`[4/7]`** | `blood pkg fetch && blood check && blood lint` | Clean compilation across the workspace with `0` lint findings |
+| **`[5/7]`** | `blood test --release` | Full unit, PyTorch/NumPy parity, `f64` gradcheck, invariant/manifest, and integration suites pass in release mode |
+| **`[6/7]`** | `blood run bloodspark_examples.regression.main --release` | Standalone example converges, replays bit-exact, and obeys `@budget(max_heap_allocs: 0)` |
+| **`[7/7]`** | External `.Git` consumer smoke test | Fresh temp Blood package depending on BloodSpark via `.Git` (`caps: [.Fs, .Random]`) compiles and passes a `0`-alloc AdamW training step |
 
 Optional flag: `./scripts/verify_release.sh --with-bench` additionally runs the parity-gated `mlp_step` micro-benchmark.
 

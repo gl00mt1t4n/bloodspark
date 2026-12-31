@@ -8,7 +8,7 @@ BloodSpark is a pure-Blood (`0.0.23`) N-D tensor, reverse-mode autograd, neural 
 
 | Path | Namespace(s) | Responsibility |
 | :--- | :--- | :--- |
-| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (`168` zero-overhead forwarding `pub fn`s) |
+| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (`247` zero-overhead forwarding `pub fn`s) |
 | [`src/core/`](../../src/core/) | `bloodspark.{layout,storage,tensor,rng}` | Strided N-D `Layout`, generational `StoragePool` arena, `Tensor` views, deterministic `SeededRandom` |
 | [`src/ops/`](../../src/ops/) | `bloodspark.ops.{elemwise,unary,reduce,activation,matmul}` | Pure-Blood `std.simd` AVX2 compute kernels (`f32`/`f64`) plus general strided fallbacks |
 | [`src/autograd/`](../../src/autograd/) | `bloodspark.autograd`, `bloodspark.autograd.{reduce_act,matmul_view}`, `bloodspark.gradcheck` | Pre-allocated Wengert `Tape`, `GradStore`, VJPs, and `f64` central finite-difference `gradcheck` |
@@ -79,7 +79,7 @@ These invariants are non-negotiable and mechanically checked by `blood check`, `
 - Downstream packages depend on BloodSpark via `.Git` (`caps: [.Fs, .Random]`).
 - Blood skips `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test library files (`dbg_in_external`).
 - **Rule:** Never place `test` blocks using `verify` or any `std.dbg` calls inside `lib.blood` or `src/`. Place all unit/property tests under `tests/` (`tests/unit/<subsys>/*_tests.blood` for module unit tests).
-- Verified on every run by `./scripts/verify_release.sh` step `[4/6]`.
+- Verified on every run by `./scripts/verify_release.sh` step `[7/7]`.
 
 ### 3.5 IEEE-754 `NaN` Propagation vs. Strict Typed Errors
 - See [ADR 0003](../adr/0003-strict-typed-errors-over-silent-nan.md).
