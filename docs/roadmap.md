@@ -47,15 +47,17 @@ Every micro-benchmark where BloodSpark trails C, Rust, `candle`, NumPy, or PyTor
 
 For the full CI-verified PyTorch surface ledger (exact `SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED` status and missing kwargs), see [`docs/COVERAGE.md`](./COVERAGE.md).
 
-### `v0.2` — Attention, Transformers, Multi-Core CPU & `safetensors`
+### `v0.2` — Attention, Transformers, ViT & Tiny GPT
 - Normalization (`RMSNorm`, `LayerNorm`), `GELU`, `Embedding`, causal masking (`triu`/`tril`/`masked_fill`), `cat`, `clip_grad_norm`, composable `MultiHeadAttention`, and Pre-Norm `TransformerBlock`.
 - End-to-end pure-Blood proofs: Vision Transformer (ViT) on MNIST and Tiny Character GPT.
-- `Storage` / `DType` / `Device` seam, multi-core CPU backend dispatch via Blood task pools, and native `safetensors` reader/writer.
 
-### `v0.3` — Vision (`Conv2d`), Kernel Closure & Low Precision
+### `v0.3` — Vision (`Conv2d`, Pooling, CIFAR-10 CNN), Kernel Closure & Low Precision
 - `Conv1d`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `BatchNorm2d`, `Dropout`, `pad`, `RoPE` / `GQA`, and a pure-Blood CIFAR-10 CNN example.
 - Full BLIS `A`-panel packing, `f64` transposed GEMM fast paths, cache-blocked 2D transpose, fused `Linear` GEMM + bias epilogue, and 1-pass `vjp_softmax`.
 - Low-precision & integer dtypes (`f16` / `bf16` / `int8` / `int64` / `bool`).
 
-### `v0.4` — GPU Backend & Graph Fusion
-- Experimental GPU backend via Blood's `pkg/gpu`, `GGUF`/`ONNX` interop, and lazy operator fusion.
+### `v0.4` — Scale, Hardware & Weights
+- `Storage` / `DType` / `Device` seam, multi-core CPU backend dispatch via Blood task pools.
+- Experimental GPU backend via Blood's `pkg/gpu`.
+- Native `safetensors` and `GGUF` reader/writer.
+- Lazy operator graph fusion.

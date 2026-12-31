@@ -1099,6 +1099,37 @@ pub fn var_masked_fill(
     bloodspark.autograd.var_masked_fill(mut pool, mut tape, a, mask, value)?
 }
 
+pub fn cat2(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.ops.shape.cat2(mut pool, a, b, axis)?
+}
+
+pub fn var_cat2(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    a: bloodspark.autograd.Var,
+    b: bloodspark.autograd.Var,
+    axis: u64,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.autograd.var_cat2(mut pool, mut tape, a, b, axis)?
+}
+
 pub fn var_matmul(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: bloodspark.autograd.Tape,

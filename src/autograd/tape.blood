@@ -71,6 +71,7 @@ pub enum OpKind {
     Squeeze
     Permute
     Slice
+    Cat2
     // Fused 1-pass losses
     MseLoss
     CrossEntropyIndices
@@ -960,6 +961,76 @@ pub fn var_masked_fill(
     Var { tensor: out, node: id, requires_grad: true, epoch: tape.epoch }
 }
 
+// Differentiable concatenation of two tensors along `axis`.
+// Backward slices `dout` with zero-copy views along `axis` at `[0, d_a)` and `[d_a, d_a + d_b)`.
+pub fn var_cat2(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: Tape,
+    a: Var,
+    b: Var,
+    axis: u64,
+) -> Var fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let out = bloodspark.ops.shape.cat2(mut pool, a.tensor, b.tensor, axis)?
+    if !a.requires_grad && !b.requires_grad {
+        return Var { tensor: out, node: 0, requires_grad: false, epoch: 0 }
+    }
+    let node = TapeNode {
+        op: .Cat2,
+        in0: a.node,
+        has_in0: true,
+        in0_rg: a.requires_grad,
+        in1: b.node,
+        has_in1: true,
+        in1_rg: b.requires_grad,
+        in2: 0,
+        has_in2: false,
+        in2_rg: false,
+        saved0: tensor_clone(a.tensor),
+        saved1: tensor_clone(b.tensor),
+        out: tensor_clone(out),
+        axis0: axis,
+        axis1: a.tensor.layout.shape[axis],
+        axis2: 0,
+        keepdim: false,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var { tensor: out, node: id, requires_grad: true, epoch: tape.epoch }
+}
+
+// Infallible zero-copy slice along one axis (precondition: axis < rank, start + len <= shape[axis]).
+priv fn slice_axis_unchecked(
+    t: bloodspark.tensor.Tensor,
+    axis: u64,
+    start: u64,
+    len: u64,
+) -> bloodspark.tensor.Tensor {
+    let l = t.layout
+    let offset = l.offset + start * l.strides[axis]
+    let shape = l.shape
+    shape[axis] = len
+    let numel = bloodspark.layout.compute_numel(l.rank, shape)
+    let contiguous = bloodspark.layout.compute_contiguous(l.rank, numel, shape, l.strides)
+    bloodspark.tensor.Tensor {
+        id: t.id,
+        dtype: t.dtype,
+        layout: bloodspark.layout.Layout {
+            rank: l.rank,
+            offset,
+            numel,
+            shape,
+            strides: l.strides,
+            contiguous,
+        },
+    }
+}
+
 pub fn var_sum(
     mut pool: bloodspark.storage.StoragePool,
     mut tape: Tape,
@@ -1371,6 +1442,19 @@ pub fn tape_backward_into(
                             tape.nodes[idx].axis2,
                         )?
                         accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                },
+                .Cat2 => {
+                    let ax = tape.nodes[idx].axis0
+                    let d_a = tape.nodes[idx].axis1
+                    let d_tot = dout.layout.shape[ax]
+                    if in0_rg {
+                        let g0 = slice_axis_unchecked(dout, ax, 0, d_a)
+                        accumulate_grad(mut pool, mut store, in0, g0)?
+                    }
+                    if in1_rg {
+                        let g1 = slice_axis_unchecked(dout, ax, d_a, d_tot - d_a)
+                        accumulate_grad(mut pool, mut store, in1, g1)?
                     }
                 },
                 .RmsNorm => {

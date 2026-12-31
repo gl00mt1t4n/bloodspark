@@ -1,0 +1,285 @@
+namespace bloodspark.ops.shape_tests
+
+test "cat2 f64 concatenates across ranks 1..4 and all axes" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 256, 4096)
+
+    // 1D axis 0
+    let a1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [1.0, 2.0])?
+    let b1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3], [3.0, 4.0, 5.0])?
+    let c1 = bloodspark.ops.shape.cat2(mut pool, a1, b1, 0)?
+    assert c1.layout.rank == 1 && c1.layout.shape[0] == 5
+    assert bloodspark.tensor.tensor_data_f64(pool, c1)? == [1.0, 2.0, 3.0, 4.0, 5.0]
+
+    // 2D axis 0 and axis 1
+    let a2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let b2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1], [10.0, 20.0])?
+    let c2_1 = bloodspark.ops.shape.cat2(mut pool, a2, b2, 1)?
+    assert c2_1.layout.shape[0] == 2 && c2_1.layout.shape[1] == 3
+    assert bloodspark.tensor.tensor_data_f64(pool, c2_1)? == [1.0, 2.0, 10.0, 3.0, 4.0, 20.0]
+
+    let b2_0 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 2], [5.0, 6.0])?
+    let c2_0 = bloodspark.ops.shape.cat2(mut pool, a2, b2_0, 0)?
+    assert c2_0.layout.shape[0] == 3 && c2_0.layout.shape[1] == 2
+    assert bloodspark.tensor.tensor_data_f64(pool, c2_0)? == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+
+    // 3D axis 1
+    let a3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1, 2], [1.0, 2.0, 3.0, 4.0])?
+    let b3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2, 2], [5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+    let c3 = bloodspark.ops.shape.cat2(mut pool, a3, b3, 1)?
+    assert c3.layout.shape[0] == 2 && c3.layout.shape[1] == 3 && c3.layout.shape[2] == 2
+    assert bloodspark.tensor.tensor_data_f64(pool, c3)? == [
+        1.0, 2.0, 5.0, 6.0, 7.0, 8.0,
+        3.0, 4.0, 9.0, 10.0, 11.0, 12.0,
+    ]
+
+    // 4D axis 2
+    let a4 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 2, 1, 2], [1.0, 2.0, 3.0, 4.0])?
+    let b4 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 2, 1, 2], [5.0, 6.0, 7.0, 8.0])?
+    let c4 = bloodspark.ops.shape.cat2(mut pool, a4, b4, 2)?
+    assert c4.layout.rank == 4 && c4.layout.shape[2] == 2
+    assert bloodspark.tensor.tensor_data_f64(pool, c4)? == [1.0, 2.0, 5.0, 6.0, 3.0, 4.0, 7.0, 8.0]
+}
+
+test "cat2 f32 SIMD path and large chunk copy" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 256)
+    let a = bloodspark.tensor.tensor_arange_f32(mut pool, 0.0, 18.0, 1.0)?
+    let b = bloodspark.tensor.tensor_arange_f32(mut pool, 18.0, 35.0, 1.0)?
+    let c = bloodspark.ops.shape.cat2(mut pool, a, b, 0)?
+    assert c.layout.numel == 35
+    let d = bloodspark.tensor.tensor_data_f32(pool, c)?
+    let i: u64 = 0
+    while i < 35 {
+        assert d[i] == i.to_f32()
+        i += 1
+    }
+}
+
+test "cat2 handles stride-0 broadcast [CLS] prepend and transposed views" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 4096)
+
+    // Broadcast [1, 1, 2] -> [3, 1, 2] and prepend to [3, 2, 2] along axis 1
+    let cls = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2], [9.0, -9.0])?
+    let cls_b = bloodspark.tensor.tensor_broadcast_to(cls, [3, 1, 2])?
+    assert !cls_b.layout.contiguous && cls_b.layout.strides[0] == 0
+    let seq = bloodspark.tensor.tensor_from_slice_f64(mut pool, [3, 2, 2], [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        11.0, 12.0, 13.0, 14.0,
+    ])?
+    let out = bloodspark.ops.shape.cat2(mut pool, cls_b, seq, 1)?
+    assert out.layout.shape[0] == 3 && out.layout.shape[1] == 3 && out.layout.shape[2] == 2
+    assert out.layout.contiguous
+    assert bloodspark.tensor.tensor_data_f64(pool, out)? == [
+        9.0, -9.0, 1.0, 2.0, 3.0, 4.0,
+        9.0, -9.0, 5.0, 6.0, 7.0, 8.0,
+        9.0, -9.0, 11.0, 12.0, 13.0, 14.0,
+    ]
+
+    // Transposed views on both inputs
+    let m1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let t1 = bloodspark.tensor.tensor_transpose(m1, 0, 1)?
+    let m2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 3], [7.0, 8.0, 9.0])?
+    let t2 = bloodspark.tensor.tensor_transpose(m2, 0, 1)?
+    let tc = bloodspark.ops.shape.cat2(mut pool, t1, t2, 1)?
+    assert tc.layout.shape[0] == 3 && tc.layout.shape[1] == 3
+    assert bloodspark.tensor.tensor_data_f64(pool, tc)? == [
+        1.0, 4.0, 7.0,
+        2.0, 5.0, 8.0,
+        3.0, 6.0, 9.0,
+    ]
+}
+
+test "cat2 propagates NaN, Inf, handles zero-length dims, and aliasing" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 4096)
+
+    // NaN / Inf propagation (f64)
+    let a = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [std.f64.NAN, std.f64.NEG_INFINITY])?
+    let b = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [std.f64.INFINITY, 3.5])?
+    let c = bloodspark.ops.shape.cat2(mut pool, a, b, 0)?
+    let d = bloodspark.tensor.tensor_data_f64(pool, c)?
+    assert std.f64.is_nan(d[0])
+    assert d[1] == std.f64.NEG_INFINITY
+    assert d[2] == std.f64.INFINITY
+    assert d[3] == 3.5
+
+    // Zero-length concatenation: [2, 0, 2] + [2, 1, 2] -> [2, 1, 2]
+    let e0 = bloodspark.tensor.tensor_zeros_f64(mut pool, [2, 0, 2])?
+    let e1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 1, 2], [1.0, 2.0, 3.0, 4.0])?
+    let ec = bloodspark.ops.shape.cat2(mut pool, e0, e1, 1)?
+    assert ec.layout.shape[0] == 2 && ec.layout.shape[1] == 1 && ec.layout.shape[2] == 2
+    assert bloodspark.tensor.tensor_data_f64(pool, ec)? == [1.0, 2.0, 3.0, 4.0]
+
+    // Both empty: [0] + [0] -> [0]
+    let z0 = bloodspark.tensor.tensor_zeros_f32(mut pool, [0])?
+    let zc = bloodspark.ops.shape.cat2(mut pool, z0, z0, 0)?
+    assert zc.layout.numel == 0 && zc.layout.rank == 1
+
+    // Aliasing: cat2(x, x, 0)
+    let x = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [4.0, 5.0])?
+    let xx = bloodspark.ops.shape.cat2(mut pool, x, x, 0)?
+    assert bloodspark.tensor.tensor_data_f64(pool, xx)? == [4.0, 5.0, 4.0, 5.0]
+}
+
+test "cat2 typed errors: DtypeMismatch, ShapeMismatch, AxisOutOfBounds" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 4096)
+    let a32 = bloodspark.tensor.tensor_ones_f32(mut pool, [2, 3])?
+    let b64 = bloodspark.tensor.tensor_ones_f64(mut pool, [2, 3])?
+    let a_bad_rank = bloodspark.tensor.tensor_ones_f32(mut pool, [6])?
+    let a_bad_dim = bloodspark.tensor.tensor_ones_f32(mut pool, [3, 3])?
+    let s0 = bloodspark.tensor.tensor_ones_f32(mut pool, [])?
+
+    let saw_dtype: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, a32, b64, 0)?
+        false
+    } catch {
+        bloodspark.storage.DtypeMismatch { expected, got } => expected == .F32 && got == .F64
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.ShapeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_dtype == true
+
+    let saw_rank: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, a32, a_bad_rank, 0)?
+        false
+    } catch {
+        bloodspark.layout.ShapeMismatch { expected_numel, got_numel } => expected_numel == 2 && got_numel == 1
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_rank == true
+
+    let saw_dim: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, a32, a_bad_dim, 1)?
+        false
+    } catch {
+        bloodspark.layout.ShapeMismatch { expected_numel, got_numel } => expected_numel == 2 && got_numel == 3
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_dim == true
+
+    let saw_oob: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, a32, a32, 2)?
+        false
+    } catch {
+        bloodspark.layout.AxisOutOfBounds { axis, rank } => axis == 2 && rank == 2
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.ShapeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_oob == true
+
+    let saw_scalar: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, s0, s0, 0)?
+        false
+    } catch {
+        bloodspark.layout.AxisOutOfBounds { axis, rank } => axis == 0 && rank == 0
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.layout.ShapeMismatch { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_scalar == true
+}
+
+test "var_cat2 f64 gradcheck: axis 1 and broadcast [CLS] prepend" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 1024, 8192)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // 1. Direct concat along axis 1
+    let x_data: [f64; 4] = [0.5, -1.2, 0.75, 2.0]
+    let rep1 = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [2, 2], x_data, cfg, |mut p, mut t, x| {
+        let b = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 1], [1.5, -0.5])?
+        let bv = bloodspark.autograd.tape_const(mut t, b)
+        let cat = bloodspark.autograd.var_cat2(mut p, mut t, x, bv, 1)?
+        let w = bloodspark.tensor.tensor_from_slice_f64(mut p, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+        let wv = bloodspark.autograd.tape_const(mut t, w)
+        let p0 = bloodspark.autograd.var_mul(mut p, mut t, cat, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, p0)?
+    })?
+    assert rep1.passed == true
+    assert rep1.max_abs_diff < 1e-8
+
+    // 2. Broadcast [CLS] token [1, 1, 2] -> [3, 1, 2] then cat2 with [3, 2, 2] along axis 1
+    // Verifies gradient is summed across batch B=3!
+    let cls_data: [f64; 2] = [0.3, -0.7]
+    let rep2 = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 1, 2], cls_data, cfg, |mut p, mut t, cls| {
+        let cls_b = bloodspark.autograd.matmul_view.var_broadcast_to(mut t, cls, [3, 1, 2])?
+        let seq = bloodspark.tensor.tensor_from_slice_f64(mut p, [3, 2, 2], [
+            0.1, 0.2, 0.3, 0.4,
+            0.5, 0.6, 0.7, 0.8,
+            0.9, 1.0, 1.1, 1.2,
+        ])?
+        let seq_v = bloodspark.autograd.tape_const(mut t, seq)
+        let cat = bloodspark.autograd.var_cat2(mut p, mut t, cls_b, seq_v, 1)?
+        let w = bloodspark.tensor.tensor_from_slice_f64(mut p, [3, 3, 2], [
+            1.0, 2.0, 0.0, 0.0, 0.0, 0.0,
+            3.0, 4.0, 0.0, 0.0, 0.0, 0.0,
+            5.0, 6.0, 0.0, 0.0, 0.0, 0.0,
+        ])?
+        let wv = bloodspark.autograd.tape_const(mut t, w)
+        let p0 = bloodspark.autograd.var_mul(mut p, mut t, cat, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, p0)?
+    })?
+    assert rep2.passed == true
+    assert rep2.max_abs_diff < 1e-8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_cat2_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    cls_t: bloodspark.tensor.Tensor,
+    seq_t: bloodspark.tensor.Tensor,
+) -> f64 fails {
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let mark = bloodspark.storage.pool_mark(pool)
+    bloodspark.autograd.tape_reset(mut tape)
+    let cls = bloodspark.autograd.tape_param(mut tape, cls_t)
+    let seq = bloodspark.autograd.tape_param(mut tape, seq_t)
+    let cls_b = bloodspark.autograd.matmul_view.var_broadcast_to(mut tape, cls, [2, 1, 2])?
+    let cat = bloodspark.autograd.var_cat2(mut pool, mut tape, cls_b, seq, 1)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, cat)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let gc = bloodspark.autograd.grad_of(grads, cls)?
+    let d = bloodspark.tensor.tensor_data_f64(pool, gc)?
+    let s = d[0] + d[1]
+    bloodspark.storage.pool_reset(mut pool, mark)
+    s
+}
+
+test "var_cat2 broadcast [CLS] forward + backward is zero-alloc on warmed arena" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 4096)
+    let tape = bloodspark.autograd.tape_with_capacity(32)
+    let grads = bloodspark.autograd.grad_store_with_capacity(32)
+    let cls_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 1, 2], [0.5, -0.5])?
+    let seq_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    let step: u64 = 0
+    while step < 5 {
+        let s = run_cat2_step(mut pool, mut tape, mut grads, cls_t, seq_t)?
+        assert s == 4.0
+        step += 1
+    }
+}

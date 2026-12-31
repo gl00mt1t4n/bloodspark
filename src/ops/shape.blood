@@ -1,0 +1,269 @@
+namespace bloodspark.ops.shape
+
+// ---------------------------------------------------------------------------
+// Shape Manipulation Ops (CPU, f32 + f64)
+//
+//   - `cat2(pool, a, b, axis)`: concatenates two tensors of matching dtype,
+//     rank, and non-axis dimensions along `axis` into a fresh contiguous tensor.
+//   - Works on arbitrary input layouts including stride-0 broadcast views
+//     (e.g. `[CLS]` prepend `[B, 1, D] + [B, T, D]` along axis 1), transposed
+//     views, and sliced views.
+//   - Propagates IEEE-754 `NaN` bit-identically (pure load/store copies).
+//   - Dispatches each operand independently: contiguous SIMD chunk copy when
+//     dense, or division-free N-D odometer when strided / broadcast.
+// ---------------------------------------------------------------------------
+
+priv fn copy_contig_chunk_f32(
+    mut slab: [f32],
+    src: u64,
+    dst: u64,
+    n: u64,
+) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f32x8.load_slice(slab, src + i)
+        let v1 = std.simd.f32x8.load_slice(slab, src + i + 8)
+        std.simd.f32x8.store_slice(v0, mut slab, dst + i)
+        std.simd.f32x8.store_slice(v1, mut slab, dst + i + 8)
+        i += 16
+    }
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(slab, src + i)
+        std.simd.f32x8.store_slice(v, mut slab, dst + i)
+        i += 8
+    }
+    while i < n {
+        slab[dst + i] = slab[src + i]
+        i += 1
+    }
+}
+
+priv fn copy_contig_chunk_f64(
+    mut slab: [f64],
+    src: u64,
+    dst: u64,
+    n: u64,
+) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v0 = std.simd.f64x4.load_slice(slab, src + i)
+        let v1 = std.simd.f64x4.load_slice(slab, src + i + 4)
+        std.simd.f64x4.store_slice(v0, mut slab, dst + i)
+        std.simd.f64x4.store_slice(v1, mut slab, dst + i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        let v = std.simd.f64x4.load_slice(slab, src + i)
+        std.simd.f64x4.store_slice(v, mut slab, dst + i)
+        i += 4
+    }
+    while i < n {
+        slab[dst + i] = slab[src + i]
+        i += 1
+    }
+}
+
+priv fn copy_operand_f32(
+    mut slab: [f32],
+    src_base: u64,
+    src_l: bloodspark.layout.Layout,
+    dst_base: u64,
+    dst_l: bloodspark.layout.Layout,
+    axis: u64,
+    axis_dst_offset: u64,
+    d_tot: u64,
+    outer: u64,
+    inner: u64,
+) {
+    if src_l.numel == 0 {
+        return
+    }
+    if src_l.contiguous {
+        let chunk = src_l.shape[axis] * inner
+        let tot_chunk = d_tot * inner
+        let dst_shift = axis_dst_offset * inner
+        let s0 = src_base + src_l.offset
+        let o: u64 = 0
+        while o < outer {
+            copy_contig_chunk_f32(
+                mut slab,
+                s0 + o * chunk,
+                dst_base + o * tot_chunk + dst_shift,
+                chunk,
+            )
+            o += 1
+        }
+        return
+    }
+    let rank = src_l.rank
+    let coord: [u64; 8] = [0; 8]
+    let src_off = src_base + src_l.offset
+    let dst_off = dst_base + axis_dst_offset * dst_l.strides[axis]
+    let remaining = src_l.numel
+    while remaining > 0 {
+        slab[dst_off] = slab[src_off]
+        remaining -= 1
+        if remaining == 0 {
+            break
+        }
+        let ax = rank
+        while ax > 0 {
+            ax -= 1
+            coord[ax] += 1
+            if coord[ax] < src_l.shape[ax] {
+                src_off += src_l.strides[ax]
+                dst_off += dst_l.strides[ax]
+                break
+            }
+            let reset_steps = src_l.shape[ax] - 1
+            coord[ax] = 0
+            src_off -= reset_steps * src_l.strides[ax]
+            dst_off -= reset_steps * dst_l.strides[ax]
+        }
+    }
+}
+
+priv fn copy_operand_f64(
+    mut slab: [f64],
+    src_base: u64,
+    src_l: bloodspark.layout.Layout,
+    dst_base: u64,
+    dst_l: bloodspark.layout.Layout,
+    axis: u64,
+    axis_dst_offset: u64,
+    d_tot: u64,
+    outer: u64,
+    inner: u64,
+) {
+    if src_l.numel == 0 {
+        return
+    }
+    if src_l.contiguous {
+        let chunk = src_l.shape[axis] * inner
+        let tot_chunk = d_tot * inner
+        let dst_shift = axis_dst_offset * inner
+        let s0 = src_base + src_l.offset
+        let o: u64 = 0
+        while o < outer {
+            copy_contig_chunk_f64(
+                mut slab,
+                s0 + o * chunk,
+                dst_base + o * tot_chunk + dst_shift,
+                chunk,
+            )
+            o += 1
+        }
+        return
+    }
+    let rank = src_l.rank
+    let coord: [u64; 8] = [0; 8]
+    let src_off = src_base + src_l.offset
+    let dst_off = dst_base + axis_dst_offset * dst_l.strides[axis]
+    let remaining = src_l.numel
+    while remaining > 0 {
+        slab[dst_off] = slab[src_off]
+        remaining -= 1
+        if remaining == 0 {
+            break
+        }
+        let ax = rank
+        while ax > 0 {
+            ax -= 1
+            coord[ax] += 1
+            if coord[ax] < src_l.shape[ax] {
+                src_off += src_l.strides[ax]
+                dst_off += dst_l.strides[ax]
+                break
+            }
+            let reset_steps = src_l.shape[ax] - 1
+            coord[ax] = 0
+            src_off -= reset_steps * src_l.strides[ax]
+            dst_off -= reset_steps * dst_l.strides[ax]
+        }
+    }
+}
+
+pub fn cat2(
+    mut pool: bloodspark.storage.StoragePool,
+    a: bloodspark.tensor.Tensor,
+    b: bloodspark.tensor.Tensor,
+    axis: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    if a.dtype != b.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: a.dtype, got: b.dtype }
+    }
+    if a.layout.rank != b.layout.rank {
+        fail bloodspark.layout.ShapeMismatch {
+            expected_numel: a.layout.rank,
+            got_numel: b.layout.rank,
+        }
+    }
+    let rank = a.layout.rank
+    if rank == 0 || axis >= rank {
+        fail bloodspark.layout.AxisOutOfBounds { axis, rank }
+    }
+    if rank > 8 {
+        fail bloodspark.layout.RankOverflow { got: rank, max: 8 }
+    }
+    let out_shape = a.layout.shape
+    let d: u64 = 0
+    while d < rank {
+        if d != axis && a.layout.shape[d] != b.layout.shape[d] {
+            fail bloodspark.layout.ShapeMismatch {
+                expected_numel: a.layout.shape[d],
+                got_numel: b.layout.shape[d],
+            }
+        }
+        d += 1
+    }
+    let d_a = a.layout.shape[axis]
+    let d_tot = d_a + b.layout.shape[axis]
+    out_shape[axis] = d_tot
+    let out_layout = bloodspark.layout.layout_from_shape_arr(rank, out_shape)
+
+    if out_layout.numel == 0 {
+        let z_id = match a.dtype {
+            .F32 => bloodspark.storage.pool_alloc_f32(mut pool, 0).id,
+            .F64 => bloodspark.storage.pool_alloc_f64(mut pool, 0).id,
+        }
+        return bloodspark.tensor.Tensor { id: z_id, dtype: a.dtype, layout: out_layout }
+    }
+
+    let outer: u64 = 1
+    let a0: u64 = 0
+    while a0 < axis {
+        outer = outer * out_shape[a0]
+        a0 += 1
+    }
+    let inner: u64 = 1
+    let a1: u64 = axis + 1
+    while a1 < rank {
+        inner = inner * out_shape[a1]
+        a1 += 1
+    }
+
+    match a.dtype {
+        .F32 => {
+            let sa = bloodspark.storage.pool_resolve_f32(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f32(pool, b.id)?
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
+            copy_operand_f32(mut pool.f32_slab, sa.base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
+            copy_operand_f32(mut pool.f32_slab, sb.base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
+        },
+        .F64 => {
+            let sa = bloodspark.storage.pool_resolve_f64(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f64(pool, b.id)?
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
+            copy_operand_f64(mut pool.f64_slab, sa.base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
+            copy_operand_f64(mut pool.f64_slab, sb.base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
+            bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
+        },
+    }
+}
