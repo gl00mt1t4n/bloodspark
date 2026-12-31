@@ -442,3 +442,335 @@ test "Validated linear_from_tensors, bias-free Linear + checkpoint round-trip, w
     assert !loaded_nb.has_bias
     assert loaded_nb.in_features == 3 && loaded_nb.out_features == 3
 }
+
+// ---------------------------------------------------------------------------
+// Fused in-place bias epilogue (`linear_forward` / `linear_eval` allocate ONE
+// output slab and add `bias` into the matmul slab instead of a second slab).
+// ---------------------------------------------------------------------------
+
+// Explicit scalar reference `Y[r, j] = (sum_t X[r, t] * W[t, j]) + b[j]`.
+priv fn ref_y_f64(xs: [f64], ws: [f64], bs: [f64], rows: u64, k: u64, cols: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(rows * cols)
+    let r: u64 = 0
+    while r < rows {
+        let j: u64 = 0
+        while j < cols {
+            let acc: f64 = 0.0
+            let t: u64 = 0
+            while t < k {
+                acc += xs[r * k + t] * ws[t * cols + j]
+                t += 1
+            }
+            out.push(acc + bs[j])
+            j += 1
+        }
+        r += 1
+    }
+    out
+}
+
+priv fn ref_y_f32(xs: [f32], ws: [f32], bs: [f32], rows: u64, k: u64, cols: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(rows * cols)
+    let r: u64 = 0
+    while r < rows {
+        let j: u64 = 0
+        while j < cols {
+            let acc: f32 = 0.0
+            let t: u64 = 0
+            while t < k {
+                acc += xs[r * k + t] * ws[t * cols + j]
+                t += 1
+            }
+            out.push(acc + bs[j])
+            j += 1
+        }
+        r += 1
+    }
+    out
+}
+
+test "Fused bias epilogue: forward/eval match scalar reference (f32/f64, 2D & 3D) with one output slab" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+
+    // `cols = 19` exercises both the SIMD chunk loop and the scalar tail.
+    // All values are multiples of 0.25, so every product and sum is exact in f32 and f64.
+    let k: u64 = 5
+    let cols: u64 = 19
+    let rows2: u64 = 3
+    let rows3: u64 = 4
+
+    let x2 = Vec.with_capacity<f64>(rows2 * k)
+    let x3 = Vec.with_capacity<f64>(rows3 * k)
+    let w = Vec.with_capacity<f64>(k * cols)
+    let b = Vec.with_capacity<f64>(cols)
+    let i2: u64 = 0
+    while i2 < rows2 * k {
+        x2.push((((i2 * 7) % 11).to_i64() - 5).to_f64() * 0.25)
+        i2 += 1
+    }
+    let i3: u64 = 0
+    while i3 < rows3 * k {
+        x3.push((((i3 * 5) % 13).to_i64() - 6).to_f64() * 0.25)
+        i3 += 1
+    }
+    let iw: u64 = 0
+    while iw < k * cols {
+        w.push((((iw * 3) % 11).to_i64() - 5).to_f64() * 0.25)
+        iw += 1
+    }
+    let ib: u64 = 0
+    while ib < cols {
+        b.push((((ib * 5) % 9).to_i64() - 4).to_f64() * 0.25)
+        ib += 1
+    }
+
+    let x2_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [rows2, k], x2)?
+    let x3_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 2, k], x3)?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, cols], w)?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [cols], b)?
+    let layer = linear_from_tensors(w_t, b_t)?
+    assert layer.has_bias
+
+    // --- f64: linear_eval allocates exactly ONE output slab (not 2x `numel`).
+    let m0 = bloodspark.storage.pool_mark(pool)
+    let y2 = linear_eval(mut pool, layer, x2_t)?
+    let m1 = bloodspark.storage.pool_mark(pool)
+    assert m1.f64_used - m0.f64_used == rows2 * cols
+    assert y2.layout.rank == 2 && y2.layout.shape[0] == rows2 && y2.layout.shape[1] == cols
+
+    let m2 = bloodspark.storage.pool_mark(pool)
+    let y3 = linear_eval(mut pool, layer, x3_t)?
+    let m3 = bloodspark.storage.pool_mark(pool)
+    assert m3.f64_used - m2.f64_used == rows3 * cols
+    assert y3.layout.rank == 3 && y3.layout.shape[2] == cols
+
+    // --- f64: linear_forward (taped) allocates exactly ONE output slab too.
+    let lv = linear_bind(mut tape, layer)
+    let vx2 = bloodspark.autograd.tape_const(mut tape, x2_t)
+    let mf0 = bloodspark.storage.pool_mark(pool)
+    let f2 = linear_forward(mut pool, mut tape, lv, vx2)?
+    let mf1 = bloodspark.storage.pool_mark(pool)
+    assert mf1.f64_used - mf0.f64_used == rows2 * cols
+    assert f2.tensor.layout.rank == 2 && f2.tensor.layout.shape[1] == cols
+
+    // Read all slab data only after every allocation above has settled.
+    let xs2 = bloodspark.tensor.tensor_data_f64(pool, x2_t)?
+    let xs3 = bloodspark.tensor.tensor_data_f64(pool, x3_t)?
+    let ws = bloodspark.tensor.tensor_data_f64(pool, w_t)?
+    let bs = bloodspark.tensor.tensor_data_f64(pool, b_t)?
+    let ref2 = ref_y_f64(xs2, ws, bs, rows2, k, cols)
+    let ref3 = ref_y_f64(xs3, ws, bs, rows3, k, cols)
+    let y2d = bloodspark.tensor.tensor_data_f64(pool, y2)?
+    let y3d = bloodspark.tensor.tensor_data_f64(pool, y3)?
+    let f2d = bloodspark.tensor.tensor_data_f64(pool, f2.tensor)?
+
+    let a2: u64 = 0
+    while a2 < rows2 * cols {
+        assert abs_diff_f64(y2d[a2], ref2[a2]) < 1e-12
+        assert abs_diff_f64(f2d[a2], ref2[a2]) < 1e-12
+        a2 += 1
+    }
+    let a3: u64 = 0
+    while a3 < rows3 * cols {
+        assert abs_diff_f64(y3d[a3], ref3[a3]) < 1e-12
+        a3 += 1
+    }
+
+    // --- f32 mirror (same shapes, same dyadic values).
+    let x2f = Vec.with_capacity<f32>(rows2 * k)
+    let x3f = Vec.with_capacity<f32>(rows3 * k)
+    let wf = Vec.with_capacity<f32>(k * cols)
+    let bf = Vec.with_capacity<f32>(cols)
+    let c2: u64 = 0
+    while c2 < rows2 * k {
+        x2f.push((((c2 * 7) % 11).to_i64() - 5).to_f32() * 0.25)
+        c2 += 1
+    }
+    let c3: u64 = 0
+    while c3 < rows3 * k {
+        x3f.push((((c3 * 5) % 13).to_i64() - 6).to_f32() * 0.25)
+        c3 += 1
+    }
+    let cw: u64 = 0
+    while cw < k * cols {
+        wf.push((((cw * 3) % 11).to_i64() - 5).to_f32() * 0.25)
+        cw += 1
+    }
+    let cb: u64 = 0
+    while cb < cols {
+        bf.push((((cb * 5) % 9).to_i64() - 4).to_f32() * 0.25)
+        cb += 1
+    }
+
+    let x2f_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [rows2, k], x2f)?
+    let x3f_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2, 2, k], x3f)?
+    let wf_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [k, cols], wf)?
+    let bf_t = bloodspark.tensor.tensor_from_slice_f32(mut pool, [cols], bf)?
+    let layer_f = linear_from_tensors(wf_t, bf_t)?
+
+    let n0 = bloodspark.storage.pool_mark(pool)
+    let y2f = linear_eval(mut pool, layer_f, x2f_t)?
+    let n1 = bloodspark.storage.pool_mark(pool)
+    assert n1.f32_used - n0.f32_used == rows2 * cols
+
+    let n2 = bloodspark.storage.pool_mark(pool)
+    let y3f = linear_eval(mut pool, layer_f, x3f_t)?
+    let n3 = bloodspark.storage.pool_mark(pool)
+    assert n3.f32_used - n2.f32_used == rows3 * cols
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let lvf = linear_bind(mut tape, layer_f)
+    let vx2f = bloodspark.autograd.tape_const(mut tape, x2f_t)
+    let nf0 = bloodspark.storage.pool_mark(pool)
+    let f2f = linear_forward(mut pool, mut tape, lvf, vx2f)?
+    let nf1 = bloodspark.storage.pool_mark(pool)
+    assert nf1.f32_used - nf0.f32_used == rows2 * cols
+
+    let xs2f = bloodspark.tensor.tensor_data_f32(pool, x2f_t)?
+    let xs3f = bloodspark.tensor.tensor_data_f32(pool, x3f_t)?
+    let wsf = bloodspark.tensor.tensor_data_f32(pool, wf_t)?
+    let bsf = bloodspark.tensor.tensor_data_f32(pool, bf_t)?
+    let ref2f = ref_y_f32(xs2f, wsf, bsf, rows2, k, cols)
+    let ref3f = ref_y_f32(xs3f, wsf, bsf, rows3, k, cols)
+    let y2fd = bloodspark.tensor.tensor_data_f32(pool, y2f)?
+    let y3fd = bloodspark.tensor.tensor_data_f32(pool, y3f)?
+    let f2fd = bloodspark.tensor.tensor_data_f32(pool, f2f.tensor)?
+
+    let d2: u64 = 0
+    while d2 < rows2 * cols {
+        assert abs_diff_f32(y2fd[d2], ref2f[d2]) < 1e-5
+        assert abs_diff_f32(f2fd[d2], ref2f[d2]) < 1e-5
+        d2 += 1
+    }
+    let d3: u64 = 0
+    while d3 < rows3 * cols {
+        assert abs_diff_f32(y3fd[d3], ref3f[d3]) < 1e-5
+        d3 += 1
+    }
+}
+
+test "Fused bias epilogue: backward dX/dW/dB match closed-form references" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+
+    let k: u64 = 4
+    let cols: u64 = 7
+    let rows: u64 = 3
+
+    let x = Vec.with_capacity<f64>(rows * k)
+    let w = Vec.with_capacity<f64>(k * cols)
+    let b = Vec.with_capacity<f64>(cols)
+    let i: u64 = 0
+    while i < rows * k {
+        x.push((((i * 5) % 11).to_i64() - 5).to_f64() * 0.25)
+        i += 1
+    }
+    let iw: u64 = 0
+    while iw < k * cols {
+        w.push((((iw * 3) % 11).to_i64() - 5).to_f64() * 0.25)
+        iw += 1
+    }
+    let ib: u64 = 0
+    while ib < cols {
+        b.push((((ib * 5) % 9).to_i64() - 4).to_f64() * 0.25)
+        ib += 1
+    }
+
+    let x_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [rows, k], x)?
+    let w_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [k, cols], w)?
+    let b_t = bloodspark.tensor.tensor_from_slice_f64(mut pool, [cols], b)?
+    let layer = linear_from_tensors(w_t, b_t)?
+
+    let lv = linear_bind(mut tape, layer)
+    let vx = bloodspark.autograd.tape_param(mut tape, x_t)
+    let y = linear_forward(mut pool, mut tape, lv, vx)?
+    let y_sq = bloodspark.autograd.var_mul(mut pool, mut tape, y, y)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, y_sq)?
+    let grads = bloodspark.autograd.tape_backward(mut pool, tape, loss)?
+
+    let gw_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, lv.w)?)?
+    let gb_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, lv.b)?)?
+    let gx_t = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, vx)?)?
+
+    // All slab reads happen after every allocation above.
+    let xs = bloodspark.tensor.tensor_data_f64(pool, x_t)?
+    let ws = bloodspark.tensor.tensor_data_f64(pool, w_t)?
+    let bs = bloodspark.tensor.tensor_data_f64(pool, b_t)?
+    let yd = bloodspark.tensor.tensor_data_f64(pool, y.tensor)?
+    let gw = bloodspark.tensor.tensor_data_f64(pool, gw_t)?
+    let gb = bloodspark.tensor.tensor_data_f64(pool, gb_t)?
+    let gx = bloodspark.tensor.tensor_data_f64(pool, gx_t)?
+
+    let refy = ref_y_f64(xs, ws, bs, rows, k, cols)
+    let ey: u64 = 0
+    while ey < rows * cols {
+        assert abs_diff_f64(yd[ey], refy[ey]) < 1e-12
+        ey += 1
+    }
+
+    // loss = sum(Y^2) => dY = 2 * Y
+    let ref_gb = Vec.with_capacity<f64>(cols)
+    let ref_gw = Vec.with_capacity<f64>(k * cols)
+    let ref_gx = Vec.with_capacity<f64>(rows * k)
+
+    let j: u64 = 0
+    while j < cols {
+        let acc: f64 = 0.0
+        let r: u64 = 0
+        while r < rows {
+            acc += 2.0 * refy[r * cols + j]
+            r += 1
+        }
+        ref_gb.push(acc)
+        j += 1
+    }
+
+    let kk: u64 = 0
+    while kk < k {
+        let j2: u64 = 0
+        while j2 < cols {
+            let accw: f64 = 0.0
+            let r2: u64 = 0
+            while r2 < rows {
+                accw += xs[r2 * k + kk] * (2.0 * refy[r2 * cols + j2])
+                r2 += 1
+            }
+            ref_gw.push(accw)
+            j2 += 1
+        }
+        kk += 1
+    }
+
+    let r3: u64 = 0
+    while r3 < rows {
+        let k3: u64 = 0
+        while k3 < k {
+            let accx: f64 = 0.0
+            let j3: u64 = 0
+            while j3 < cols {
+                accx += (2.0 * refy[r3 * cols + j3]) * ws[k3 * cols + j3]
+                j3 += 1
+            }
+            ref_gx.push(accx)
+            k3 += 1
+        }
+        r3 += 1
+    }
+
+    let cb: u64 = 0
+    while cb < cols {
+        assert abs_diff_f64(gb[cb], ref_gb[cb]) < 1e-12
+        cb += 1
+    }
+    let cw: u64 = 0
+    while cw < k * cols {
+        assert abs_diff_f64(gw[cw], ref_gw[cw]) < 1e-12
+        cw += 1
+    }
+    let cx: u64 = 0
+    while cx < rows * k {
+        assert abs_diff_f64(gx[cx], ref_gx[cx]) < 1e-12
+        cx += 1
+    }
+}

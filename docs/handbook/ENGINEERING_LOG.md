@@ -6,6 +6,19 @@
 
 ## Log
 
+### 2026-12-31 — In-Place Bias Epilogue for Linear Forward and Eval (`linear_forward` / `linear_eval`)
+- `linear_forward` and `linear_eval` (`src/nn/linear.blood`) no longer allocate a second output slab for the bias add. When `bias_epilogue_ok` holds (contiguous rank-1 `[cols]` bias, same dtype as `mm`, length equal to the last axis of a contiguous `mm`), `add_bias_epilogue` adds the bias into the matmul slab in place (`f32x8` / `f64x4` SIMD, element-wise `out + bias`, no FMA, no reassociation). Any other case falls back to the previous `var_add` / `tensor_add` path, unchanged.
+- The autograd path still records one `Add` tape node on `mm`, so graph shape is unchanged. Backward stays correct because the `Add` VJP reads only layouts, and the `MatMul` VJP reads `x`, `W` and `dout`, never its `out` (the slab that now holds the biased values). The reasoning is in the source header comment.
+- Tests: `tests/unit/nn/linear_tests.blood` goes from 5 to 7 tests. Two new ones: forward/eval against a scalar reference (f32/f64, 2D and 3D, one output slab), and backward dX/dW/dB against closed-form references.
+- Verified: `./scripts/verify_release.sh` (full, no `--fast`) exits `0` with `ALL RELEASE CHECKS PASSED`; 7/7 checks; `api.golden` `663` pub fns; `blood test --release` `269/269` passed; `blood lint` `0` findings; regression example converged and replayed bit-exact; external consumer smoke `1/1`. Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL` (unchanged; the harness has no `linear` op).
+- Paired `1T` Blood bench, `benchmarks/run.py mlp_step` and `autograd`, 4 alternating rounds each, same session. Base = HEAD `cffe30a` in an ovnfs checkout. Mean µs (min–max):
+  - `mlp_train_b32_h64`: base `19.28` (`19.04–19.53`) → after `18.88` (`18.80–18.94`), `-2.1%`. Every after-run is below every base run.
+  - `mlp_train_b64_h128`: base `106.75` (`104.42–109.16`) → after `107.39` (`101.69–113.91`), `+0.6%`.
+  - `mlp_bwd_b32_h64`: base `15.84` (`15.73–15.97`) → after `15.88` (`15.83–15.92`), `+0.3%`.
+  - `mlp_bwd_b64_h128`: base `95.66` (`89.04–102.97`) → after `94.41` (`91.15–99.15`), `-1.3%`.
+- Verdict: no regression beyond noise. Only `mlp_train_b32_h64` shows a consistent shift, about `2%`. The other rows sit inside a run-to-run spread of roughly `±5–15%`. Gains are small because these shapes are GEMM-dominated; the saved work is one output slab and one `[M, N]` add pass per layer.
+- `benchmarks/README.md` and `benchmarks/results.jsonl` are not updated: the runner's single-sample output is inside the noise band, so it would not be an honest table entry.
+
 ### 2026-12-31 — Collapse Contiguous 3D Linear Backward `dW` to One GEMM (`vjp_matmul_b`)
 - `vjp_matmul_b` (`src/autograd/matmul_view.blood`) gains case 4a for Linear backward `dW = X^T @ dout` with `a` rank >= 3 contiguous, `b` rank 2, and `dout` contiguous (`X [B, M, K]`, `W [K, N]`, `dout [B, M, N]`). The new `flatten_2d_view` helper turns `a` into a zero-copy `[B*M, K]` view and `dout` into `[B*M, N]`, keeping `StorageId` and `offset`. One `tensor_matmul(a2d^T, dout2d)` then yields `[K, N]`.
 - Removed: the `B` batched GEMMs, the `[B, K, N]` temporary, and the `sum_to_shape` reduction over the batch axis. Any other case (non-contiguous, dtype or shape mismatch, `m_total == 0`) falls through to the previous path unchanged.

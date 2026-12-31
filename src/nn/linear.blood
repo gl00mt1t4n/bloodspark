@@ -63,6 +63,159 @@ priv fn no_bias_sentinel(dtype: bloodspark.storage.DType) -> bloodspark.tensor.T
     }
 }
 
+// ---------------------------------------------------------------------------
+// Fused in-place bias epilogue (`mm += bias` broadcast over the last axis).
+//
+// `linear_forward` / `linear_eval` used to materialize `mm = x @ W` in one slab
+// and then a SECOND output slab via `add(mm, bias)` (plus a separate `Add` tape
+// node in the autograd path). The bias epilogue is applied directly into `mm`'s
+// own storage instead, so a biased layer allocates exactly one output slab.
+//
+// Why the in-place write is safe for backward:
+//   - the `Add` VJP reads only `saved0.layout` / `saved1.layout`, never values;
+//   - the `MatMul` VJP reads only `saved0` (`x`), `saved1` (`W`) and `dout`
+//     (dA = dout @ W^T, dW = X^T @ dout) — never the MatMul node's `out`, which
+//     aliases this very slab.
+// So overwriting `mm` after the GEMM cannot corrupt any backward input.
+//
+// Add order is strictly `slab[out] + slab[bias]` element-wise (no reassociation,
+// no FMA), so results stay bit-identical to the two-op `add(mm, bias)` path.
+// ---------------------------------------------------------------------------
+
+// True when `bias` is a contiguous 1-D `[cols]` tensor of the same dtype whose
+// length matches the last axis of the contiguous `out` slab — the exact shape the
+// `[..., rows, cols] + [cols]` broadcast epilogue handles in place. Anything else
+// (strided, non-1D, empty, dtype-skewed) falls back to the generic broadcast op.
+priv fn bias_epilogue_ok(out: bloodspark.tensor.Tensor, bias: bloodspark.tensor.Tensor) -> bool {
+    if !out.layout.contiguous || !bias.layout.contiguous {
+        return false
+    }
+    if bias.dtype != out.dtype {
+        return false
+    }
+    if bias.layout.rank != 1 || out.layout.rank < 1 {
+        return false
+    }
+    let cols = bias.layout.shape[0]
+    if cols == 0 || bias.layout.numel != cols {
+        return false
+    }
+    if out.layout.shape[out.layout.rank - 1] != cols {
+        return false
+    }
+    out.layout.numel % cols == 0
+}
+
+// `slab[out_base + r * cols + j] += slab[bias_base + j]` for every row `r`.
+// 4x unrolled `f32x8` main loop + `f32x8` remainder + scalar tail; 0 heap allocs.
+priv fn add_bias_inplace_f32(mut slab: [f32], out_base: u64, bias_base: u64, rows: u64, cols: u64) {
+    let r: u64 = 0
+    while r < rows {
+        let pd = out_base + r * cols
+        let i: u64 = 0
+        while i + 32 <= cols {
+            let c0 = std.simd.f32x8.load_slice(slab, pd + i)
+            let c1 = std.simd.f32x8.load_slice(slab, pd + i + 8)
+            let c2 = std.simd.f32x8.load_slice(slab, pd + i + 16)
+            let c3 = std.simd.f32x8.load_slice(slab, pd + i + 24)
+            let b0 = std.simd.f32x8.load_slice(slab, bias_base + i)
+            let b1 = std.simd.f32x8.load_slice(slab, bias_base + i + 8)
+            let b2 = std.simd.f32x8.load_slice(slab, bias_base + i + 16)
+            let b3 = std.simd.f32x8.load_slice(slab, bias_base + i + 24)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(c0, b0), mut slab, pd + i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(c1, b1), mut slab, pd + i + 8)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(c2, b2), mut slab, pd + i + 16)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(c3, b3), mut slab, pd + i + 24)
+            i += 32
+        }
+        while i + 8 <= cols {
+            let c = std.simd.f32x8.load_slice(slab, pd + i)
+            let b = std.simd.f32x8.load_slice(slab, bias_base + i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(c, b), mut slab, pd + i)
+            i += 8
+        }
+        while i < cols {
+            slab[pd + i] = slab[pd + i] + slab[bias_base + i]
+            i += 1
+        }
+        r += 1
+    }
+}
+
+// `slab[out_base + r * cols + j] += slab[bias_base + j]` for every row `r`.
+// 2x unrolled `f64x4` main loop + `f64x4` remainder + scalar tail; 0 heap allocs.
+priv fn add_bias_inplace_f64(mut slab: [f64], out_base: u64, bias_base: u64, rows: u64, cols: u64) {
+    let r: u64 = 0
+    while r < rows {
+        let pd = out_base + r * cols
+        let i: u64 = 0
+        while i + 16 <= cols {
+            let c0 = std.simd.f64x4.load_slice(slab, pd + i)
+            let c1 = std.simd.f64x4.load_slice(slab, pd + i + 4)
+            let c2 = std.simd.f64x4.load_slice(slab, pd + i + 8)
+            let c3 = std.simd.f64x4.load_slice(slab, pd + i + 12)
+            let b0 = std.simd.f64x4.load_slice(slab, bias_base + i)
+            let b1 = std.simd.f64x4.load_slice(slab, bias_base + i + 4)
+            let b2 = std.simd.f64x4.load_slice(slab, bias_base + i + 8)
+            let b3 = std.simd.f64x4.load_slice(slab, bias_base + i + 12)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(c0, b0), mut slab, pd + i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(c1, b1), mut slab, pd + i + 4)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(c2, b2), mut slab, pd + i + 8)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(c3, b3), mut slab, pd + i + 12)
+            i += 16
+        }
+        while i + 4 <= cols {
+            let c = std.simd.f64x4.load_slice(slab, pd + i)
+            let b = std.simd.f64x4.load_slice(slab, bias_base + i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(c, b), mut slab, pd + i)
+            i += 4
+        }
+        while i < cols {
+            slab[pd + i] = slab[pd + i] + slab[bias_base + i]
+            i += 1
+        }
+        r += 1
+    }
+}
+
+// Apply the `bias` epilogue in place on `out`'s slab. Callers MUST have checked
+// `bias_epilogue_ok(out, bias)` first (rank/dtype/contiguity contract).
+priv fn add_bias_epilogue(
+    mut pool: bloodspark.storage.StoragePool,
+    out: bloodspark.tensor.Tensor,
+    bias: bloodspark.tensor.Tensor,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let cols = bias.layout.shape[0]
+    let rows = out.layout.numel / cols
+    match out.dtype {
+        .F32 => {
+            let out_span = bloodspark.storage.pool_resolve_f32(pool, out.id)?
+            let bias_span = bloodspark.storage.pool_resolve_f32(pool, bias.id)?
+            add_bias_inplace_f32(
+                mut pool.f32_slab,
+                out_span.base + out.layout.offset,
+                bias_span.base + bias.layout.offset,
+                rows,
+                cols,
+            )
+        },
+        .F64 => {
+            let out_span = bloodspark.storage.pool_resolve_f64(pool, out.id)?
+            let bias_span = bloodspark.storage.pool_resolve_f64(pool, bias.id)?
+            add_bias_inplace_f64(
+                mut pool.f64_slab,
+                out_span.base + out.layout.offset,
+                bias_span.base + bias.layout.offset,
+                rows,
+                cols,
+            )
+        },
+    }
+}
+
 // Kaiming Uniform `U(-bound, bound)` where `bound = 1.0 / sqrt(in_features)`
 // for both `weight [in_features, out_features]` and `bias [out_features]`.
 pub fn linear_init_f32(
@@ -314,11 +467,16 @@ pub fn linear_forward(
     bloodspark.layout.BroadcastIncompatible,
 } {
     let mm = bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, x, lv.w)?
-    if lv.has_bias {
-        bloodspark.autograd.var_add(mut pool, mut tape, mm, lv.b)?
-    } else {
-        mm
+    if !lv.has_bias {
+        return mm
     }
+    if bias_epilogue_ok(mm.tensor, lv.b.tensor) {
+        // Fused epilogue: `mm`'s own slab becomes `x @ W + b` (single output slab),
+        // then the identical `Add` node is recorded on top of `mm`.
+        add_bias_epilogue(mut pool, mm.tensor, lv.b.tensor)?
+        return bloodspark.autograd.tape_push_binary(mut tape, .Add, mm, lv.b, mm.tensor)
+    }
+    bloodspark.autograd.var_add(mut pool, mut tape, mm, lv.b)?
 }
 
 // Tape-free inference forward (`no_grad` equivalent): `x @ weight (+ bias)`.
@@ -334,9 +492,13 @@ pub fn linear_eval(
     bloodspark.layout.BroadcastIncompatible,
 } {
     let mm = bloodspark.ops.matmul.tensor_matmul(mut pool, x, layer.weight)?
-    if layer.has_bias {
-        bloodspark.ops.elemwise.tensor_add(mut pool, mm, layer.bias)?
-    } else {
-        mm
+    if !layer.has_bias {
+        return mm
     }
+    if bias_epilogue_ok(mm, layer.bias) {
+        // Fused epilogue in place: one output slab instead of two.
+        add_bias_epilogue(mut pool, mm, layer.bias)?
+        return mm
+    }
+    bloodspark.ops.elemwise.tensor_add(mut pool, mm, layer.bias)?
 }
