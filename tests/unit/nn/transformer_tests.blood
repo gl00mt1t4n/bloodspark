@@ -424,3 +424,17 @@ test "pre-norm block: forward+backward+adamw_clip_grad_norm+adamw_step is alloca
         s += 1
     }
 }
+
+test "pre-norm block: unknown norm_kind in checkpoint fails with InvalidTransformerParts" {
+    let ckpt = bloodspark.io.checkpoint_new()
+    bloodspark.io.checkpoint_add_meta_u64(mut ckpt, "blk.norm_kind", 99)
+    bloodspark.io.checkpoint_add_meta_u64(mut ckpt, "blk.eps_bits", 0)
+    let rejected = try {
+        let _b = bloodspark.io.checkpoint_get_transformer_block(ckpt, "blk")?
+        false
+    } catch {
+        bloodspark.nn.InvalidTransformerParts { .. } => true,
+        _ => fail bloodspark.nn.InvalidTransformerParts {},
+    }
+    assert rejected
+}

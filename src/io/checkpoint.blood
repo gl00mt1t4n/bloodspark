@@ -1024,16 +1024,21 @@ pub fn checkpoint_get_transformer_block(
 } {
     let kind = checkpoint_get_meta_u64(ckpt, "$prefix.norm_kind")?
     let eps = std.f64.from_bits(checkpoint_get_meta_u64(ckpt, "$prefix.eps_bits")?)
-    let attn = checkpoint_get_mha(ckpt, "$prefix.attn")?
-    let fc1 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc1")?
-    let fc2 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc2")?
     if kind == 0 {
         let n1 = checkpoint_get_layernorm(ckpt, "$prefix.norm1", eps)?
         let n2 = checkpoint_get_layernorm(ckpt, "$prefix.norm2", eps)?
+        let attn = checkpoint_get_mha(ckpt, "$prefix.attn")?
+        let fc1 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc1")?
+        let fc2 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc2")?
         bloodspark.nn.transformer_block_from_parts_ln(n1, n2, attn, fc1, fc2)?
-    } else {
+    } else if kind == 1 {
         let n1 = checkpoint_get_rmsnorm(ckpt, "$prefix.norm1", eps)?
         let n2 = checkpoint_get_rmsnorm(ckpt, "$prefix.norm2", eps)?
+        let attn = checkpoint_get_mha(ckpt, "$prefix.attn")?
+        let fc1 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc1")?
+        let fc2 = checkpoint_get_linear(ckpt, "$prefix.mlp_fc2")?
         bloodspark.nn.transformer_block_from_parts_rms(n1, n2, attn, fc1, fc2)?
+    } else {
+        fail bloodspark.nn.InvalidTransformerParts {}
     }
 }
