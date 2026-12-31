@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2026-12-31 — Fused Last-Axis SIMD `vjp_softmax` / `vjp_log_softmax`
+- `vjp_softmax` / `vjp_log_softmax` (`src/autograd/reduce_act.blood`) take a fused SIMD path for `f32` and `f64` when `out` and `dout` are same-dtype, contiguous, and reduce over the last axis; the result is written directly into the returned `dx` slab. All other cases (strided or non-contiguous `dout`, non-last axis, mixed dtype) use the unchanged composed path.
+- `tests/unit/autograd/reduce_act_tests.blood` adds scalar-reference checks for `f32` and `f64` at row widths `1, 7, 8, 17` (scalar tail, exact-lane, mixed lane+tail), a composed-fallback check for non-contiguous and non-last-axis inputs, and a `@budget(max_heap_allocs: 0)` check over the fused VJPs on a warmed pool.
+- Verified: `./scripts/verify_release.sh` (full) exits `0`, 7/7 checks (`api.golden` `663` pub fns; `blood test --release` `261/261` passed; `0` lint findings). Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL`; `softmax_bwd` `10/10`, `log_softmax_bwd` `10/10`.
+- Paired `1T` bench (`benchmarks/run_transformer_ops.py`), 4 alternating runs per side, Blood-side median, before = `7a9a36d`, after = this change: `sdpa_composable_16x4x64x32` `733.66 µs -> 725.91 µs` (`-1.1%`); `tx_block_fwd_bwd_16x64x128` `23,920.86 µs -> 23,758.94 µs` (`-0.7%`). Both deltas are inside the run-to-run spread (sdpa `684–800 µs`, tx_block `22,588–24,963 µs` before). No measurable speedup from this change; `tx_block` remains behind PyTorch `1T` (about `0.6x`).
+
 ### 2026-12-31 — AdamW: 2x-Unrolled SIMD Kernels & `weight_decay == 0` Fast-Path
 - `adamw_kernel_f32` / `adamw_kernel_f64` (`src/nn/optim.blood`) now process two SIMD vectors per loop iteration (`16` `f32` / `8` `f64` lanes), interleaving the independent `sqrt`/`div` chains. A `decay == 1.0` branch (`weight_decay == 0.0`) skips the `p * decay` multiply; `p * 1.0` is an exact identity, so the fast path is bit-identical to the general path.
 - `tests/unit/nn/optim_tests.blood` adds a scalar-reference check at lengths `1, 4, 7, 8, 9, 15, 16, 17, 31, 33` (hitting the 16-lane, 8-lane and scalar-tail paths) at `weight_decay` `0.0` and `0.01`: `f32` `<= 1e-6`, `f64` `<= 1e-12`. It also runs the `zero_alloc_adamw_loop` helper on the `weight_decay == 0.0` path.
