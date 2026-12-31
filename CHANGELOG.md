@@ -3,6 +3,31 @@
 All notable changes to **BloodSpark** are documented in this file.
 This project follows pre-`1.0` [Semantic Versioning](https://semver.org/) (`0.MINOR.PATCH`).
 
+## [0.1.3](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.2...v0.1.3) (2026-12-31)
+
+
+### Features
+
+* **formal:** add op-laws, Z3 layout proofs, Quint models & fix generational bugs ([#15](https://github.com/gl00mt1t4n/bloodspark/issues/15)) ([5b9b324](https://github.com/gl00mt1t4n/bloodspark/commit/5b9b3240c20dcee715500122717a4f92572374f7))
+* **nn:** add AdamW no-decay mask, norm optim/checkpoint helpers, and root API exports ([#28](https://github.com/gl00mt1t4n/bloodspark/issues/28)) ([833b0d7](https://github.com/gl00mt1t4n/bloodspark/commit/833b0d74d8edd179a08116cea496df7b1a0a4e47))
+* **nn:** add AVX2 SIMD Embedding, scatter-add VJP, and live PyTorch parity ([#36](https://github.com/gl00mt1t4n/bloodspark/issues/36)) ([53bfc7f](https://github.com/gl00mt1t4n/bloodspark/commit/53bfc7fca0217b29cdc0ab12eb3cf7cc1546c0ce))
+* **nn:** add fused AVX2 SIMD LayerNorm forward and VJP ([#27](https://github.com/gl00mt1t4n/bloodspark/issues/27)) ([ce71f08](https://github.com/gl00mt1t4n/bloodspark/commit/ce71f08ca8dac3c8686e442ee6dc6afca8129ec5))
+* **nn:** add fused AVX2 SIMD RMSNorm forward and VJP ([#25](https://github.com/gl00mt1t4n/bloodspark/issues/25)) ([77f3e95](https://github.com/gl00mt1t4n/bloodspark/commit/77f3e95ab8cde72d1c60ed04e84f5e6a17d402bf))
+* **ops:** add AVX2 SIMD GELU (exact erf + tanh), VJPs, live PyTorch parity, and 1T benchmarks ([#32](https://github.com/gl00mt1t4n/bloodspark/issues/32)) ([c7848a4](https://github.com/gl00mt1t4n/bloodspark/commit/c7848a47cf79a4752eda5ff40f01d370ac80e669))
+* **ops:** add causal masking, N-D masked_fill + VJP, and softmax NaN fix ([#37](https://github.com/gl00mt1t4n/bloodspark/issues/37)) ([81db11e](https://github.com/gl00mt1t4n/bloodspark/commit/81db11ec9032f34abb3283f94250e958a4f101d7))
+
+
+### Bug Fixes
+
+* **autograd:** add live PyTorch backward parity harness and fix VJP NaN/tie divergences ([#23](https://github.com/gl00mt1t4n/bloodspark/issues/23)) ([0165fec](https://github.com/gl00mt1t4n/bloodspark/commit/0165fec0ca6a4d4d888e236b6cabaa3317ab1eb4))
+* **ops:** saturate f32 tanh late and give equal bits in every layout ([#21](https://github.com/gl00mt1t4n/bloodspark/issues/21)) ([dbce96f](https://github.com/gl00mt1t4n/bloodspark/commit/dbce96fc269aba3310be618fb11155d23555d67b))
+
+
+### Performance Improvements
+
+* **ops:** replace simd_erf_f32x8 with pure-FMA rational minimax (3.89x gelu speedup) ([#33](https://github.com/gl00mt1t4n/bloodspark/issues/33)) ([a7539de](https://github.com/gl00mt1t4n/bloodspark/commit/a7539de0dc5c0bd218bbbfcf16515d2b9538ce57))
+* **ops:** vectorize the contiguous f32 tanh kernel ([#19](https://github.com/gl00mt1t4n/bloodspark/issues/19)) ([574ffcb](https://github.com/gl00mt1t4n/bloodspark/commit/574ffcb032ea09cacbb7881162377fd3e9cee799))
+
 ## [0.1.2](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.1...v0.1.2) (2026-12-29)
 
 
