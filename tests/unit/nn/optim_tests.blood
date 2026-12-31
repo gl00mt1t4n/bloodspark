@@ -427,3 +427,210 @@ test "Multi-param Sgd (momentum + weight_decay) + checkpoint round-trip + mismat
         k += 1
     }
 }
+
+priv fn grad_node_of(tape: bloodspark.autograd.Tape, p: bloodspark.tensor.Tensor) -> u64 {
+    let node: u64 = 0
+    if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(n) {
+        node = n
+    }
+    node
+}
+
+test "clip_grad_norm f64 returns pre-clip norm and scales by max_norm / (norm + 1e-6)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let c = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vc = bloodspark.autograd.tape_const(mut tape, c)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, vp, vc)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 1.0)?
+    assert std.f64.abs(norm - 5.0) < 1e-12
+    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let d = bloodspark.tensor.tensor_data_f64(pool, g)?
+    let coef = 1.0 / (5.0 + 1.0e-6)
+    assert std.f64.abs(d[0] - 3.0 * coef) < 1e-12
+    assert std.f64.abs(d[1] - 4.0 * coef) < 1e-12
+}
+
+test "clip_grad_norm f64 leaves grads untouched when total norm <= max_norm" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let c = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vc = bloodspark.autograd.tape_const(mut tape, c)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, vp, vc)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 10.0)?
+    assert std.f64.abs(norm - 5.0) < 1e-12
+    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let d = bloodspark.tensor.tensor_data_f64(pool, g)?
+    assert std.f64.abs(d[0] - 3.0) < 1e-12
+    assert std.f64.abs(d[1] - 4.0) < 1e-12
+}
+
+test "clip_grad_norm f32 scales by max_norm / (norm + 1e-6) within f32 tolerance" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2], [0.0, 0.0])?
+    let c = bloodspark.tensor.tensor_from_slice_f32(mut pool, [2], [3.0, 4.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vc = bloodspark.autograd.tape_const(mut tape, c)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, vp, vc)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 1.0)?
+    assert std.f64.abs(norm - 5.0) < 1e-6
+    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let d = bloodspark.tensor.tensor_data_f32(pool, g)?
+    let coef = 1.0 / (5.0 + 1.0e-6)
+    assert std.f64.abs(d[0].to_f64() - 3.0 * coef) < 1e-6
+    assert std.f64.abs(d[1].to_f64() - 4.0 * coef) < 1e-6
+}
+
+test "clip_grad_norm with max_norm == 0.0 zeroes every grad" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let c = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vc = bloodspark.autograd.tape_const(mut tape, c)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, vp, vc)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 0.0)?
+    assert std.f64.abs(norm - 5.0) < 1e-12
+    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let d = bloodspark.tensor.tensor_data_f64(pool, g)?
+    assert d[0] == 0.0
+    assert d[1] == 0.0
+}
+
+test "clip_grad_norm rejects negative and NaN max_norm with InvalidMaxNorm" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let nan = std.f64.from_bits(9221120237041090560)
+
+    let caught_neg = try {
+        let _ = clip_grad_norm(mut pool, tape, grads, [p.clone()], -1.0)?
+        false
+    } catch {
+        InvalidMaxNorm { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_neg
+
+    let caught_nan = try {
+        let _ = clip_grad_norm(mut pool, tape, grads, [p.clone()], nan)?
+        false
+    } catch {
+        InvalidMaxNorm { .. } => true
+        bloodspark.storage.InvalidStorageId { .. } => false
+        bloodspark.storage.DtypeMismatch { .. } => false
+    }
+    assert caught_nan
+}
+
+test "clip_grad_norm skips params with no grad (unused leaf and unbound tensor)" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let p2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [1.0, 1.0])?
+    let p3 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [2.0, 2.0])?
+    let c = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let vp1 = bloodspark.autograd.tape_param(mut tape, p1)
+    let _vp2 = bloodspark.autograd.tape_param(mut tape, p2)
+    let vc = bloodspark.autograd.tape_const(mut tape, c)
+    let m = bloodspark.autograd.var_mul(mut pool, mut tape, vp1, vc)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, m)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    // p2 is bound but unused; p3 never touched the tape. Only p1 contributes: norm 5.
+    let norm = clip_grad_norm(mut pool, tape, grads, [p1.clone(), p2.clone(), p3.clone()], 10.0)?
+    assert std.f64.abs(norm - 5.0) < 1e-12
+    let d_p2 = bloodspark.tensor.tensor_data_f64(pool, p2)?
+    assert d_p2[0] == 1.0
+}
+
+test "sgd_clip_grad_norm clips the global norm over opt.params in place" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let q = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let c1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let c2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 12.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vq = bloodspark.autograd.tape_param(mut tape, q)
+    let v1 = bloodspark.autograd.tape_const(mut tape, c1)
+    let v2 = bloodspark.autograd.tape_const(mut tape, c2)
+    let m1 = bloodspark.autograd.var_mul(mut pool, mut tape, vp, v1)?
+    let m2 = bloodspark.autograd.var_mul(mut pool, mut tape, vq, v2)?
+    let s = bloodspark.autograd.var_add(mut pool, mut tape, m1, m2)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, s)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let sgd = sgd_new(SgdConfig { lr: 0.1, momentum: 0.0, weight_decay: 0.0 })
+    sgd_add_param(mut pool, mut sgd, p)?
+    sgd_add_param(mut pool, mut sgd, q)?
+    // Global norm sqrt(9 + 16 + 0 + 144) = 13; max 6.5 gives coef 0.5 (up to the 1e-6 term).
+    let norm = sgd_clip_grad_norm(mut pool, tape, grads, sgd, 6.5)?
+    assert std.f64.abs(norm - 13.0) < 1e-12
+
+    let coef = 6.5 / (13.0 + 1.0e-6)
+    let gp = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let gq = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, q)])
+    let dp = bloodspark.tensor.tensor_data_f64(pool, gp)?
+    let dq = bloodspark.tensor.tensor_data_f64(pool, gq)?
+    assert std.f64.abs(dp[0] - 3.0 * coef) < 1e-12
+    assert std.f64.abs(dp[1] - 4.0 * coef) < 1e-12
+    assert std.f64.abs(dq[1] - 12.0 * coef) < 1e-12
+}
+
+test "adamw_clip_grad_norm returns the pre-clip norm and is a no-op under max_norm" {
+    let pool = bloodspark.storage.pool_new()
+    let tape = bloodspark.autograd.tape_new()
+    let grads = bloodspark.autograd.grad_store_new()
+    let p = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let q = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 0.0])?
+    let c1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [3.0, 4.0])?
+    let c2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2], [0.0, 12.0])?
+    let vp = bloodspark.autograd.tape_param(mut tape, p)
+    let vq = bloodspark.autograd.tape_param(mut tape, q)
+    let v1 = bloodspark.autograd.tape_const(mut tape, c1)
+    let v2 = bloodspark.autograd.tape_const(mut tape, c2)
+    let m1 = bloodspark.autograd.var_mul(mut pool, mut tape, vp, v1)?
+    let m2 = bloodspark.autograd.var_mul(mut pool, mut tape, vq, v2)?
+    let s = bloodspark.autograd.var_add(mut pool, mut tape, m1, m2)?
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, s)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+
+    let opt = adamw_new(AdamWConfig { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.0 })
+    adamw_add_param(mut pool, mut opt, p)?
+    adamw_add_param(mut pool, mut opt, q)?
+    let norm = adamw_clip_grad_norm(mut pool, tape, grads, opt, 100.0)?
+    assert std.f64.abs(norm - 13.0) < 1e-12
+
+    let gp = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let gq = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, q)])
+    let dp = bloodspark.tensor.tensor_data_f64(pool, gp)?
+    let dq = bloodspark.tensor.tensor_data_f64(pool, gq)?
+    assert std.f64.abs(dp[0] - 3.0) < 1e-12
+    assert std.f64.abs(dq[1] - 12.0) < 1e-12
+}

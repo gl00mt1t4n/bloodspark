@@ -2297,3 +2297,244 @@ pub fn checkpoint_get_mha(
 } {
     bloodspark.io.checkpoint_get_mha(ckpt, prefix)?
 }
+
+// ---------------------------------------------------------------------------
+// Pre-Norm TransformerBlock + gradient clipping + transformer checkpoint IO
+// ---------------------------------------------------------------------------
+
+pub fn clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    params: [bloodspark.tensor.Tensor],
+    max_norm: f64,
+) -> f64 fails {
+    bloodspark.optim.InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.optim.clip_grad_norm(mut pool, tape, grads, params, max_norm)?
+}
+
+pub fn adamw_clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    opt: bloodspark.optim.AdamW,
+    max_norm: f64,
+) -> f64 fails {
+    bloodspark.optim.InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.optim.adamw_clip_grad_norm(mut pool, tape, grads, opt, max_norm)?
+}
+
+pub fn sgd_clip_grad_norm(
+    mut pool: bloodspark.storage.StoragePool,
+    tape: bloodspark.autograd.Tape,
+    grads: bloodspark.autograd.GradStore,
+    opt: bloodspark.optim.Sgd,
+    max_norm: f64,
+) -> f64 fails {
+    bloodspark.optim.InvalidMaxNorm,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    bloodspark.optim.sgd_clip_grad_norm(mut pool, tape, grads, opt, max_norm)?
+}
+
+pub fn transformer_block_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+    mlp_hidden_dim: u64,
+    norm_kind: bloodspark.nn.NormKind,
+    has_bias: bool,
+    eps: f64,
+) -> bloodspark.nn.TransformerBlock needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidTransformerConfig,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.transformer_block_init_f32(mut pool, embed_dim, num_heads, mlp_hidden_dim, norm_kind, has_bias, eps)?
+}
+
+pub fn transformer_block_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+    mlp_hidden_dim: u64,
+    norm_kind: bloodspark.nn.NormKind,
+    has_bias: bool,
+    eps: f64,
+) -> bloodspark.nn.TransformerBlock needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidTransformerConfig,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.nn.transformer_block_init_f64(mut pool, embed_dim, num_heads, mlp_hidden_dim, norm_kind, has_bias, eps)?
+}
+
+pub fn transformer_block_from_parts_ln(
+    move norm1: bloodspark.nn.LayerNorm,
+    move norm2: bloodspark.nn.LayerNorm,
+    move attn: bloodspark.nn.MultiHeadAttention,
+    move mlp_fc1: bloodspark.nn.Linear,
+    move mlp_fc2: bloodspark.nn.Linear,
+) -> bloodspark.nn.TransformerBlock fails {
+    bloodspark.nn.InvalidTransformerParts,
+} {
+    bloodspark.nn.transformer_block_from_parts_ln(norm1, norm2, attn, mlp_fc1, mlp_fc2)?
+}
+
+pub fn transformer_block_from_parts_rms(
+    move norm1: bloodspark.nn.RmsNorm,
+    move norm2: bloodspark.nn.RmsNorm,
+    move attn: bloodspark.nn.MultiHeadAttention,
+    move mlp_fc1: bloodspark.nn.Linear,
+    move mlp_fc2: bloodspark.nn.Linear,
+) -> bloodspark.nn.TransformerBlock fails {
+    bloodspark.nn.InvalidTransformerParts,
+} {
+    bloodspark.nn.transformer_block_from_parts_rms(norm1, norm2, attn, mlp_fc1, mlp_fc2)?
+}
+
+pub fn transformer_block_bind(
+    mut tape: bloodspark.autograd.Tape,
+    block: bloodspark.nn.TransformerBlock,
+) -> bloodspark.nn.TransformerBlockVars {
+    bloodspark.nn.transformer_block_bind(mut tape, block)
+}
+
+pub fn transformer_block_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    bv: bloodspark.nn.TransformerBlockVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.transformer_block_forward(mut pool, mut tape, bv, x)?
+}
+
+pub fn transformer_block_forward_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    bv: bloodspark.nn.TransformerBlockVars,
+    x: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.transformer_block_forward_masked(mut pool, mut tape, bv, x, mask)?
+}
+
+pub fn transformer_block_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    block: bloodspark.nn.TransformerBlock,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.transformer_block_eval(mut pool, block, x)?
+}
+
+pub fn transformer_block_eval_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    block: bloodspark.nn.TransformerBlock,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    bloodspark.nn.transformer_block_eval_masked(mut pool, block, x, mask)?
+}
+
+pub fn sgd_add_transformer_block(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.Sgd,
+    block: bloodspark.nn.TransformerBlock,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.sgd_add_transformer_block(mut pool, mut opt, block)?
+}
+
+pub fn adamw_add_transformer_block(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    block: bloodspark.nn.TransformerBlock,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.optim.adamw_add_transformer_block(mut pool, mut opt, block)?
+}
+
+pub fn checkpoint_add_transformer_block(
+    mut ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+    block: bloodspark.nn.TransformerBlock,
+) {
+    bloodspark.io.checkpoint_add_transformer_block(mut ckpt, prefix, block)
+}
+
+pub fn checkpoint_get_transformer_block(
+    ckpt: bloodspark.io.Checkpoint,
+    prefix: str,
+) -> bloodspark.nn.TransformerBlock fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.io.MissingMeta,
+    bloodspark.io.InvalidLinearCheckpoint,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.nn.InvalidTransformerParts,
+} {
+    bloodspark.io.checkpoint_get_transformer_block(ckpt, prefix)?
+}

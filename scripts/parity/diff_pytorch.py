@@ -85,6 +85,8 @@ ALL_OPS: tuple[str, ...] = (
     "matmul_nt",
     # Attention (2)
     "sdpa", "sdpa_causal", "mha", "mha_causal",
+    "transformer_block_ln", "transformer_block_rms",
+    "clip_grad_norm",
     # Normalization (2)
     "rmsnorm",
     "layernorm",
@@ -722,6 +724,14 @@ def build_test_suite(
         add("sdpa_causal", dt, "single_token_1x1x1x2", [1, 1, 1, 2], attn_vals(2, 7, 3), [1, 1, 1, 2], attn_vals(2, 5, 1), param=fmt_csv(attn_vals(2, 3, 9)))
         add("mha", dt, "normal_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [4, 4, 4], attn_vals(64, 5, 1), param="2")
         add("mha_causal", dt, "normal_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [4, 4, 4], attn_vals(64, 5, 1), param="2")
+        # Pre-norm transformer block; packed weights [6, D, D] with mlp_hidden_dim = D.
+        blk_w = attn_vals(96, 5, 1)
+        for causal_flag, causal_tag in (("0", "bidir"), ("1", "causal")):
+            add("transformer_block_ln", dt, f"{causal_tag}_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [6, 4, 4], blk_w, param=f"2,{causal_flag}")
+            add("transformer_block_rms", dt, f"{causal_tag}_1x3x4_h2", [1, 3, 4], attn_vals(12, 7, 3), [6, 4, 4], blk_w, param=f"2,{causal_flag}")
+        # clip_grad_norm: param is max_norm; one case above and one below the threshold.
+        add("clip_grad_norm", dt, "norm_gt_max", [2, 3], attn_vals(6, 7, 3), [4], attn_vals(4, 5, 1), param="0.5")
+        add("clip_grad_norm", dt, "norm_le_max", [2, 3], attn_vals(6, 7, 3), [4], attn_vals(4, 5, 1), param="100")
         # -------------------------------------------------------------------
         # 9. Matmul
         # -------------------------------------------------------------------
@@ -1070,12 +1080,42 @@ def mha_reference(x: torch.Tensor, w: torch.Tensor, num_heads: int, causal: bool
     return attn.transpose(1, 2).reshape(b, t, d) @ w[3]
 
 
+def transformer_block_reference(x: torch.Tensor, w: torch.Tensor, num_heads: int, causal: bool, rms: bool) -> torch.Tensor:
+    # Pre-norm block: h = x + MHA(norm1(x)); out = h + fc2(gelu(fc1(norm2(h)))).
+    # Norm weights are ones and biases zeros (eps=1e-5); linears are x @ W with no bias.
+    d = x.shape[-1]
+    eps = 1e-5
+
+    def norm(t: torch.Tensor) -> torch.Tensor:
+        if rms:
+            return t * torch.rsqrt((t * t).mean(-1, keepdim=True) + eps)
+        return F.layer_norm(t, (d,), eps=eps)
+
+    h = x + mha_reference(norm(x), w[0:4], num_heads, causal)
+    return h + F.gelu(norm(h) @ w[4]) @ w[5]
+
+
+def clip_grad_norm_reference(c: TestCase, dt: torch.dtype) -> RunResult:
+    # Real torch.nn.utils.clip_grad_norm_ over two params whose grads are a and b.
+    a = make_torch_tensor(c.shape_a, c.vals_a, dt)
+    b = make_torch_tensor(c.shape_b, c.vals_b, dt)
+    p1 = torch.nn.Parameter(torch.zeros_like(a))
+    p2 = torch.nn.Parameter(torch.zeros_like(b))
+    p1.grad = a.clone()
+    p2.grad = b.clone()
+    torch.nn.utils.clip_grad_norm_([p1, p2], max_norm=float(c.param))
+    out = p1.grad
+    return RunResult(kind="OK", shape=list(out.shape), vals=[float(x) for x in out.reshape(-1).tolist()])
+
+
 def run_pytorch_case(c: TestCase) -> RunResult:
     dt = torch.float32 if c.dtype == "f32" else torch.float64
     is_bwd = c.op.endswith("_bwd")
     try:
         if c.op.startswith("embedding"):
             return run_embedding_pytorch(c, dt)
+        if c.op == "clip_grad_norm":
+            return clip_grad_norm_reference(c, dt)
         a = make_torch_tensor(c.shape_a, c.vals_a, dt)
         b = make_torch_tensor(c.shape_b, c.vals_b, dt) if c.shape_b is not None and c.vals_b is not None else None
         if is_bwd:
@@ -1171,6 +1211,10 @@ def run_pytorch_case(c: TestCase) -> RunResult:
         elif op in ("mha", "mha_causal"):
             assert b is not None
             out = mha_reference(a, b, int(c.param), causal=op == "mha_causal")
+        elif op in ("transformer_block_ln", "transformer_block_rms"):
+            assert b is not None
+            heads, causal = c.param.split(",")
+            out = transformer_block_reference(a, b, int(heads), causal == "1", rms=op == "transformer_block_rms")
         elif op in ("sdpa", "sdpa_causal"):
             assert b is not None
             v = make_torch_tensor(c.shape_a, parse_csv_floats(c.param), dt)

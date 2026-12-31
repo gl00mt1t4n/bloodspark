@@ -474,3 +474,70 @@ test "public bloodspark.* attention root API end-to-end" {
     let back = bloodspark.checkpoint_get_mha(ckpt, "attn")?
     assert back.num_heads == 2
 }
+
+test "public bloodspark.* TransformerBlock, grad clipping, and transformer checkpoint root API" {
+    let pool = bloodspark.pool_with_capacity(512, 32768, 32768)
+    let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3, 4], [
+        0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
+        -0.3, 0.2, -0.1, 0.5, 0.25, -0.75, 0.6, -0.4, 0.05, 0.8, -0.9, 0.35,
+    ])?
+    let block = provide { bloodspark.rng.SeededRandom(41) } {
+        bloodspark.transformer_block_init_f64(mut pool, 4, 2, 8, bloodspark.nn.NormKind.LayerNorm, true, 1e-5)?
+    }
+    let block32 = provide { bloodspark.rng.SeededRandom(42) } {
+        bloodspark.transformer_block_init_f32(mut pool, 4, 2, 8, bloodspark.nn.NormKind.RmsNorm, false, 1e-5)?
+    }
+    assert block32.mlp_hidden_dim == 8
+
+    let ones = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [1.0, 1.0, 1.0, 1.0])?
+    let zeros = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.0, 0.0, 0.0, 0.0])?
+    let w_fc1 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 8], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    let w_fc2 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [8, 4], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    let b8 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [8], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    let b4 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4], [0.0, 0.0, 0.0, 0.0])?
+    let fc1 = bloodspark.linear_from_tensors(w_fc1, b8)?
+    let fc2 = bloodspark.linear_from_tensors(w_fc2, b4)?
+    let attn = provide { bloodspark.rng.SeededRandom(43) } {
+        bloodspark.mha_init_f64(mut pool, 4, 2)?
+    }
+    let ln1 = bloodspark.layernorm_from_params(ones, zeros, 1e-5)?
+    let ln2 = bloodspark.layernorm_from_params(ones, zeros, 1e-5)?
+    let parts = bloodspark.transformer_block_from_parts_ln(ln1, ln2, attn.clone(), fc1.clone(), fc2.clone())?
+    assert parts.norm_kind == bloodspark.nn.NormKind.LayerNorm
+    let rms1 = bloodspark.rmsnorm_from_weight(ones, 1e-6)?
+    let rms2 = bloodspark.rmsnorm_from_weight(ones, 1e-6)?
+    let rparts = bloodspark.transformer_block_from_parts_rms(rms1, rms2, attn.clone(), fc1.clone(), fc2.clone())?
+    assert rparts.norm_kind == bloodspark.nn.NormKind.RmsNorm
+
+    let tape = bloodspark.autograd.tape_with_capacity(256)
+    let bv = bloodspark.transformer_block_bind(mut tape, block.clone())
+    let xv = bloodspark.autograd.tape_param(mut tape, xt)
+    let mask = bloodspark.ops.mask.causal_mask_f64(mut pool, 3)?
+    let _y = bloodspark.transformer_block_forward(mut pool, mut tape, bv.clone(), xv)?
+    let ym = bloodspark.transformer_block_forward_masked(mut pool, mut tape, bv.clone(), xv, mask)?
+    let ye = bloodspark.transformer_block_eval(mut pool, block, xt)?
+    let yem = bloodspark.transformer_block_eval_masked(mut pool, block, xt, mask)?
+    assert ye.layout.numel == 24
+    assert yem.layout.numel == 24
+
+    let loss = bloodspark.autograd.var_sum(mut pool, mut tape, ym)?
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let params: [bloodspark.tensor.Tensor] = [block.attn.q_proj.weight.clone(), block.mlp_fc1.weight.clone()]
+    let n = bloodspark.clip_grad_norm(mut pool, tape, grads, params, 1.0)?
+    assert n >= 0.0
+
+    let opt = bloodspark.adamw_with_capacity(bloodspark.adamw_default(0.01), 32)
+    bloodspark.adamw_add_transformer_block(mut pool, mut opt, block.clone())?
+    let an = bloodspark.adamw_clip_grad_norm(mut pool, tape, grads, opt, 1.0)?
+    assert an >= 0.0
+    let sgd = bloodspark.sgd_with_capacity(bloodspark.sgd_default(0.01), 32)
+    bloodspark.sgd_add_transformer_block(mut pool, mut sgd, block.clone())?
+    let sn = bloodspark.sgd_clip_grad_norm(mut pool, tape, grads, sgd, 1.0)?
+    assert sn >= 0.0
+
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark.checkpoint_add_transformer_block(mut ckpt, "blk", block.clone())
+    let back = bloodspark.checkpoint_get_transformer_block(ckpt, "blk")?
+    assert back.embed_dim == 4
+}

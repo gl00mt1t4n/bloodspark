@@ -1,0 +1,423 @@
+namespace bloodspark.nn
+
+// ---------------------------------------------------------------------------
+// Pre-Norm Transformer block
+//
+//   n1 = norm1(x)
+//   h  = x + MHA(n1)
+//   n2 = norm2(h)
+//   y  = h + fc2(GELU(fc1(n2)))
+//
+// Every structural choice is a constructor argument: normalization kind
+// (LayerNorm or RMSNorm), MLP hidden width, whether linears carry bias, and eps.
+// Nothing is hardcoded.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum NormKind {
+    LayerNorm,
+    RmsNorm,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidTransformerConfig {
+    pub embed_dim: u64,
+    pub num_heads: u64,
+    pub mlp_hidden_dim: u64,
+}
+
+// Raised by `transformer_block_from_parts_*` when components disagree on dims, eps, or bias.
+@derive(Copy, Eq, Show)
+pub struct InvalidTransformerParts {}
+
+@derive(Eq, Show)
+pub enum BlockNorm {
+    Layer(LayerNorm),
+    Rms(RmsNorm),
+}
+
+@derive(Eq, Show)
+pub enum BlockNormVars {
+    Layer(LayerNormVars),
+    Rms(RmsNormVars),
+}
+
+// No Eq/Show derive: `MultiHeadAttention` does not implement them.
+pub struct TransformerBlock {
+    pub norm_kind: NormKind,
+    pub norm1: BlockNorm,
+    pub norm2: BlockNorm,
+    pub attn: MultiHeadAttention,
+    pub mlp_fc1: Linear,
+    pub mlp_fc2: Linear,
+    pub embed_dim: u64,
+    pub num_heads: u64,
+    pub mlp_hidden_dim: u64,
+    pub has_bias: bool,
+    pub eps: f64,
+}
+
+pub struct TransformerBlockVars {
+    pub norm_kind: NormKind,
+    pub norm1: BlockNormVars,
+    pub norm2: BlockNormVars,
+    pub attn: MhaVars,
+    pub mlp_fc1: LinearVars,
+    pub mlp_fc2: LinearVars,
+}
+
+priv fn transformer_check_config(
+    embed_dim: u64,
+    num_heads: u64,
+    mlp_hidden_dim: u64,
+    eps: f64,
+) fails { InvalidTransformerConfig } {
+    let eps_bad = eps <= 0.0 || eps != eps
+    if embed_dim == 0 || num_heads == 0 || mlp_hidden_dim == 0 || embed_dim % num_heads != 0 || eps_bad {
+        fail InvalidTransformerConfig { embed_dim, num_heads, mlp_hidden_dim }
+    }
+}
+
+pub fn transformer_block_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+    mlp_hidden_dim: u64,
+    norm_kind: NormKind,
+    has_bias: bool,
+    eps: f64,
+) -> TransformerBlock needs { std.sys.Random } fails {
+    InvalidTransformerConfig,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    transformer_check_config(embed_dim, num_heads, mlp_hidden_dim, eps)?
+    let norm1 = match norm_kind {
+        NormKind.LayerNorm => BlockNorm.Layer(layernorm_init_f32(mut pool, embed_dim, eps)?),
+        NormKind.RmsNorm => BlockNorm.Rms(rmsnorm_init_f32(mut pool, embed_dim, eps)?),
+    }
+    let norm2 = match norm_kind {
+        NormKind.LayerNorm => BlockNorm.Layer(layernorm_init_f32(mut pool, embed_dim, eps)?),
+        NormKind.RmsNorm => BlockNorm.Rms(rmsnorm_init_f32(mut pool, embed_dim, eps)?),
+    }
+    let attn = if has_bias {
+        mha_init_f32(mut pool, embed_dim, num_heads)?
+    } else {
+        mha_init_no_bias_f32(mut pool, embed_dim, num_heads)?
+    }
+    let fc1 = if has_bias {
+        linear_init_f32(mut pool, embed_dim, mlp_hidden_dim)?
+    } else {
+        linear_init_no_bias_f32(mut pool, embed_dim, mlp_hidden_dim)?
+    }
+    let fc2 = if has_bias {
+        linear_init_f32(mut pool, mlp_hidden_dim, embed_dim)?
+    } else {
+        linear_init_no_bias_f32(mut pool, mlp_hidden_dim, embed_dim)?
+    }
+    TransformerBlock {
+        norm_kind,
+        norm1,
+        norm2,
+        attn,
+        mlp_fc1: fc1,
+        mlp_fc2: fc2,
+        embed_dim,
+        num_heads,
+        mlp_hidden_dim,
+        has_bias,
+        eps,
+    }
+}
+
+pub fn transformer_block_init_f64(
+    mut pool: bloodspark.storage.StoragePool,
+    embed_dim: u64,
+    num_heads: u64,
+    mlp_hidden_dim: u64,
+    norm_kind: NormKind,
+    has_bias: bool,
+    eps: f64,
+) -> TransformerBlock needs { std.sys.Random } fails {
+    InvalidTransformerConfig,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    InvalidHeadDim,
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    transformer_check_config(embed_dim, num_heads, mlp_hidden_dim, eps)?
+    let norm1 = match norm_kind {
+        NormKind.LayerNorm => BlockNorm.Layer(layernorm_init_f64(mut pool, embed_dim, eps)?),
+        NormKind.RmsNorm => BlockNorm.Rms(rmsnorm_init_f64(mut pool, embed_dim, eps)?),
+    }
+    let norm2 = match norm_kind {
+        NormKind.LayerNorm => BlockNorm.Layer(layernorm_init_f64(mut pool, embed_dim, eps)?),
+        NormKind.RmsNorm => BlockNorm.Rms(rmsnorm_init_f64(mut pool, embed_dim, eps)?),
+    }
+    let attn = if has_bias {
+        mha_init_f64(mut pool, embed_dim, num_heads)?
+    } else {
+        mha_init_no_bias_f64(mut pool, embed_dim, num_heads)?
+    }
+    let fc1 = if has_bias {
+        linear_init_f64(mut pool, embed_dim, mlp_hidden_dim)?
+    } else {
+        linear_init_no_bias_f64(mut pool, embed_dim, mlp_hidden_dim)?
+    }
+    let fc2 = if has_bias {
+        linear_init_f64(mut pool, mlp_hidden_dim, embed_dim)?
+    } else {
+        linear_init_no_bias_f64(mut pool, mlp_hidden_dim, embed_dim)?
+    }
+    TransformerBlock {
+        norm_kind,
+        norm1,
+        norm2,
+        attn,
+        mlp_fc1: fc1,
+        mlp_fc2: fc2,
+        embed_dim,
+        num_heads,
+        mlp_hidden_dim,
+        has_bias,
+        eps,
+    }
+}
+
+// Scalars are read before any component is moved into the block.
+pub fn transformer_block_from_parts_ln(
+    move norm1: LayerNorm,
+    move norm2: LayerNorm,
+    move attn: MultiHeadAttention,
+    move mlp_fc1: Linear,
+    move mlp_fc2: Linear,
+) -> TransformerBlock fails {
+    InvalidTransformerParts,
+} {
+    let embed_dim = attn.embed_dim
+    let num_heads = attn.num_heads
+    let mlp_hidden_dim = mlp_fc1.out_features
+    let has_bias = mlp_fc1.has_bias
+    let eps = norm1.eps
+    let ok = norm1.normalized_dim == embed_dim && norm2.normalized_dim == embed_dim && norm2.eps == eps
+        && mlp_fc1.in_features == embed_dim && mlp_fc2.in_features == mlp_hidden_dim
+        && mlp_fc2.out_features == embed_dim && mlp_fc2.has_bias == has_bias
+        && attn.q_proj.has_bias == has_bias && attn.k_proj.has_bias == has_bias
+        && attn.v_proj.has_bias == has_bias && attn.o_proj.has_bias == has_bias
+    if !ok {
+        fail InvalidTransformerParts {}
+    }
+    TransformerBlock {
+        norm_kind: NormKind.LayerNorm,
+        norm1: BlockNorm.Layer(norm1),
+        norm2: BlockNorm.Layer(norm2),
+        attn,
+        mlp_fc1,
+        mlp_fc2,
+        embed_dim,
+        num_heads,
+        mlp_hidden_dim,
+        has_bias,
+        eps,
+    }
+}
+
+pub fn transformer_block_from_parts_rms(
+    move norm1: RmsNorm,
+    move norm2: RmsNorm,
+    move attn: MultiHeadAttention,
+    move mlp_fc1: Linear,
+    move mlp_fc2: Linear,
+) -> TransformerBlock fails {
+    InvalidTransformerParts,
+} {
+    let embed_dim = attn.embed_dim
+    let num_heads = attn.num_heads
+    let mlp_hidden_dim = mlp_fc1.out_features
+    let has_bias = mlp_fc1.has_bias
+    let eps = norm1.eps
+    let ok = norm1.normalized_dim == embed_dim && norm2.normalized_dim == embed_dim && norm2.eps == eps
+        && mlp_fc1.in_features == embed_dim && mlp_fc2.in_features == mlp_hidden_dim
+        && mlp_fc2.out_features == embed_dim && mlp_fc2.has_bias == has_bias
+        && attn.q_proj.has_bias == has_bias && attn.k_proj.has_bias == has_bias
+        && attn.v_proj.has_bias == has_bias && attn.o_proj.has_bias == has_bias
+    if !ok {
+        fail InvalidTransformerParts {}
+    }
+    TransformerBlock {
+        norm_kind: NormKind.RmsNorm,
+        norm1: BlockNorm.Rms(norm1),
+        norm2: BlockNorm.Rms(norm2),
+        attn,
+        mlp_fc1,
+        mlp_fc2,
+        embed_dim,
+        num_heads,
+        mlp_hidden_dim,
+        has_bias,
+        eps,
+    }
+}
+
+priv fn block_norm_bind(mut tape: bloodspark.autograd.Tape, n: BlockNorm) -> BlockNormVars {
+    match n {
+        BlockNorm.Layer(l) => BlockNormVars.Layer(layernorm_bind(mut tape, l)),
+        BlockNorm.Rms(r) => BlockNormVars.Rms(rmsnorm_bind(mut tape, r)),
+    }
+}
+
+priv fn block_norm_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    nv: BlockNormVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    match nv {
+        BlockNormVars.Layer(lv) => layernorm_forward(mut pool, mut tape, lv, x)?,
+        BlockNormVars.Rms(rv) => rmsnorm_forward(mut pool, mut tape, rv, x)?,
+    }
+}
+
+priv fn block_norm_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    n: BlockNorm,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    match n {
+        BlockNorm.Layer(l) => layernorm_eval(mut pool, l, x)?,
+        BlockNorm.Rms(r) => rmsnorm_eval(mut pool, r, x)?,
+    }
+}
+
+pub fn transformer_block_bind(
+    mut tape: bloodspark.autograd.Tape,
+    block: TransformerBlock,
+) -> TransformerBlockVars {
+    TransformerBlockVars {
+        norm_kind: block.norm_kind,
+        norm1: block_norm_bind(mut tape, block.norm1),
+        norm2: block_norm_bind(mut tape, block.norm2),
+        attn: mha_bind(mut tape, block.attn),
+        mlp_fc1: linear_bind(mut tape, block.mlp_fc1),
+        mlp_fc2: linear_bind(mut tape, block.mlp_fc2),
+    }
+}
+
+pub fn transformer_block_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    bv: TransformerBlockVars,
+    x: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    let n1 = block_norm_forward(mut pool, mut tape, bv.norm1, x)?
+    let a = mha_forward(mut pool, mut tape, bv.attn, n1)?
+    let h = bloodspark.autograd.var_add(mut pool, mut tape, x, a)?
+    let n2 = block_norm_forward(mut pool, mut tape, bv.norm2, h)?
+    let m1 = linear_forward(mut pool, mut tape, bv.mlp_fc1, n2)?
+    let m2 = bloodspark.autograd.var_gelu(mut pool, mut tape, m1)?
+    let m3 = linear_forward(mut pool, mut tape, bv.mlp_fc2, m2)?
+    bloodspark.autograd.var_add(mut pool, mut tape, h, m3)?
+}
+
+pub fn transformer_block_forward_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    bv: TransformerBlockVars,
+    x: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    let n1 = block_norm_forward(mut pool, mut tape, bv.norm1, x)?
+    let a = mha_forward_masked(mut pool, mut tape, bv.attn, n1, mask)?
+    let h = bloodspark.autograd.var_add(mut pool, mut tape, x, a)?
+    let n2 = block_norm_forward(mut pool, mut tape, bv.norm2, h)?
+    let m1 = linear_forward(mut pool, mut tape, bv.mlp_fc1, n2)?
+    let m2 = bloodspark.autograd.var_gelu(mut pool, mut tape, m1)?
+    let m3 = linear_forward(mut pool, mut tape, bv.mlp_fc2, m2)?
+    bloodspark.autograd.var_add(mut pool, mut tape, h, m3)?
+}
+
+// Tape-free inference. Must match `transformer_block_forward` exactly.
+pub fn transformer_block_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    block: TransformerBlock,
+    x: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    let n1 = block_norm_eval(mut pool, block.norm1, x)?
+    let a = mha_eval(mut pool, block.attn, n1)?
+    let h = bloodspark.ops.elemwise.tensor_add(mut pool, x, a)?
+    let n2 = block_norm_eval(mut pool, block.norm2, h)?
+    let m1 = linear_eval(mut pool, block.mlp_fc1, n2)?
+    let m2 = bloodspark.ops.activation.tensor_gelu(mut pool, m1)?
+    let m3 = linear_eval(mut pool, block.mlp_fc2, m2)?
+    bloodspark.ops.elemwise.tensor_add(mut pool, h, m3)?
+}
+
+pub fn transformer_block_eval_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    block: TransformerBlock,
+    x: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+} {
+    let n1 = block_norm_eval(mut pool, block.norm1, x)?
+    let a = mha_eval_masked(mut pool, block.attn, n1, mask)?
+    let h = bloodspark.ops.elemwise.tensor_add(mut pool, x, a)?
+    let n2 = block_norm_eval(mut pool, block.norm2, h)?
+    let m1 = linear_eval(mut pool, block.mlp_fc1, n2)?
+    let m2 = bloodspark.ops.activation.tensor_gelu(mut pool, m1)?
+    let m3 = linear_eval(mut pool, block.mlp_fc2, m2)?
+    bloodspark.ops.elemwise.tensor_add(mut pool, h, m3)?
+}
