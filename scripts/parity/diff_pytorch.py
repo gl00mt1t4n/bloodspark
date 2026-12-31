@@ -43,6 +43,7 @@ BWD_BASE_OPS: tuple[str, ...] = (
     "matmul", "matmul_nt",
     "rmsnorm", "layernorm", "embedding",
     "masked_fill",
+    "cat2",
     "sdpa", "sdpa_causal",
 )
 BWD_OPS: tuple[str, ...] = tuple(f"{op}_bwd" for op in BWD_BASE_OPS)
@@ -96,6 +97,7 @@ ALL_OPS: tuple[str, ...] = (
     "triu",
     "tril",
     "masked_fill",
+    "cat2",
 ) + BWD_OPS
 
 UNARY_OPS = {"neg", "abs", "sqrt", "exp", "log"}
@@ -710,6 +712,10 @@ def build_test_suite(
         add("masked_fill", dt, "mixed_mask", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
         add("masked_fill", dt, "all_false", [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
         add("masked_fill", dt, "nan_fill", [4], [1.0, 2.0, 3.0, 4.0], [4], [0.0, 1.0, 0.0, 1.0], param="NaN")
+        add("cat2", dt, "1d_ax0", [2], [1.0, 2.0], [3], [3.0, 4.0, 5.0], param="0")
+        add("cat2", dt, "2d_ax1", [2, 2], [1.0, 2.0, 3.0, 4.0], [2, 1], [10.0, 20.0], param="1")
+        add("cat2", dt, "cls_bcast_3x1x2_3x2x2", [1, 1, 2], [9.0, -9.0], [3, 2, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 11.0, 12.0, 13.0, 14.0], param="1;3,1,2")
+        add("cat2", dt, "nan_inf_ax0", [2], [NAN, NINF], [2], [INF, 3.5], param="0")
         # -------------------------------------------------------------------
         # 9a. Attention (sdpa forward and backward; dQ, dK)
         # -------------------------------------------------------------------
@@ -930,6 +936,8 @@ def build_test_suite(
 
         add("masked_fill_bwd", dt, "mixed_mask", [2, 3], smooth6, [2, 3], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], param="-7.5")
         add("masked_fill_bwd", dt, "all_false", [2, 3], smooth6, [2, 3], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], param="-7.5")
+        add("cat2_bwd", dt, "2d_ax1", [2, 2], smooth6[:4], [2, 1], [1.5, -2.0], param="1")
+        add("cat2_bwd", dt, "cls_bcast_3x1x2_3x2x2", [1, 1, 2], [0.3, -0.7], [3, 2, 2], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2], param="1;3,1,2")
         add("add_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="2.5")
         add("add_scalar_bwd", dt, "ieee_vals", [len(ieee_edges)], ieee_edges, param="Inf")
         add("mul_scalar_bwd", dt, "normal_2x3", [2, 3], smooth6, param="-3.25")
@@ -1202,6 +1210,12 @@ def run_pytorch_case(c: TestCase) -> RunResult:
             out = a.masked_fill(b.bool(), parse_float_token(c.param))
             if is_bwd:
                 return pytorch_backward_result(out, [a])
+        elif op == "cat2":
+            assert b is not None
+            parts = c.param.split(";")
+            axis = int(parts[0])
+            a_in = a.expand(*[int(x) for x in parts[1].split(",")]) if len(parts) == 2 else a
+            out = torch.cat([a_in, b], dim=axis)
         elif op == "matmul":
             assert b is not None
             out = torch.matmul(a, b)

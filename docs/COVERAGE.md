@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`243` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`655` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`922` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`245` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`659` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -34,13 +34,13 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 1 | 12 | 24 |
 | 3 | Activations | 3 | 4 | 0 | 6 | 13 |
 | 4 | Reductions & Linear Algebra | 2 | 7 | 1 | 11 | 21 |
-| 5 | Indexing, Shape & Masking | 4 | 2 | 1 | 13 | 20 |
+| 5 | Indexing, Shape & Masking | 4 | 3 | 0 | 13 | 20 |
 | 6 | Autograd Engine | 3 | 3 | 0 | 6 | 12 |
 | 7 | `nn` Layers & Modules | 0 | 7 | 0 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 1 | 2 | 0 | 7 | 10 |
 | 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **32** | **53** | **7** | **90** | **182** |
+| | **Total** | **32** | **54** | **6** | **90** | **182** |
 
 ---
 
@@ -219,7 +219,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.tril` | `SHIPPED` | `tril` (`lib.blood` -> `src/ops/mask.blood`) | Live PT parity (`10/10`), unit tests (`tests/unit/ops/mask_tests.blood`) | Typed `InvalidTriangularRank` on rank < 2; `diagonal` is `i64` |
 | `causal_mask` (attention mask helper) | `SHIPPED` | `causal_mask_f32`, `causal_mask_f64` (`lib.blood` -> `src/ops/mask.blood`) | Unit tests (`tests/unit/ops/mask_tests.blood`), `public_surface_tests.blood`, `1T` bench | Prebuilt `[1, 1, T, T]` `f32`/`f64` `0.0/1.0` upper-triangular mask |
 | `Tensor.masked_fill` | `SHIPPED` | `masked_fill`, `var_masked_fill` (`lib.blood` -> `src/ops/mask.blood`, `src/autograd/tape.blood`) | Live PT fwd+bwd (`10/10`), `f64` gradcheck, `0`-alloc `@budget` | N-D broadcast `f32`/`f64` mask (`m != 0.0`, matching `x.dtype`); `f64` scalar `value`; native `bool` dtype deferred to Arc 5 |
-| `torch.cat` | `NEEDED-V0.2` | — (`src/ops/mask.blood` or `src/ops/shape.blood`, `v0.2`/`v0.2`) | — | Concat along axis + VJP; needed if ViT prepends learnable `[CLS]` token *(optional if ViT uses mean-pooling)* |
+| `torch.cat` | `PARTIAL` | `cat2`, `var_cat2` (`lib.blood` -> `src/ops/shape.blood`, `src/autograd/tape.blood`) | Live PT fwd+bwd, `f64` gradcheck, `0`-alloc `@budget` | 2-operand `cat2` along axis (including stride-0 broadcast views); variadic `N`-tensor `cat` deferred |
 | `torch.index_select` / row gather (Embedding) | `PARTIAL` | `embedding_eval`, `embedding_forward` (`lib.blood` -> `src/nn/embedding.blood`) | `diff_pytorch.py` (`embedding` + `embedding_bwd`, 32 cases), `f64` gradcheck, `0`-alloc | Specialized axis-0 row lookup + scatter-add VJP for `[V, D]` embedding tables (`[u64]` indices); general N-D `index_select(dim=...)` deferred |
 | `torch.stack` | `DEFERRED` | — | — | Composable from `unsqueeze` + `cat`; standalone op deferred |
 | `torch.split` / `torch.chunk` / `torch.unbind` | `DEFERRED` | — | — | Emulable via `slice` / `var_slice` (e.g. splitting fused QKV); convenience wrappers deferred |

@@ -512,6 +512,7 @@ priv fn run_bwd_case(
     ProtocolError,
     bloodspark.layout.RankOverflow,
     bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.ShapeMismatch,
     bloodspark.layout.BroadcastIncompatible,
     bloodspark.layout.NonContiguousView,
     bloodspark.layout.CannotSqueezeNonUnitDim,
@@ -602,7 +603,7 @@ priv fn run_bwd_case(
         std.text.push(mut out, format_tensor_fields(mut pool, bloodspark.grad_of(grads, lv.b)?, is_f64)?)
         return out
     }
-    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul" || base == "matmul_nt" || base == "sdpa" || base == "sdpa_causal"
+    let binary = base == "add" || base == "sub" || base == "mul" || base == "div" || base == "matmul" || base == "matmul_nt" || base == "sdpa" || base == "sdpa_causal" || base == "cat2"
     let vb = if binary {
         let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         bloodspark.tape_param(mut tape, b)
@@ -612,6 +613,16 @@ priv fn run_bwd_case(
     let y = if base == "masked_fill" {
         let mask = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         bloodspark.var_masked_fill(mut pool, mut tape, va, mask, parse_f64_val(param)?)?
+    } else if base == "cat2" {
+        let parts = std.text.split(param, ";")
+        let axis = std.num.parse_u64(parts[0])?
+        let va_in = if parts.len() == 2 {
+            let tgt = parse_shape(parts[1])?
+            bloodspark.var_broadcast_to(mut tape, va, tgt.view_of())?
+        } else {
+            va
+        }
+        bloodspark.var_cat2(mut pool, mut tape, va_in, vb, axis)?
     } else {
         bwd_forward(mut pool, mut tape, base, va, vb, param, is_f64)?
     }
@@ -875,6 +886,19 @@ priv fn run_case(
     if op == "masked_fill" {
         let mask = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
         let y = bloodspark.masked_fill(mut pool, a, mask, parse_f64_val(param)?)?
+        return format_tensor_result(mut pool, case_id, y, is_f64)?
+    }
+    if op == "cat2" {
+        let b = parse_tensor(mut pool, is_f64, shape_b, vals_b)?
+        let parts = std.text.split(param, ";")
+        let axis = std.num.parse_u64(parts[0])?
+        let a_in = if parts.len() == 2 {
+            let tgt = parse_shape(parts[1])?
+            bloodspark.broadcast_to(a, tgt.view_of())?
+        } else {
+            a
+        }
+        let y = bloodspark.cat2(mut pool, a_in, b, axis)?
         return format_tensor_result(mut pool, case_id, y, is_f64)?
     }
 

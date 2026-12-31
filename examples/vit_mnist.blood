@@ -1,0 +1,768 @@
+namespace bloodspark_examples.vit_mnist
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Vision Transformer (ViT) for MNIST (28x28 -> 16 7x7 patches)
+//
+// Option A architecture (100% pure Blood, zero Python/C/FFI):
+//   - Patchify: [B, 28, 28] -> [B, 16, 49] (4x4 grid of 7x7 patches)
+//   - patch_proj: Linear(49 -> 64)
+//   - cls_token:  [1, 1, 64] init N(0, 0.02), prepended via `cat2` / `var_cat2`
+//   - pos_embed:  [1, 17, 64] init N(0, 0.02), broadcast-added over batch
+//   - block0, block1: Pre-Norm TransformerBlock (D=64, H=4, MLP=128, LayerNorm, bias=true, eps=1e-5)
+//   - final_norm: LayerNorm(64, 1e-5)
+//   - [CLS] slice (axis=1, start=0, len=1) + squeeze (axis=1) -> [B, 64]
+//   - head: Linear(64 -> 10)
+//
+// Setup: `./examples/fetch_mnist.sh data/mnist`
+// Run  : `blood run bloodspark_examples.vit_mnist.main --release`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct VitConfig {
+    pub num_patches: u64
+    pub patch_dim: u64
+    pub embed_dim: u64
+    pub num_heads: u64
+    pub mlp_hidden_dim: u64
+    pub num_classes: u64
+    pub eps: f64
+}
+
+pub fn vit_mnist_default_config() -> VitConfig {
+    VitConfig {
+        num_patches: 16,
+        patch_dim: 49,
+        embed_dim: 64,
+        num_heads: 4,
+        mlp_hidden_dim: 128,
+        num_classes: 10,
+        eps: 1e-5,
+    }
+}
+
+pub struct VitModel {
+    pub patch_proj: bloodspark.nn.Linear
+    pub cls_token: bloodspark.tensor.Tensor
+    pub pos_embed: bloodspark.tensor.Tensor
+    pub block0: bloodspark.nn.TransformerBlock
+    pub block1: bloodspark.nn.TransformerBlock
+    pub final_norm: bloodspark.nn.LayerNorm
+    pub head: bloodspark.nn.Linear
+    pub eps: f64
+}
+
+priv fn scale_tensor_inplace_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+    scale: f32,
+) {
+    let base = pool.entries[t.id.index].base
+    let n = t.layout.numel
+    let i: u64 = 0
+    while i < n {
+        pool.f32_slab[base + i] = pool.f32_slab[base + i] * scale
+        i += 1
+    }
+}
+
+pub fn vit_init_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    cfg: VitConfig,
+) -> VitModel needs { std.sys.Random } fails {
+    bloodspark.nn.InvalidFeatureDim,
+    bloodspark.nn.InvalidTransformerConfig,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    let patch_proj = bloodspark.linear_init_f32(mut pool, cfg.patch_dim, cfg.embed_dim)?
+    let cls_token = bloodspark.randn_f32(mut pool, [1, 1, cfg.embed_dim])?
+    scale_tensor_inplace_f32(mut pool, cls_token, 0.02)
+    let pos_embed = bloodspark.randn_f32(mut pool, [1, 1 + cfg.num_patches, cfg.embed_dim])?
+    scale_tensor_inplace_f32(mut pool, pos_embed, 0.02)
+    let block0 = bloodspark.transformer_block_init_f32(
+        mut pool,
+        cfg.embed_dim,
+        cfg.num_heads,
+        cfg.mlp_hidden_dim,
+        bloodspark.nn.NormKind.LayerNorm,
+        true,
+        cfg.eps,
+    )?
+    let block1 = bloodspark.transformer_block_init_f32(
+        mut pool,
+        cfg.embed_dim,
+        cfg.num_heads,
+        cfg.mlp_hidden_dim,
+        bloodspark.nn.NormKind.LayerNorm,
+        true,
+        cfg.eps,
+    )?
+    let final_norm = bloodspark.layernorm_init_f32(mut pool, cfg.embed_dim, cfg.eps)?
+    let head = bloodspark.linear_init_f32(mut pool, cfg.embed_dim, cfg.num_classes)?
+
+    VitModel {
+        patch_proj: patch_proj,
+        cls_token: cls_token,
+        pos_embed: pos_embed,
+        block0: block0,
+        block1: block1,
+        final_norm: final_norm,
+        head: head,
+        eps: cfg.eps,
+    }
+}
+
+pub fn vit_add_to_adamw(
+    mut pool: bloodspark.storage.StoragePool,
+    mut opt: bloodspark.optim.AdamW,
+    m: VitModel,
+) fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.NonContiguousView,
+} {
+    bloodspark.adamw_add_linear(mut pool, mut opt, m.patch_proj)?
+    bloodspark.adamw_add_param_no_decay(mut pool, mut opt, m.cls_token)?
+    bloodspark.adamw_add_param_no_decay(mut pool, mut opt, m.pos_embed)?
+    bloodspark.adamw_add_transformer_block(mut pool, mut opt, m.block0)?
+    bloodspark.adamw_add_transformer_block(mut pool, mut opt, m.block1)?
+    bloodspark.adamw_add_layernorm(mut pool, mut opt, m.final_norm)?
+    bloodspark.adamw_add_linear(mut pool, mut opt, m.head)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood 28x28 -> [B, 16, 49] 7x7 patchify helpers
+// ---------------------------------------------------------------------------
+
+priv fn patchify_single_into_slab(
+    mut pool: bloodspark.storage.StoragePool,
+    src_pixels: [f32],
+    src_img_idx: u64,
+    dst_img_base: u64,
+) {
+    let src_base = src_img_idx * 784
+    let pr: u64 = 0
+    while pr < 4 {
+        let pc: u64 = 0
+        while pc < 4 {
+            let p = pr * 4 + pc
+            let patch_dst = dst_img_base + p * 49
+            let r: u64 = 0
+            while r < 7 {
+                let row_src = src_base + (pr * 7 + r) * 28 + pc * 7
+                let row_dst = patch_dst + r * 7
+                let c: u64 = 0
+                while c < 7 {
+                    pool.f32_slab[row_dst + c] = src_pixels[row_src + c]
+                    c += 1
+                }
+                r += 1
+            }
+            pc += 1
+        }
+        pr += 1
+    }
+}
+
+priv fn patchify_indexed_into_slab(
+    mut pool: bloodspark.storage.StoragePool,
+    src_pixels: [f32],
+    src_labels: [u64],
+    perm: [u64],
+    start: u64,
+    count: u64,
+    dst_base: u64,
+    mut dst_labels: Vec<u64>,
+) {
+    let b: u64 = 0
+    while b < count {
+        let idx = perm[start + b]
+        dst_labels[b] = src_labels[idx]
+        patchify_single_into_slab(mut pool, src_pixels, idx, dst_base + b * 784)
+        b += 1
+    }
+}
+
+// Converts `count` sequential 28x28 images starting at image index `start`
+// in `src_pixels` into a contiguous [count, 16, 49] tensor in `pool`.
+pub fn patchify_mnist_batch(
+    mut pool: bloodspark.storage.StoragePool,
+    src_pixels: [f32],
+    start: u64,
+    count: u64,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.layout.RankOverflow,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let expected = (start + count) * 784
+    if src_pixels.len() < expected {
+        fail bloodspark.tensor.DataLengthMismatch {
+            expected_numel: expected,
+            got_len: src_pixels.len(),
+        }
+    }
+    let out = bloodspark.zeros_f32(mut pool, [count, 16, 49])?
+    let dst_base = pool.entries[out.id.index].base
+    let b: u64 = 0
+    while b < count {
+        patchify_single_into_slab(mut pool, src_pixels, start + b, dst_base + b * 784)
+        b += 1
+    }
+    out
+}
+
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+priv fn shuffle_indices(mut perm: Vec<u64>, mut rng_state: u64) {
+    let n = perm.len()
+    if n <= 1 {
+        return
+    }
+    let i = n - 1
+    while i > 0 {
+        let r = splitmix64_next(mut rng_state) % (i + 1)
+        let tmp = perm[i]
+        perm[i] = perm[r]
+        perm[r] = tmp
+        i -= 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward (differentiable) & Eval (tape-free inference)
+// ---------------------------------------------------------------------------
+
+pub fn vit_forward(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    m: VitModel,
+    patches_t: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let b = patches_t.layout.shape[0]
+    let d = m.cls_token.layout.shape[2]
+
+    let v_x = bloodspark.tape_const(mut tape, patches_t)
+    let v_proj = bloodspark.linear_bind(mut tape, m.patch_proj)
+    let v_cls = bloodspark.tape_param(mut tape, m.cls_token)
+    let v_pos = bloodspark.tape_param(mut tape, m.pos_embed)
+    let v_b0 = bloodspark.transformer_block_bind(mut tape, m.block0)
+    let v_b1 = bloodspark.transformer_block_bind(mut tape, m.block1)
+    let v_fn = bloodspark.layernorm_bind(mut tape, m.final_norm)
+    let v_head = bloodspark.linear_bind(mut tape, m.head)
+
+    let tok = bloodspark.linear_forward(mut pool, mut tape, v_proj, v_x)?
+    let cls_b = bloodspark.var_broadcast_to(mut tape, v_cls, [b, 1, d])?
+    let seq0 = bloodspark.var_cat2(mut pool, mut tape, cls_b, tok, 1)?
+    let seq = bloodspark.var_add(mut pool, mut tape, seq0, v_pos)?
+    let h0 = bloodspark.transformer_block_forward(mut pool, mut tape, v_b0, seq)?
+    let h1 = bloodspark.transformer_block_forward(mut pool, mut tape, v_b1, h0)?
+    let hn = bloodspark.layernorm_forward(mut pool, mut tape, v_fn, h1)?
+    let cls_slice = bloodspark.var_slice(mut tape, hn, 1, 0, 1, 1)?
+    let cls_out = bloodspark.var_squeeze(mut tape, cls_slice, 1)?
+    bloodspark.linear_forward(mut pool, mut tape, v_head, cls_out)?
+}
+
+pub fn vit_eval(
+    mut pool: bloodspark.storage.StoragePool,
+    m: VitModel,
+    patches_t: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+} {
+    let b = patches_t.layout.shape[0]
+    let d = m.cls_token.layout.shape[2]
+
+    let tok = bloodspark.linear_eval(mut pool, m.patch_proj, patches_t)?
+    let cls_b = bloodspark.broadcast_to(m.cls_token, [b, 1, d])?
+    let seq0 = bloodspark.cat2(mut pool, cls_b, tok, 1)?
+    let seq = bloodspark.add(mut pool, seq0, m.pos_embed)?
+    let h0 = bloodspark.transformer_block_eval(mut pool, m.block0, seq)?
+    let h1 = bloodspark.transformer_block_eval(mut pool, m.block1, h0)?
+    let hn = bloodspark.layernorm_eval(mut pool, m.final_norm, h1)?
+    let cls_slice = bloodspark.slice(hn, 1, 0, 1, 1)?
+    let cls_out = bloodspark.squeeze(cls_slice, 1)?
+    bloodspark.linear_eval(mut pool, m.head, cls_out)?
+}
+
+priv fn vit_warmup_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    opt: bloodspark.optim.AdamW,
+    m: VitModel,
+    patches_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    max_grad_norm: f64,
+    mark: bloodspark.storage.StorageMark,
+) fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.optim.InvalidMaxNorm,
+} {
+    bloodspark.tape_reset(mut tape)
+    let logits = vit_forward(mut pool, mut tape, m, patches_t)?
+    let loss = bloodspark.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let _ = bloodspark.adamw_clip_grad_norm(mut pool, tape, grads, opt, max_grad_norm)?
+    bloodspark.pool_reset(mut pool, mark)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn vit_train_step(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    mut opt: bloodspark.optim.AdamW,
+    m: VitModel,
+    patches_t: bloodspark.tensor.Tensor,
+    targets: [u64],
+    max_grad_norm: f64,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.IndexOutOfBounds,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.losses.InvalidLogitsRank,
+    bloodspark.losses.TargetLengthMismatch,
+    bloodspark.losses.TargetIndexOutOfBounds,
+    bloodspark.optim.InvalidMaxNorm,
+    bloodspark.optim.ParamGradMismatch,
+} {
+    bloodspark.tape_reset(mut tape)
+    let logits = vit_forward(mut pool, mut tape, m, patches_t)?
+    let loss = bloodspark.cross_entropy_indices(mut pool, mut tape, logits, targets)?
+    bloodspark.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let loss_val = bloodspark.get_f32(pool, loss.tensor, [])?
+    let _ = bloodspark.adamw_clip_grad_norm(mut pool, tape, grads, opt, max_grad_norm)?
+    let _ = bloodspark.adamw_step_tape(mut pool, mut opt, tape, grads)?
+    bloodspark.pool_reset(mut pool, mark)
+    loss_val
+}
+
+pub fn eval_vit_accuracy(
+    mut pool: bloodspark.storage.StoragePool,
+    m: VitModel,
+    imgs: [f32],
+    labels: [u64],
+    batch_size: u64,
+) -> bloodspark_examples.mnist.EvalSummary fails {
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.SliceOutOfBounds,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.ShapeMismatch,
+    bloodspark.layout.InvalidPermute,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.ops.reduce.EmptyReduction,
+    bloodspark.tensor.DataLengthMismatch,
+} {
+    let n = labels.len()
+    let batch_mark = bloodspark.pool_mark(pool)
+
+    let correct: u64 = 0
+    let first_logit_bits: u32 = 0
+    let first_preds = Vec.with_capacity<u64>(8)
+    let offset: u64 = 0
+    while offset < n {
+        let rem = n - offset
+        let bs = if rem < batch_size { rem } else { batch_size }
+        let px = patchify_mnist_batch(mut pool, imgs, offset, bs)?
+
+        let logits = vit_eval(mut pool, m, px)?
+        let preds = bloodspark.argmax_axis(pool, logits, 1)?
+
+        if offset == 0 {
+            let logits_s = bloodspark.data_f32(pool, logits)?
+            first_logit_bits = std.f32.to_bits(logits_s[0])
+        }
+
+        let r: u64 = 0
+        while r < bs {
+            let p = preds[r]
+            if offset + r < 8 {
+                first_preds.push(p)
+            }
+            if p == labels[offset + r] {
+                correct += 1
+            }
+            r += 1
+        }
+        bloodspark.pool_reset(mut pool, batch_mark)
+        offset += bs
+    }
+
+    let acc_pct = 100.0 * correct.to_f64() / n.to_f64()
+    bloodspark_examples.mnist.EvalSummary {
+        correct: correct,
+        total: n,
+        accuracy_pct: acc_pct,
+        first_logit_bits: first_logit_bits,
+        first_preds: first_preds,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint serialization helpers (BSPK v1, SHA-256 verified)
+// ---------------------------------------------------------------------------
+
+pub fn vit_add_to_checkpoint(
+    mut ckpt: bloodspark.io.Checkpoint,
+    m: VitModel,
+) {
+    bloodspark.checkpoint_add_linear(mut ckpt, "patch_proj", m.patch_proj)
+    bloodspark.checkpoint_add_tensor(mut ckpt, "cls_token", m.cls_token)
+    bloodspark.checkpoint_add_tensor(mut ckpt, "pos_embed", m.pos_embed)
+    bloodspark.checkpoint_add_transformer_block(mut ckpt, "block0", m.block0)
+    bloodspark.checkpoint_add_transformer_block(mut ckpt, "block1", m.block1)
+    bloodspark.checkpoint_add_layernorm(mut ckpt, "final_norm", m.final_norm)
+    bloodspark.checkpoint_add_linear(mut ckpt, "head", m.head)
+}
+
+pub fn vit_from_checkpoint(
+    ckpt: bloodspark.io.Checkpoint,
+    eps: f64,
+) -> VitModel fails {
+    bloodspark.io.MissingTensor,
+    bloodspark.io.MissingMeta,
+    bloodspark.io.InvalidLinearCheckpoint,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.nn.InvalidTransformerParts,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let patch_proj = bloodspark.checkpoint_get_linear(ckpt, "patch_proj")?
+    let cls_token = bloodspark.checkpoint_get_tensor(ckpt, "cls_token")?
+    let pos_embed = bloodspark.checkpoint_get_tensor(ckpt, "pos_embed")?
+    let block0 = bloodspark.checkpoint_get_transformer_block(ckpt, "block0")?
+    let block1 = bloodspark.checkpoint_get_transformer_block(ckpt, "block1")?
+    let final_norm = bloodspark.checkpoint_get_layernorm(ckpt, "final_norm", eps)?
+    let head = bloodspark.checkpoint_get_linear(ckpt, "head")?
+
+    VitModel {
+        patch_proj: patch_proj,
+        cls_token: cls_token,
+        pos_embed: pos_embed,
+        block0: block0,
+        block1: block1,
+        final_norm: final_norm,
+        head: head,
+        eps: eps,
+    }
+}
+
+pub fn vit_save_checkpoint(
+    pool: bloodspark.storage.StoragePool,
+    path: str,
+    m: VitModel,
+    epochs: u64,
+) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    bloodspark.io.DuplicateMetaKey,
+    bloodspark.io.DuplicateTensorName,
+    bloodspark.io.PayloadOverflow,
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let ckpt = bloodspark.checkpoint_new()
+    vit_add_to_checkpoint(mut ckpt, m)
+    bloodspark.checkpoint_add_meta_u64(mut ckpt, "epochs", epochs)
+    bloodspark.save_checkpoint(pool, path, ckpt)?
+}
+
+pub fn vit_load_checkpoint(
+    mut pool: bloodspark.storage.StoragePool,
+    path: str,
+    eps: f64,
+) -> (VitModel, u64) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    bloodspark.io.InvalidMagic,
+    bloodspark.io.UnsupportedVersion,
+    bloodspark.io.TruncatedCheckpoint,
+    bloodspark.io.ChecksumMismatch,
+    bloodspark.io.InvalidDtypeTag,
+    bloodspark.io.InvalidNameUtf8,
+    bloodspark.io.DuplicateMetaKey,
+    bloodspark.io.DuplicateTensorName,
+    bloodspark.io.TrailingBytes,
+    bloodspark.io.PayloadOverflow,
+    bloodspark.io.MissingTensor,
+    bloodspark.io.MissingMeta,
+    bloodspark.io.InvalidLinearCheckpoint,
+    bloodspark.layout.RankOverflow,
+    bloodspark.nn.InvalidHeadDim,
+    bloodspark.nn.InvalidProjectionShape,
+    bloodspark.nn.InvalidNormDim,
+    bloodspark.nn.InvalidNormEps,
+    bloodspark.nn.InvalidNormShape,
+    bloodspark.nn.InvalidTransformerParts,
+    bloodspark.storage.DtypeMismatch,
+} {
+    let ckpt = bloodspark.load_checkpoint(mut pool, path)?
+    let model = vit_from_checkpoint(ckpt, eps)?
+    let epochs = bloodspark.checkpoint_get_meta_u64(ckpt, "epochs")?
+    (model, epochs)
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint: blood run bloodspark_examples.vit_mnist.main --release
+//   args: [data_dir] [epochs] [batch_size] [lr]
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let data_dir = if args.len() > 0 { args[0] } else { "data/mnist" }
+    let epochs: u64 = if args.len() > 1 {
+        try {
+            std.num.parse_u64(args[1])?
+        } catch {
+            std.Malformed => 6,
+            std.Overflow => 6,
+        }
+    } else {
+        6
+    }
+    let batch_size: u64 = if args.len() > 2 {
+        try {
+            std.num.parse_u64(args[2])?
+        } catch {
+            std.Malformed => 64,
+            std.Overflow => 64,
+        }
+    } else {
+        64
+    }
+    let lr: f64 = if args.len() > 3 {
+        try {
+            std.num.parse_f64(args[3])?
+        } catch {
+            std.Malformed => 2e-3,
+        }
+    } else {
+        2e-3
+    }
+
+    let ok = try {
+        std.sys.Stdio.write_out("=== BloodSpark Pure-Blood Vision Transformer (MNIST) ===\n")?
+        std.sys.Stdio.write_out("Loading IDX files from '${data_dir}' ...\n")?
+
+        let t_load = std.perf.now_ns()
+        let ds = bloodspark_examples.mnist.load_mnist_dataset(data_dir)?
+        let load_ms = (std.perf.now_ns() - t_load).to_f64() / 1e6
+        std.sys.Stdio.write_out(
+            "Loaded ${ds.train_x.count} train / ${ds.test_x.count} test images in ${load_ms} ms\n\n"
+        )?
+
+        let vit_cfg = vit_mnist_default_config()
+        let weight_decay: f64 = 1e-2
+        let max_grad_norm: f64 = 1.0
+
+        let pool = bloodspark.pool_new()
+        let tape = bloodspark.tape_new()
+        let grads = bloodspark.grad_store_new()
+
+        let model = provide { bloodspark.rng.SeededRandom(42) } {
+            vit_init_f32(mut pool, vit_cfg)?
+        }
+
+        let opt_cfg = bloodspark.adamw_default(lr)
+        opt_cfg.weight_decay = weight_decay
+        let opt = bloodspark.adamw_new(opt_cfg)
+        vit_add_to_adamw(mut pool, mut opt, model)?
+
+        let px_full = bloodspark.zeros_f32(mut pool, [batch_size, 16, 49])?
+        let px_base = pool.entries[px_full.id.index].base
+        let batch_targets = Vec.with_capacity<u64>(batch_size)
+        let bi: u64 = 0
+        while bi < batch_size {
+            batch_targets.push(0)
+            bi += 1
+        }
+        let step_mark = bloodspark.pool_mark(pool)
+        vit_warmup_step(
+            mut pool,
+            mut tape,
+            mut grads,
+            opt,
+            model,
+            px_full,
+            batch_targets[0..batch_size],
+            max_grad_norm,
+            step_mark,
+        )?
+        let warmed_f32 = pool.f32_slab.len()
+        let warmed_mb = (warmed_f32 * 4).to_f64() / 1048576.0
+        std.sys.Stdio.write_out("Warmed arena: ${warmed_f32} f32 floats (${warmed_mb} MB)\n")?
+
+        let n_train = ds.train_x.count
+        let perm = Vec.with_capacity<u64>(n_train)
+        let pi: u64 = 0
+        while pi < n_train {
+            perm.push(pi)
+            pi += 1
+        }
+
+        std.sys.Stdio.write_out(
+            "Training ViT (16x49 patches, D=${vit_cfg.embed_dim}, H=${vit_cfg.num_heads}, MLP=${vit_cfg.mlp_hidden_dim}, 2 blocks, AdamW lr=${lr}, wd=${weight_decay}, bs=${batch_size}, epochs=${epochs}, 0 heap allocs/step):\n"
+        )?
+
+        let rng_state: u64 = 42
+        let total_t0 = std.perf.now_ns()
+        let last_eval = bloodspark_examples.mnist.EvalSummary {
+            correct: 0,
+            total: 0,
+            accuracy_pct: 0.0,
+            first_logit_bits: 0,
+            first_preds: Vec.with_capacity<u64>(0),
+        }
+
+        let ep: u64 = 0
+        while ep < epochs {
+            let ep_t0 = std.perf.now_ns()
+            shuffle_indices(mut perm, mut rng_state)
+
+            let loss_sum: f64 = 0.0
+            let steps: u64 = 0
+            let i: u64 = 0
+            while i < n_train {
+                let rem = n_train - i
+                let bs = if rem < batch_size { rem } else { batch_size }
+                patchify_indexed_into_slab(
+                    mut pool,
+                    ds.train_x.pixels.view_of(),
+                    ds.train_y.view_of(),
+                    perm.view_of(),
+                    i,
+                    bs,
+                    px_base,
+                    mut batch_targets,
+                )
+                let px = bloodspark.slice(px_full, 0, 0, bs, 1)?
+                let loss = vit_train_step(
+                    mut pool,
+                    mut tape,
+                    mut grads,
+                    mut opt,
+                    model,
+                    px,
+                    batch_targets[0..bs],
+                    max_grad_norm,
+                    step_mark,
+                )?
+                loss_sum += loss.to_f64()
+                steps += 1
+                i += bs
+            }
+            let ep_s = (std.perf.now_ns() - ep_t0).to_f64() / 1e9
+            let avg_loss = loss_sum / steps.to_f64()
+
+            last_eval = eval_vit_accuracy(
+                mut pool,
+                model,
+                ds.test_x.pixels.view_of(),
+                ds.test_y.view_of(),
+                128,
+            )?
+            std.sys.Stdio.write_out(
+                "  Epoch ${ep + 1}/${epochs} | train_loss=${avg_loss} | test_acc=${last_eval.accuracy_pct}% (${last_eval.correct}/${last_eval.total}) | ${ep_s} s\n"
+            )?
+            ep += 1
+        }
+        let total_s = (std.perf.now_ns() - total_t0).to_f64() / 1e9
+        std.sys.Stdio.write_out("Total train+eval time: ${total_s} s\n\n")?
+
+        let ckpt_path = "${data_dir}/mnist_vit.bspk"
+        vit_save_checkpoint(pool, ckpt_path, model, epochs)?
+
+        let pool2 = bloodspark.pool_new()
+        let (model_r, loaded_epochs) = vit_load_checkpoint(mut pool2, ckpt_path, vit_cfg.eps)?
+        let reload_eval = eval_vit_accuracy(
+            mut pool2,
+            model_r,
+            ds.test_x.pixels.view_of(),
+            ds.test_y.view_of(),
+            128,
+        )?
+        let exact_match = reload_eval.correct == last_eval.correct
+            && reload_eval.first_logit_bits == last_eval.first_logit_bits
+            && loaded_epochs == epochs
+
+        std.sys.Stdio.write_out("Checkpoint round-trip ('${ckpt_path}', SHA-256 verified):\n")?
+        std.sys.Stdio.write_out(
+            "  Reloaded test_acc=${reload_eval.accuracy_pct}% (${reload_eval.correct}/${reload_eval.total}) | logit0_bits=${reload_eval.first_logit_bits} | exact=${exact_match}\n"
+        )?
+
+        exact_match && reload_eval.accuracy_pct >= 96.0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("ViT MNIST run failed (hint: run `./examples/fetch_mnist.sh data/mnist` first)")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}

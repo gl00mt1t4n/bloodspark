@@ -541,3 +541,26 @@ test "public bloodspark.* TransformerBlock, grad clipping, and transformer check
     let back = bloodspark.checkpoint_get_transformer_block(ckpt, "blk")?
     assert back.embed_dim == 4
 }
+
+test "public bloodspark.* cat2 and var_cat2 root API" {
+    let pool = bloodspark.pool_with_capacity(64, 4096, 4096)
+    let tape = bloodspark.tape_new()
+    let a_t = bloodspark.from_slice_f64(mut pool, [2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let b_t = bloodspark.from_slice_f64(mut pool, [2, 1], [5.0, 6.0])?
+    let c = bloodspark.cat2(mut pool, a_t, b_t, 1)?
+    assert c.layout.shape[0] == 2 && c.layout.shape[1] == 3
+    let dc = bloodspark.data_f64(pool, c)?
+    assert dc[0] == 1.0 && dc[2] == 5.0 && dc[3] == 3.0 && dc[5] == 6.0
+
+    let va = bloodspark.tape_param(mut tape, a_t)
+    let vb = bloodspark.tape_param(mut tape, b_t)
+    let vc = bloodspark.var_cat2(mut pool, mut tape, va, vb, 1)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, vc)?
+    let grads = bloodspark.tape_backward(mut pool, tape, loss)?
+    let ga = bloodspark.contiguous(mut pool, bloodspark.grad_of(grads, va)?)?
+    let gb = bloodspark.contiguous(mut pool, bloodspark.grad_of(grads, vb)?)?
+    let dga = bloodspark.data_f64(pool, ga)?
+    let dgb = bloodspark.data_f64(pool, gb)?
+    assert dga[0] == 1.0 && dga[3] == 1.0
+    assert dgb[0] == 1.0 && dgb[1] == 1.0
+}

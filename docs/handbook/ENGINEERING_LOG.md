@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-31 — N-D `cat2` / `var_cat2` & Pure-Blood ViT on MNIST
+- Added N-D `cat2` / `var_cat2` (`src/ops/shape.blood`): AVX2 SIMD contiguous copy path, strided and stride-0 operands via an odometer, and a zero-copy slice VJP for the backward pass. Live PyTorch parity is `12/12` for `cat`; total `934/934` (`905 PASS / 29 EXP_DIFF / 0 FAIL`). Root exports are at `245` `pub fn`s; `api.golden` is at `659` fns.
+- Added `examples/vit_mnist.blood`: a 2-block Pre-Norm Vision Transformer on MNIST with `7x7` patches giving `16 + [CLS]` tokens, `D=64`, `H=4`, `MLP=128`. It reuses the `mnist.blood` IDX loader and trains with `AdamW` + `clip_grad_norm(1.0)`.
+- Verified ViT run: `97.31%` held-out accuracy (`9731/10000`) in `119.49 s` on 1 CPU thread (native, `--release`), `50.52 MB` 1-step auto-warmed arena, `0` heap allocs/step under `@budget(max_heap_allocs: 0)`. Saved a `284 KB` SHA-256 `BSPK` checkpoint; reload into a fresh `StoragePool` gives `exact=true`.
+
 ### 2026-12-31 — CI/CD Speedup: Fail-Fast Preflight, Caching, Path-Gated Formal Proofs & Parallel Sourcery/CI
 - Added fail-fast `--fast` preflight to `scripts/verify_release.sh` (`5.42s` real locally: API golden, coverage sync, version/toolchain sync, hygiene, `blood check`/`lint`, debug `blood test`) while keeping full release verification unchanged.
 - Updated `.github/workflows/ci.yml` with Blood/pip/npm caching, per-event concurrency groups (canceling stale PR runs without canceling `push`/`schedule`/`workflow_dispatch` on `main`), full-history checkout + path-gated Z3/Quint formal verification, and Python-patch-keyed `~/.cache/pip` caching for live PyTorch parity.
