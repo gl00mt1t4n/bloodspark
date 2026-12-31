@@ -697,10 +697,38 @@ pub fn cpu_gemm_f64(
     k: u64,
     n: u64,
 ) {
+    cpu_gemm_f64_ex(mut slab, a_off, false, b_off, false, c_off, m, k, n)
+}
+
+// Cache-blocked + 4x8 AVX2 FMA f64 GEMM supporting all 4 transpose combinations
+// (`NN`, `NT`, `TN`, `TT`) with zero full-matrix transpose copies and zero heap
+// allocations:
+//   - `a_trans`: `A` is stored `[K, M]` row-major, so `A^T[i, p] == slab[a_off + p*m + i]`
+//     and the 4 rows of a micro-kernel step are 4 contiguous f64.
+//   - `b_trans`: `B` is stored `[N, K]` row-major, so `B^T[p, j+jj] == slab[b_off + (j+jj)*k + p]`;
+//     each 8-column panel is packed exactly once per `(pc, j)` block into the
+//     4 KB L1-resident stack panel `packed_b` (64 kc x 8 columns).
+//   - `!b_trans`: unit-stride `B` rows are loaded straight from `slab`.
+// Arithmetic order per output element is unchanged: every `C` element accumulates
+// over `p` in ascending order across the `pc` blocks.
+priv fn cpu_gemm_f64_ex(
+    mut slab: [f64],
+    a_off: u64,
+    a_trans: bool,
+    b_off: u64,
+    b_trans: bool,
+    c_off: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+) {
     zero_slice_f64(mut slab, c_off, m * n)
     if m == 0 || k == 0 || n == 0 {
         return
     }
+
+    // 64 kc x 8 columns = 512 f64 (4 KB) L1-resident panel for transposed `B`.
+    let packed_b: [f64; 512] = [0.0; 512]
 
     let mc: u64 = 64
     let kc: u64 = 64
@@ -712,178 +740,351 @@ pub fn cpu_gemm_f64(
         let pc: u64 = 0
         while pc < k {
             let p_end = min_u64(pc + kc, k)
-            let ic: u64 = 0
-            while ic < m {
-                let i_end = min_u64(ic + mc, m)
+            let p_len = p_end - pc
 
-                // 4-row micro-kernel body
-                let i = ic
-                while i + 4 <= i_end {
-                    let a0_base = a_off + i * k
-                    let a1_base = a0_base + k
-                    let a2_base = a1_base + k
-                    let a3_base = a2_base + k
-
-                    let c0_base = c_off + i * n
-                    let c1_base = c0_base + n
-                    let c2_base = c1_base + n
-                    let c3_base = c2_base + n
-
-                    let j = jc
-                    // 4x8 AVX2 FMA micro-kernel: 8 YMM accumulators, 2 B loads per k-step
-                    while j + 8 <= j_end {
-                        let c00 = std.simd.f64x4.load_slice(slab, c0_base + j)
-                        let c01 = std.simd.f64x4.load_slice(slab, c0_base + j + 4)
-                        let c10 = std.simd.f64x4.load_slice(slab, c1_base + j)
-                        let c11 = std.simd.f64x4.load_slice(slab, c1_base + j + 4)
-                        let c20 = std.simd.f64x4.load_slice(slab, c2_base + j)
-                        let c21 = std.simd.f64x4.load_slice(slab, c2_base + j + 4)
-                        let c30 = std.simd.f64x4.load_slice(slab, c3_base + j)
-                        let c31 = std.simd.f64x4.load_slice(slab, c3_base + j + 4)
-
-                        let p = pc
-                        while p < p_end {
-                            let b_row = b_off + p * n + j
-                            let b0 = std.simd.f64x4.load_slice(slab, b_row)
-                            let b1 = std.simd.f64x4.load_slice(slab, b_row + 4)
-
-                            let a0 = std.simd.f64x4.splat(slab[a0_base + p])
-                            c00 = std.simd.f64x4.fma(a0, b0, c00)
-                            c01 = std.simd.f64x4.fma(a0, b1, c01)
-
-                            let a1 = std.simd.f64x4.splat(slab[a1_base + p])
-                            c10 = std.simd.f64x4.fma(a1, b0, c10)
-                            c11 = std.simd.f64x4.fma(a1, b1, c11)
-
-                            let a2 = std.simd.f64x4.splat(slab[a2_base + p])
-                            c20 = std.simd.f64x4.fma(a2, b0, c20)
-                            c21 = std.simd.f64x4.fma(a2, b1, c21)
-
-                            let a3 = std.simd.f64x4.splat(slab[a3_base + p])
-                            c30 = std.simd.f64x4.fma(a3, b0, c30)
-                            c31 = std.simd.f64x4.fma(a3, b1, c31)
-
+            let j = jc
+            // --- 4x8 AVX2 FMA panels (8 YMM accumulators, 2 B loads per k-step) ---
+            while j + 8 <= j_end {
+                if b_trans {
+                    // B stored [N, K] row-major: B^T[p, j+jj] == B[j+jj, p]
+                    let jj: u64 = 0
+                    while jj < 8 {
+                        let b_row = b_off + (j + jj) * k + pc
+                        let p: u64 = 0
+                        while p < p_len {
+                            packed_b[p * 8 + jj] = slab[b_row + p]
                             p += 1
                         }
-
-                        std.simd.f64x4.store_slice(c00, mut slab, c0_base + j)
-                        std.simd.f64x4.store_slice(c01, mut slab, c0_base + j + 4)
-                        std.simd.f64x4.store_slice(c10, mut slab, c1_base + j)
-                        std.simd.f64x4.store_slice(c11, mut slab, c1_base + j + 4)
-                        std.simd.f64x4.store_slice(c20, mut slab, c2_base + j)
-                        std.simd.f64x4.store_slice(c21, mut slab, c2_base + j + 4)
-                        std.simd.f64x4.store_slice(c30, mut slab, c3_base + j)
-                        std.simd.f64x4.store_slice(c31, mut slab, c3_base + j + 4)
-
-                        j += 8
+                        jj += 1
                     }
-
-                    // 4x4 SIMD tail
-                    while j + 4 <= j_end {
-                        let c00 = std.simd.f64x4.load_slice(slab, c0_base + j)
-                        let c10 = std.simd.f64x4.load_slice(slab, c1_base + j)
-                        let c20 = std.simd.f64x4.load_slice(slab, c2_base + j)
-                        let c30 = std.simd.f64x4.load_slice(slab, c3_base + j)
-
-                        let p = pc
-                        while p < p_end {
-                            let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
-                            c00 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a0_base + p]), b0, c00)
-                            c10 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a1_base + p]), b0, c10)
-                            c20 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a2_base + p]), b0, c20)
-                            c30 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a3_base + p]), b0, c30)
-                            p += 1
-                        }
-
-                        std.simd.f64x4.store_slice(c00, mut slab, c0_base + j)
-                        std.simd.f64x4.store_slice(c10, mut slab, c1_base + j)
-                        std.simd.f64x4.store_slice(c20, mut slab, c2_base + j)
-                        std.simd.f64x4.store_slice(c30, mut slab, c3_base + j)
-
-                        j += 4
-                    }
-
-                    // 4x scalar ikj tail for remaining columns (< 4)
-                    if j < j_end {
-                        let p = pc
-                        while p < p_end {
-                            let a0s = slab[a0_base + p]
-                            let a1s = slab[a1_base + p]
-                            let a2s = slab[a2_base + p]
-                            let a3s = slab[a3_base + p]
-                            let b_row = b_off + p * n
-                            let jj = j
-                            while jj < j_end {
-                                let bv = slab[b_row + jj]
-                                slab[c0_base + jj] = slab[c0_base + jj] + a0s * bv
-                                slab[c1_base + jj] = slab[c1_base + jj] + a1s * bv
-                                slab[c2_base + jj] = slab[c2_base + jj] + a2s * bv
-                                slab[c3_base + jj] = slab[c3_base + jj] + a3s * bv
-                                jj += 1
-                            }
-                            p += 1
-                        }
-                    }
-
-                    i += 4
                 }
 
-                // Remainder rows (m % 4)
-                while i < i_end {
-                    let a0_base = a_off + i * k
-                    let c0_base = c_off + i * n
+                let ic: u64 = 0
+                while ic < m {
+                    let i_end = min_u64(ic + mc, m)
 
-                    let j = jc
-                    while j + 8 <= j_end {
-                        let c00 = std.simd.f64x4.load_slice(slab, c0_base + j)
-                        let c01 = std.simd.f64x4.load_slice(slab, c0_base + j + 4)
-                        let p = pc
-                        while p < p_end {
-                            let b_row = b_off + p * n + j
-                            let b0 = std.simd.f64x4.load_slice(slab, b_row)
-                            let b1 = std.simd.f64x4.load_slice(slab, b_row + 4)
-                            let a0 = std.simd.f64x4.splat(slab[a0_base + p])
-                            c00 = std.simd.f64x4.fma(a0, b0, c00)
-                            c01 = std.simd.f64x4.fma(a0, b1, c01)
-                            p += 1
-                        }
-                        std.simd.f64x4.store_slice(c00, mut slab, c0_base + j)
-                        std.simd.f64x4.store_slice(c01, mut slab, c0_base + j + 4)
-                        j += 8
-                    }
+                    // 4-row micro-kernel body
+                    let i = ic
+                    while i + 4 <= i_end {
+                        let c0_base = c_off + i * n + j
+                        let c1_base = c0_base + n
+                        let c2_base = c1_base + n
+                        let c3_base = c2_base + n
 
-                    while j + 4 <= j_end {
-                        let c00 = std.simd.f64x4.load_slice(slab, c0_base + j)
-                        let p = pc
-                        while p < p_end {
-                            let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
-                            let a0 = std.simd.f64x4.splat(slab[a0_base + p])
-                            c00 = std.simd.f64x4.fma(a0, b0, c00)
-                            p += 1
-                        }
-                        std.simd.f64x4.store_slice(c00, mut slab, c0_base + j)
-                        j += 4
-                    }
+                        let c00 = std.simd.f64x4.load_slice(slab, c0_base)
+                        let c01 = std.simd.f64x4.load_slice(slab, c0_base + 4)
+                        let c10 = std.simd.f64x4.load_slice(slab, c1_base)
+                        let c11 = std.simd.f64x4.load_slice(slab, c1_base + 4)
+                        let c20 = std.simd.f64x4.load_slice(slab, c2_base)
+                        let c21 = std.simd.f64x4.load_slice(slab, c2_base + 4)
+                        let c30 = std.simd.f64x4.load_slice(slab, c3_base)
+                        let c31 = std.simd.f64x4.load_slice(slab, c3_base + 4)
 
-                    if j < j_end {
-                        let p = pc
-                        while p < p_end {
-                            let a0s = slab[a0_base + p]
-                            let b_row = b_off + p * n
-                            let jj = j
-                            while jj < j_end {
-                                slab[c0_base + jj] = slab[c0_base + jj] + a0s * slab[b_row + jj]
-                                jj += 1
+                        if !a_trans && !b_trans {
+                            let a0_base = a_off + i * k
+                            let a1_base = a0_base + k
+                            let a2_base = a1_base + k
+                            let a3_base = a2_base + k
+                            let p = pc
+                            while p < p_end {
+                                let b_row = b_off + p * n + j
+                                let b0 = std.simd.f64x4.load_slice(slab, b_row)
+                                let b1 = std.simd.f64x4.load_slice(slab, b_row + 4)
+
+                                let a0 = std.simd.f64x4.splat(slab[a0_base + p])
+                                c00 = std.simd.f64x4.fma(a0, b0, c00)
+                                c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                                let a1 = std.simd.f64x4.splat(slab[a1_base + p])
+                                c10 = std.simd.f64x4.fma(a1, b0, c10)
+                                c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                                let a2 = std.simd.f64x4.splat(slab[a2_base + p])
+                                c20 = std.simd.f64x4.fma(a2, b0, c20)
+                                c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                                let a3 = std.simd.f64x4.splat(slab[a3_base + p])
+                                c30 = std.simd.f64x4.fma(a3, b0, c30)
+                                c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                                p += 1
                             }
-                            p += 1
+                        } else if a_trans && !b_trans {
+                            // A stored [K, M] row-major: A^T[i+0..3, pc+p] are 4 contiguous f64
+                            let a_col = a_off + pc * m + i
+                            let p = pc
+                            while p < p_end {
+                                let b_row = b_off + p * n + j
+                                let b0 = std.simd.f64x4.load_slice(slab, b_row)
+                                let b1 = std.simd.f64x4.load_slice(slab, b_row + 4)
+
+                                let a0 = std.simd.f64x4.splat(slab[a_col])
+                                c00 = std.simd.f64x4.fma(a0, b0, c00)
+                                c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                                let a1 = std.simd.f64x4.splat(slab[a_col + 1])
+                                c10 = std.simd.f64x4.fma(a1, b0, c10)
+                                c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                                let a2 = std.simd.f64x4.splat(slab[a_col + 2])
+                                c20 = std.simd.f64x4.fma(a2, b0, c20)
+                                c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                                let a3 = std.simd.f64x4.splat(slab[a_col + 3])
+                                c30 = std.simd.f64x4.fma(a3, b0, c30)
+                                c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                                a_col += m
+                                p += 1
+                            }
+                        } else if !a_trans && b_trans {
+                            let a0_base = a_off + i * k
+                            let a1_base = a0_base + k
+                            let a2_base = a1_base + k
+                            let a3_base = a2_base + k
+                            let p = pc
+                            while p < p_end {
+                                let bp = (p - pc) * 8
+                                let b0 = std.simd.f64x4.load_slice(packed_b, bp)
+                                let b1 = std.simd.f64x4.load_slice(packed_b, bp + 4)
+
+                                let a0 = std.simd.f64x4.splat(slab[a0_base + p])
+                                c00 = std.simd.f64x4.fma(a0, b0, c00)
+                                c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                                let a1 = std.simd.f64x4.splat(slab[a1_base + p])
+                                c10 = std.simd.f64x4.fma(a1, b0, c10)
+                                c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                                let a2 = std.simd.f64x4.splat(slab[a2_base + p])
+                                c20 = std.simd.f64x4.fma(a2, b0, c20)
+                                c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                                let a3 = std.simd.f64x4.splat(slab[a3_base + p])
+                                c30 = std.simd.f64x4.fma(a3, b0, c30)
+                                c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                                p += 1
+                            }
+                        } else {
+                            let a_col = a_off + pc * m + i
+                            let p = pc
+                            while p < p_end {
+                                let bp = (p - pc) * 8
+                                let b0 = std.simd.f64x4.load_slice(packed_b, bp)
+                                let b1 = std.simd.f64x4.load_slice(packed_b, bp + 4)
+
+                                let a0 = std.simd.f64x4.splat(slab[a_col])
+                                c00 = std.simd.f64x4.fma(a0, b0, c00)
+                                c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                                let a1 = std.simd.f64x4.splat(slab[a_col + 1])
+                                c10 = std.simd.f64x4.fma(a1, b0, c10)
+                                c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                                let a2 = std.simd.f64x4.splat(slab[a_col + 2])
+                                c20 = std.simd.f64x4.fma(a2, b0, c20)
+                                c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                                let a3 = std.simd.f64x4.splat(slab[a_col + 3])
+                                c30 = std.simd.f64x4.fma(a3, b0, c30)
+                                c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                                a_col += m
+                                p += 1
+                            }
                         }
+
+                        std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+                        std.simd.f64x4.store_slice(c01, mut slab, c0_base + 4)
+                        std.simd.f64x4.store_slice(c10, mut slab, c1_base)
+                        std.simd.f64x4.store_slice(c11, mut slab, c1_base + 4)
+                        std.simd.f64x4.store_slice(c20, mut slab, c2_base)
+                        std.simd.f64x4.store_slice(c21, mut slab, c2_base + 4)
+                        std.simd.f64x4.store_slice(c30, mut slab, c3_base)
+                        std.simd.f64x4.store_slice(c31, mut slab, c3_base + 4)
+
+                        i += 4
                     }
 
-                    i += 1
+                    // Remainder rows (m % 4) against the same 8-column panel
+                    while i < i_end {
+                        let c0_base = c_off + i * n + j
+                        let c00 = std.simd.f64x4.load_slice(slab, c0_base)
+                        let c01 = std.simd.f64x4.load_slice(slab, c0_base + 4)
+
+                        if !a_trans && !b_trans {
+                            let a0_base = a_off + i * k
+                            let p = pc
+                            while p < p_end {
+                                let b_row = b_off + p * n + j
+                                let a0 = std.simd.f64x4.splat(slab[a0_base + p])
+                                c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(slab, b_row), c00)
+                                c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(slab, b_row + 4), c01)
+                                p += 1
+                            }
+                        } else if a_trans && !b_trans {
+                            let a_col = a_off + pc * m + i
+                            let p = pc
+                            while p < p_end {
+                                let b_row = b_off + p * n + j
+                                let a0 = std.simd.f64x4.splat(slab[a_col])
+                                c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(slab, b_row), c00)
+                                c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(slab, b_row + 4), c01)
+                                a_col += m
+                                p += 1
+                            }
+                        } else if !a_trans && b_trans {
+                            let a0_base = a_off + i * k
+                            let p = pc
+                            while p < p_end {
+                                let bp = (p - pc) * 8
+                                let a0 = std.simd.f64x4.splat(slab[a0_base + p])
+                                c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp), c00)
+                                c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp + 4), c01)
+                                p += 1
+                            }
+                        } else {
+                            let a_col = a_off + pc * m + i
+                            let p = pc
+                            while p < p_end {
+                                let bp = (p - pc) * 8
+                                let a0 = std.simd.f64x4.splat(slab[a_col])
+                                c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp), c00)
+                                c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp + 4), c01)
+                                a_col += m
+                                p += 1
+                            }
+                        }
+
+                        std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+                        std.simd.f64x4.store_slice(c01, mut slab, c0_base + 4)
+                        i += 1
+                    }
+
+                    ic += mc
                 }
 
-                ic += mc
+                j += 8
             }
+
+            // --- 4x4 SIMD tail (unit-stride `B` rows only; transposed `B` reads
+            //     its columns strided, so it falls through to the scalar tail) ---
+            if !b_trans {
+                while j + 4 <= j_end {
+                    let ic: u64 = 0
+                    while ic < m {
+                        let i_end = min_u64(ic + mc, m)
+
+                        let i = ic
+                        while i + 4 <= i_end {
+                            let a0_base = a_off + i * k
+                            let a1_base = a0_base + k
+                            let a2_base = a1_base + k
+                            let a3_base = a2_base + k
+
+                            let c0_base = c_off + i * n + j
+                            let c1_base = c0_base + n
+                            let c2_base = c1_base + n
+                            let c3_base = c2_base + n
+
+                            let c00 = std.simd.f64x4.load_slice(slab, c0_base)
+                            let c10 = std.simd.f64x4.load_slice(slab, c1_base)
+                            let c20 = std.simd.f64x4.load_slice(slab, c2_base)
+                            let c30 = std.simd.f64x4.load_slice(slab, c3_base)
+
+                            if !a_trans {
+                                let p = pc
+                                while p < p_end {
+                                    let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
+                                    c00 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a0_base + p]), b0, c00)
+                                    c10 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a1_base + p]), b0, c10)
+                                    c20 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a2_base + p]), b0, c20)
+                                    c30 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a3_base + p]), b0, c30)
+                                    p += 1
+                                }
+                            } else {
+                                let a_col = a_off + pc * m + i
+                                let p = pc
+                                while p < p_end {
+                                    let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
+                                    c00 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a_col]), b0, c00)
+                                    c10 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a_col + 1]), b0, c10)
+                                    c20 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a_col + 2]), b0, c20)
+                                    c30 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a_col + 3]), b0, c30)
+                                    a_col += m
+                                    p += 1
+                                }
+                            }
+
+                            std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+                            std.simd.f64x4.store_slice(c10, mut slab, c1_base)
+                            std.simd.f64x4.store_slice(c20, mut slab, c2_base)
+                            std.simd.f64x4.store_slice(c30, mut slab, c3_base)
+
+                            i += 4
+                        }
+
+                        // Remainder rows (m % 4)
+                        while i < i_end {
+                            let c0_base = c_off + i * n + j
+                            let c00 = std.simd.f64x4.load_slice(slab, c0_base)
+
+                            if !a_trans {
+                                let a0_base = a_off + i * k
+                                let p = pc
+                                while p < p_end {
+                                    let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
+                                    c00 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a0_base + p]), b0, c00)
+                                    p += 1
+                                }
+                            } else {
+                                let a_col = a_off + pc * m + i
+                                let p = pc
+                                while p < p_end {
+                                    let b0 = std.simd.f64x4.load_slice(slab, b_off + p * n + j)
+                                    c00 = std.simd.f64x4.fma(std.simd.f64x4.splat(slab[a_col]), b0, c00)
+                                    a_col += m
+                                    p += 1
+                                }
+                            }
+
+                            std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+                            i += 1
+                        }
+
+                        ic += mc
+                    }
+
+                    j += 4
+                }
+            }
+
+            // --- scalar ikj tail: remaining columns, direct strided reads ---
+            if j < j_end {
+                let ic: u64 = 0
+                while ic < m {
+                    let i_end = min_u64(ic + mc, m)
+                    let i = ic
+                    while i < i_end {
+                        let c_row = c_off + i * n
+                        let p = pc
+                        while p < p_end {
+                            let av = if a_trans { slab[a_off + p * m + i] } else { slab[a_off + i * k + p] }
+                            let jj = j
+                            while jj < j_end {
+                                let bv = if b_trans { slab[b_off + jj * k + p] } else { slab[b_off + p * n + jj] }
+                                slab[c_row + jj] = slab[c_row + jj] + av * bv
+                                jj += 1
+                            }
+                            p += 1
+                        }
+                        i += 1
+                    }
+                    ic += mc
+                }
+            }
+
             pc += kc
         }
         jc += nc
@@ -1283,7 +1484,9 @@ priv fn matmul_nd_ge2(
                 return bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F32, layout: out_layout }
             }
             .F64 => {
-                let b_use = if is_inner_2d_contig(b.layout) {
+                let b_is_contig = is_inner_2d_contig(b.layout)
+                let b_is_t = !b_is_contig && is_inner_2d_transposed(b.layout)
+                let b_use = if b_is_contig || b_is_t {
                     b
                 } else {
                     bloodspark.tensor.tensor_contiguous(mut pool, b)?
@@ -1294,7 +1497,17 @@ priv fn matmul_nd_ge2(
                 let b_base = b_span.base + b_use.layout.offset
                 let dst_span = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
                 if out_layout.numel > 0 {
-                    cpu_gemm_f64(mut pool.f64_slab, a_base, b_base, dst_span.base, m_total, k_a, n)
+                    cpu_gemm_f64_ex(
+                        mut pool.f64_slab,
+                        a_base,
+                        false,
+                        b_base,
+                        b_is_t,
+                        dst_span.base,
+                        m_total,
+                        k_a,
+                        n,
+                    )
                 }
                 return bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F64, layout: out_layout }
             }
@@ -1393,30 +1606,49 @@ priv fn matmul_nd_ge2(
             bloodspark.tensor.Tensor { id: dst_span.id, dtype: .F32, layout: out_layout }
         }
         .F64 => {
-            let ac = if is_inner_2d_contig(a.layout) {
+            // Zero-copy 2D and batched N-D `NN`/`NT`/`TN`/`TT` fast-path for f64
+            // (mirrors the f32 path): `f64` autograd MatMul backward (`dout @ B^T`,
+            // `A^T @ dout`) no longer materializes a contiguous transpose per step.
+            let a_is_contig = is_inner_2d_contig(a.layout)
+            let a_is_t = !a_is_contig && is_inner_2d_transposed(a.layout)
+            let a_use = if a_is_contig || a_is_t {
                 a
             } else {
                 bloodspark.tensor.tensor_contiguous(mut pool, a)?
             }
-            let bc = if is_inner_2d_contig(b.layout) {
+
+            let b_is_contig = is_inner_2d_contig(b.layout)
+            let b_is_t = !b_is_contig && is_inner_2d_transposed(b.layout)
+            let b_use = if b_is_contig || b_is_t {
                 b
             } else {
                 bloodspark.tensor.tensor_contiguous(mut pool, b)?
             }
-            let a_span = bloodspark.storage.pool_resolve_f64(pool, ac.id)?
-            let b_span = bloodspark.storage.pool_resolve_f64(pool, bc.id)?
-            let a_base = a_span.base + ac.layout.offset
-            let b_base = b_span.base + bc.layout.offset
+
+            let a_span = bloodspark.storage.pool_resolve_f64(pool, a_use.id)?
+            let b_span = bloodspark.storage.pool_resolve_f64(pool, b_use.id)?
+            let a_base = a_span.base + a_use.layout.offset
+            let b_base = b_span.base + b_use.layout.offset
             let dst_span = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
             let c_base = dst_span.base
 
             if out_layout.numel > 0 {
                 if out_batch_rank == 0 {
-                    cpu_gemm_f64(mut pool.f64_slab, a_base, b_base, c_base, m, k_a, n)
+                    cpu_gemm_f64_ex(
+                        mut pool.f64_slab,
+                        a_base,
+                        a_is_t,
+                        b_base,
+                        b_is_t,
+                        c_base,
+                        m,
+                        k_a,
+                        n,
+                    )
                 } else {
                     let num_batches = compute_batch_count(out_batch_rank, out_shape)
-                    let a_bstrides = fill_batch_strides(ac.layout, out_batch_rank)
-                    let b_bstrides = fill_batch_strides(bc.layout, out_batch_rank)
+                    let a_bstrides = fill_batch_strides(a_use.layout, out_batch_rank)
+                    let b_bstrides = fill_batch_strides(b_use.layout, out_batch_rank)
                     let c_mat_stride = m * n
                     let coords: [u64; 8] = [0; 8]
                     let batch: u64 = 0
@@ -1430,7 +1662,17 @@ priv fn matmul_nd_ge2(
                             d += 1
                         }
                         let c_off = c_base + batch * c_mat_stride
-                        cpu_gemm_f64(mut pool.f64_slab, a_off, b_off, c_off, m, k_a, n)
+                        cpu_gemm_f64_ex(
+                            mut pool.f64_slab,
+                            a_off,
+                            a_is_t,
+                            b_off,
+                            b_is_t,
+                            c_off,
+                            m,
+                            k_a,
+                            n,
+                        )
 
                         let od: u64 = out_batch_rank
                         while od > 0 {

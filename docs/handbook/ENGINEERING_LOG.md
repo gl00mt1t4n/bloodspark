@@ -6,6 +6,13 @@
 
 ## Log
 
+### 2026-12-31 — Zero-Copy NT/TN f64 GEMM Fast Path
+- `cpu_gemm_f64` (`src/ops/matmul.blood`) now delegates to `cpu_gemm_f64_ex(a_trans, b_trans)`. Transposed-contiguous `A` (stored `[K, M]`) is read directly by the 4x8 AVX2 micro-kernel. Transposed-contiguous `B` (stored `[N, K]`) is packed one 8-column panel at a time into a 4 KB stack `packed_b` (64 kc x 8 columns). For transposed `B`, the 4x4 SIMD tail is skipped and columns fall to the scalar tail.
+- `matmul_nd_ge2` `f64` branches skip `tensor_contiguous` for transposed-contiguous operands, so `NT`/`TN`/`TT` calls no longer materialize a full-matrix transpose copy.
+- `tests/unit/ops/matmul_tests.blood` adds an `f64` 2D `NN`/`NT`/`TN`/`TT` parity test at odd shapes `13x135x21` (crosses `kc=64`) and a batched `[2,3,4] @ [2,4,5]` plus `3D @ 2D` collapse test. The 2D test asserts each of the four calls grows `f64_used` by exactly `m*n` (zero temp slabs).
+- Verified: `./scripts/verify_release.sh` (full, no `--fast`) exits `0` with `ALL RELEASE CHECKS PASSED`; 7/7 checks; `api.golden` `663` pub fns; `blood test --release` `263/263` passed; `blood lint` `0` findings; regression example converged and replayed bit-exact; external consumer smoke `1/1`. Live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL`; `matmul` `26/26`, `matmul_nt` `4/4`, `matmul_bwd` `6/6`.
+- No `f64` GEMM benchmark exists. The existing autograd bench (`benchmarks/blood/autograd.blood`) is `f32`-only, so the `f64` NT/TN win is not timed here. It is proven by the unit tests and zero-temp-slab assertions above, not by a latency number.
+
 ### 2026-12-31 — BLIS-Blocked 6x16 f32 GEMM for Large Shapes (`cpu_gemm_f32_blocked`)
 - `cpu_gemm_f32_blocked` (`src/ops/matmul.blood`) runs f32 GEMM in BLIS loop order (`jc -> pc -> ic -> j-panel -> 6-row strip -> p`) with the 6x16 AVX2 FMA micro-kernel (12 accumulators). It packs one `kc = 128` by `nc = 256` B block (128 KB, stack) per `(jc, pc)` pass and one 6-row A strip (3 KB, stack) per strip, zero-padding the row tail. No heap allocations. The p-loop is single-step; there is no 2x unroll in this change.
 - Gate: `n % 16 == 0 && n >= 128 && m >= 64 && k >= 64 && m*k*n >= 4194304`. All other shapes, including `matmul_64`, stay on the previous `cpu_gemm_f32_ex` path.
