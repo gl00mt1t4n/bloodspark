@@ -564,3 +564,20 @@ test "public bloodspark.* cat2 and var_cat2 root API" {
     assert dga[0] == 1.0 && dga[3] == 1.0
     assert dgb[0] == 1.0 && dgb[1] == 1.0
 }
+
+test "public bloodspark.* sample_logits root API" {
+    let pool = bloodspark.pool_with_capacity(16, 64, 64)
+    let logits = bloodspark.from_slice_f64(mut pool, [4], [0.5, 3.0, -1.0, 2.0])?
+    let g = provide { bloodspark.rng.SeededRandom(1) } {
+        bloodspark.sample_logits(pool, logits, 0.0, 0)?
+    }
+    assert g == 1
+    let s1 = provide { bloodspark.rng.SeededRandom(42) } {
+        bloodspark.sample_logits(pool, logits, 1.0, 2)?
+    }
+    let s2 = provide { bloodspark.rng.SeededRandom(42) } {
+        bloodspark.sample_logits(pool, logits, 1.0, 2)?
+    }
+    assert s1 == s2
+    assert s1 == 1 || s1 == 3
+}

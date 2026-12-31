@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`245` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`659` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.1.3` (`Blood 0.0.23`) · `lib.blood` (`246` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`661` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -33,14 +33,14 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 | 1 | Tensors, Creation, Storage & Views | 11 | 15 | 0 | 9 | 35 |
 | 2 | Elementwise, Unary & Scalar Math | 5 | 6 | 1 | 12 | 24 |
 | 3 | Activations | 3 | 4 | 0 | 6 | 13 |
-| 4 | Reductions & Linear Algebra | 2 | 7 | 1 | 11 | 21 |
+| 4 | Reductions & Linear Algebra | 2 | 8 | 0 | 11 | 21 |
 | 5 | Indexing, Shape & Masking | 4 | 3 | 0 | 13 | 20 |
 | 6 | Autograd Engine | 3 | 3 | 0 | 6 | 12 |
 | 7 | `nn` Layers & Modules | 0 | 7 | 0 | 11 | 18 |
 | 8 | `nn` Losses | 0 | 5 | 0 | 7 | 12 |
 | 9 | `optim` Optimizers & Schedulers | 1 | 2 | 0 | 7 | 10 |
 | 10 | I/O, Data, Random & Hardware/DTypes | 3 | 2 | 4 | 8 | 17 |
-| | **Total** | **32** | **54** | **6** | **90** | **182** |
+| | **Total** | **32** | **55** | **5** | **90** | **182** |
 
 ---
 
@@ -205,7 +205,7 @@ To avoid scope creep while keeping zero illusions, `v0.2` deliberately ships foc
 | `torch.addmm` / `baddbmm` | `DEFERRED` | — | — | Fused `Linear` GEMM+bias epilogue tracked as planned optimization |
 | `torch.linalg.inv` / `solve` / `svd` / `qr` / `cholesky` | `DEFERRED` | — | — | Dense matrix decompositions out of scope for `v0.2` |
 | `torch.all` / `any` | `DEFERRED` | — | — | Blocked on `bool` tensor dtype |
-| `torch.multinomial` / categorical sampling | `NEEDED-V0.2` | — (`examples/tiny_gpt.blood`, `v0.2`) | — | Host categorical sampling helper needed for `examples/tiny_gpt.blood` decoding; general tensor `multinomial` op deferred |
+| `torch.multinomial` / categorical sampling | `PARTIAL` | `sample_logits` (`lib.blood` -> `src/ops/sample.blood`) | Unit tests (`tests/unit/ops/sample_tests.blood`), `public_surface_tests.blood` | 1D `f32`/`f64` logit categorical sampler (`temperature`, `top_k`, `needs { std.sys.Random }`); general batched `multinomial` tensor op deferred |
 | `torch.outer` / `tensordot` / `kron` | `DEFERRED` | — | — | Not implemented (`v0.3+`) |
 
 ---

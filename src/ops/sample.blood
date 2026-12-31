@@ -1,0 +1,273 @@
+namespace bloodspark.ops.sample
+
+// ---------------------------------------------------------------------------
+// Categorical Logit Sampling (Host Decoding Helper, f32 + f64)
+//
+//   - `sample_logits(pool, logits, temperature, top_k)` samples a token index
+//     from a 1D contiguous or strided logit view using Blood's explicit
+//     `needs { std.sys.Random }` effect.
+//   - `temperature == 0.0` performs deterministic greedy argmax (lowest index
+//     on tie) without consuming RNG entropy.
+//   - `top_k > 0 && top_k < V` keeps the exact top-`k` logits using a binary
+//     min-heap (`O(V log k)`), breaking ties by lower index so exactly `top_k`
+//     items remain eligible.
+//   - Probabilities are computed in `f64` with max-shift stability
+//     `exp((x_i - max_x) / temperature)` and sampled in ascending index order.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct InvalidSampleRank {
+    pub rank: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EmptySampleLogits {}
+
+@derive(Copy, Eq, Show)
+pub struct InvalidTemperature {
+    pub temperature: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct NonFiniteLogits {}
+
+priv fn is_worse(val_a: f64, idx_a: u64, val_b: f64, idx_b: u64) -> bool {
+    if val_a != val_b {
+        val_a < val_b
+    } else {
+        idx_a > idx_b
+    }
+}
+
+priv fn heap_swap(
+    mut heap_val: Vec<f64>,
+    mut heap_idx: Vec<u64>,
+    a: u64,
+    b: u64,
+) {
+    let tv = heap_val[a]
+    heap_val[a] = heap_val[b]
+    heap_val[b] = tv
+    let ti = heap_idx[a]
+    heap_idx[a] = heap_idx[b]
+    heap_idx[b] = ti
+}
+
+priv fn heap_sift_up(
+    mut heap_val: Vec<f64>,
+    mut heap_idx: Vec<u64>,
+    start: u64,
+) {
+    let cur = start
+    while cur > 0 {
+        let parent = (cur - 1) / 2
+        if is_worse(heap_val[cur], heap_idx[cur], heap_val[parent], heap_idx[parent]) {
+            heap_swap(mut heap_val, mut heap_idx, cur, parent)
+            cur = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down(
+    mut heap_val: Vec<f64>,
+    mut heap_idx: Vec<u64>,
+    n: u64,
+) {
+    let cur: u64 = 0
+    while true {
+        let left = cur * 2 + 1
+        if left >= n {
+            break
+        }
+        let worst = left
+        let right = left + 1
+        if right < n && is_worse(heap_val[right], heap_idx[right], heap_val[left], heap_idx[left]) {
+            worst = right
+        }
+        if is_worse(heap_val[worst], heap_idx[worst], heap_val[cur], heap_idx[cur]) {
+            heap_swap(mut heap_val, mut heap_idx, cur, worst)
+            cur = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn draw_uniform_f64() -> f64 needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8)?
+    let r = std.bytes.Reader.new(raw)
+    let seed = r.u64_le() ?? 0
+    let rng = std.rand.seeded(seed)
+    rng.range_f64(0.0, 1.0)
+}
+
+pub fn sample_logits(
+    pool: bloodspark.storage.StoragePool,
+    logits: bloodspark.tensor.Tensor,
+    temperature: f64,
+    top_k: u64,
+) -> u64 needs { std.sys.Random } fails {
+    bloodspark.ops.sample.InvalidSampleRank,
+    bloodspark.ops.sample.EmptySampleLogits,
+    bloodspark.ops.sample.InvalidTemperature,
+    bloodspark.ops.sample.NonFiniteLogits,
+    bloodspark.storage.InvalidStorageId,
+    std.os.Errno,
+} {
+    if logits.layout.rank != 1 {
+        fail InvalidSampleRank { rank: logits.layout.rank }
+    }
+    let v = logits.layout.shape[0]
+    if v == 0 {
+        fail EmptySampleLogits {}
+    }
+    if !std.f64.is_finite(temperature) || temperature < 0.0 {
+        fail InvalidTemperature { temperature }
+    }
+
+    let stride = logits.layout.strides[0]
+    let vals: Vec<f64> = []
+    vals.reserve(v)
+    let max_val: f64 = 0.0
+    let max_idx: u64 = 0
+
+    match logits.dtype {
+        .F32 => {
+            let sp = try {
+                bloodspark.storage.pool_resolve_f32(pool, logits.id)?
+            } catch {
+                bloodspark.storage.InvalidStorageId { index, gen, active_entries } => {
+                    fail bloodspark.storage.InvalidStorageId { index, gen, active_entries }
+                },
+                bloodspark.storage.DtypeMismatch { expected: _, got: _ } => {
+                    let active_entries = bloodspark.storage.pool_mark(pool).entries_used
+                    fail bloodspark.storage.InvalidStorageId { index: logits.id.index, gen: logits.id.gen, active_entries }
+                },
+            }
+            let base = sp.base + logits.layout.offset
+            let i: u64 = 0
+            while i < v {
+                let x = pool.f32_slab[base + i * stride].to_f64()
+                if !std.f64.is_finite(x) {
+                    fail NonFiniteLogits {}
+                }
+                if i == 0 || x > max_val {
+                    max_val = x
+                    max_idx = i
+                }
+                vals.push(x)
+                i += 1
+            }
+        },
+        .F64 => {
+            let sp = try {
+                bloodspark.storage.pool_resolve_f64(pool, logits.id)?
+            } catch {
+                bloodspark.storage.InvalidStorageId { index, gen, active_entries } => {
+                    fail bloodspark.storage.InvalidStorageId { index, gen, active_entries }
+                },
+                bloodspark.storage.DtypeMismatch { expected: _, got: _ } => {
+                    let active_entries = bloodspark.storage.pool_mark(pool).entries_used
+                    fail bloodspark.storage.InvalidStorageId { index: logits.id.index, gen: logits.id.gen, active_entries }
+                },
+            }
+            let base = sp.base + logits.layout.offset
+            let i: u64 = 0
+            while i < v {
+                let x = pool.f64_slab[base + i * stride]
+                if !std.f64.is_finite(x) {
+                    fail NonFiniteLogits {}
+                }
+                if i == 0 || x > max_val {
+                    max_val = x
+                    max_idx = i
+                }
+                vals.push(x)
+                i += 1
+            }
+        },
+    }
+
+    if temperature == 0.0 || top_k == 1 {
+        return max_idx
+    }
+
+    let use_top_k = top_k > 0 && top_k < v
+    let eligible: Vec<bool> = []
+    if use_top_k {
+        let heap_val: Vec<f64> = []
+        let heap_idx: Vec<u64> = []
+        heap_val.reserve(top_k)
+        heap_idx.reserve(top_k)
+
+        let i: u64 = 0
+        while i < v {
+            let x = vals[i]
+            if i < top_k {
+                heap_val.push(x)
+                heap_idx.push(i)
+                heap_sift_up(mut heap_val, mut heap_idx, i)
+            } else if is_worse(heap_val[0], heap_idx[0], x, i) {
+                heap_val[0] = x
+                heap_idx[0] = i
+                heap_sift_down(mut heap_val, mut heap_idx, top_k)
+            }
+            i += 1
+        }
+
+        eligible.reserve(v)
+        let e_i: u64 = 0
+        while e_i < v {
+            eligible.push(false)
+            e_i += 1
+        }
+        let j: u64 = 0
+        while j < top_k {
+            eligible[heap_idx[j]] = true
+            j += 1
+        }
+    }
+
+    let inv_t = 1.0 / temperature
+    let probs: Vec<f64> = []
+    probs.reserve(v)
+    let p_i: u64 = 0
+    while p_i < v {
+        probs.push(0.0)
+        p_i += 1
+    }
+    let sum_p: f64 = 0.0
+    let last_eligible: u64 = max_idx
+
+    let i: u64 = 0
+    while i < v {
+        if !use_top_k || eligible[i] {
+            let p = std.f64.exp((vals[i] - max_val) * inv_t)
+            probs[i] = p
+            sum_p += p
+            last_eligible = i
+        }
+        i += 1
+    }
+
+    if !std.f64.is_finite(sum_p) || sum_p <= 0.0 {
+        return max_idx
+    }
+
+    let u = draw_uniform_f64()?
+    let target = u * sum_p
+    let acc: f64 = 0.0
+    let k: u64 = 0
+    while k < v {
+        if !use_top_k || eligible[k] {
+            acc += probs[k]
+            if acc >= target {
+                return k
+            }
+        }
+        k += 1
+    }
+    last_eligible
+}

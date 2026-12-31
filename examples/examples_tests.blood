@@ -310,3 +310,200 @@ test "Tiny ViT 3-step 0-alloc training + BSPK fresh-pool bit-exact reload" {
     }
     assert std.f32.to_bits(loss2) != 0
 }
+
+test "GPT char vocab encode/decode round-trip" {
+    let sample = "ROMEO:\nTo be, or not to be!\n"
+    let buf = std.bytes.Bytes.with_capacity(sample.len())
+    buf.push_str(sample)
+    let vocab = bloodspark_examples.tiny_gpt.build_char_vocab(buf.view_of())?
+    assert bloodspark_examples.tiny_gpt.vocab_size(vocab) > 0
+
+    let ids = bloodspark_examples.tiny_gpt.encode_str(vocab, sample)?
+    assert ids.len() == sample.len()
+    let decoded = bloodspark_examples.tiny_gpt.decode_ids(vocab, ids.view_of())?
+    assert decoded == sample
+
+    // Unknown byte outside vocab must fail with typed error
+    let bad_bytes: [u8; 1] = [255]
+    let got_unknown = try {
+        let _ = bloodspark_examples.tiny_gpt.encode_bytes(vocab, bad_bytes[0..1])?
+        false
+    } catch {
+        bloodspark_examples.tiny_gpt.UnknownTokenByte { .. } => true,
+    }
+    assert got_unknown
+}
+
+test "Tiny GPT 3-step 0-alloc training + BSPK fresh-pool bit-exact reload + deterministic generate" {
+    let cfg = bloodspark_examples.tiny_gpt.GptConfig {
+        vocab_size: 16,
+        block_size: 8,
+        embed_dim: 16,
+        num_heads: 2,
+        mlp_hidden_dim: 32,
+        eps: 1e-5,
+    }
+    let vocab_bytes: [u8; 16] = [
+        97, 98, 99, 100, 101, 102, 103, 104,
+        105, 106, 107, 108, 109, 110, 111, 112,
+    ]
+    let vocab = bloodspark_examples.tiny_gpt.vocab_from_bytes(vocab_bytes[0..16])?
+
+    let pool = bloodspark.pool_with_capacity(1024, 262144, 1024)
+    let tape = bloodspark.tape_with_capacity(512)
+    let grads = bloodspark.grad_store_with_capacity(512)
+
+    let model = provide { bloodspark.rng.SeededRandom(7) } {
+        bloodspark_examples.tiny_gpt.gpt_init_f32(mut pool, cfg)?
+    }
+    let opt_cfg = bloodspark.adamw_default(1e-2)
+    opt_cfg.weight_decay = 1e-2
+    let opt = bloodspark.adamw_new(opt_cfg)
+    bloodspark_examples.tiny_gpt.gpt_add_to_adamw(mut pool, mut opt, model)?
+
+    let bs: u64 = 2
+    let seq_len = cfg.block_size
+    let x_vec = Vec.with_capacity<u64>(bs * seq_len)
+    let y_vec = Vec.with_capacity<u64>(bs * seq_len)
+    let b: u64 = 0
+    while b < bs {
+        let t: u64 = 0
+        while t < seq_len {
+            let tok = (b * 3 + t) % cfg.vocab_size
+            x_vec.push(tok)
+            y_vec.push((tok + 1) % cfg.vocab_size)
+            t += 1
+        }
+        b += 1
+    }
+    let pos_ids = bloodspark_examples.tiny_gpt.make_pos_ids(seq_len)
+    let mask = bloodspark.causal_mask_f32(mut pool, seq_len)?
+    let step_mark = bloodspark.pool_mark(pool)
+
+    // 1-step dry warmup (no optimizer step) to warm pool/tape/grads
+    bloodspark_examples.tiny_gpt.gpt_warmup_step(
+        mut pool,
+        mut tape,
+        mut grads,
+        opt,
+        model,
+        x_vec.view_of(),
+        y_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask,
+        1.0,
+        step_mark,
+    )?
+
+    let loss1 = bloodspark_examples.tiny_gpt.gpt_train_step(
+        mut pool,
+        mut tape,
+        mut grads,
+        mut opt,
+        model,
+        x_vec.view_of(),
+        y_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask,
+        1.0,
+        step_mark,
+    )?
+    let loss2 = bloodspark_examples.tiny_gpt.gpt_train_step(
+        mut pool,
+        mut tape,
+        mut grads,
+        mut opt,
+        model,
+        x_vec.view_of(),
+        y_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask,
+        1.0,
+        step_mark,
+    )?
+    let loss3 = bloodspark_examples.tiny_gpt.gpt_train_step(
+        mut pool,
+        mut tape,
+        mut grads,
+        mut opt,
+        model,
+        x_vec.view_of(),
+        y_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask,
+        1.0,
+        step_mark,
+    )?
+    assert !std.f32.is_nan(loss1) && !std.f32.is_nan(loss2) && !std.f32.is_nan(loss3)
+    assert loss3 < loss1
+
+    // Eval logits on original pool and snapshot raw bits before further pool mutation
+    let logits1 = bloodspark_examples.tiny_gpt.gpt_eval(
+        mut pool,
+        model,
+        x_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask,
+    )?
+    let logits1_bits = Vec.with_capacity<u32>(logits1.layout.numel)
+    let logits1_s = bloodspark.data_f32(pool, logits1)?
+    let s1: u64 = 0
+    while s1 < logits1_s.len() {
+        logits1_bits.push(std.f32.to_bits(logits1_s[s1]))
+        s1 += 1
+    }
+
+    let prompt: [u64; 3] = [0, 1, 2]
+    let gen1 = provide { bloodspark.rng.SeededRandom(1234) } {
+        bloodspark_examples.tiny_gpt.gpt_generate(mut pool, model, vocab, prompt[0..3], 12, 0.8, 8)?
+    }
+
+    // Encode BSPK in memory, reload into a fresh StoragePool, compare every logit bit + generated tokens
+    let vocab_t = bloodspark_examples.tiny_gpt.vocab_to_tensor_f32(mut pool, vocab)?
+    let ckpt = bloodspark.checkpoint_new()
+    bloodspark_examples.tiny_gpt.gpt_add_to_checkpoint(mut ckpt, model, vocab_t)
+    let raw = bloodspark.encode_checkpoint(pool, ckpt)?
+
+    let pool2 = bloodspark.pool_with_capacity(1024, 262144, 1024)
+    let dec = bloodspark.decode_checkpoint(mut pool2, raw)?
+    let (model_r, vocab_r) = bloodspark_examples.tiny_gpt.gpt_from_checkpoint(pool2, dec, cfg.eps)?
+    let mask2 = bloodspark.causal_mask_f32(mut pool2, seq_len)?
+    let logits2 = bloodspark_examples.tiny_gpt.gpt_eval(
+        mut pool2,
+        model_r,
+        x_vec.view_of(),
+        bs,
+        seq_len,
+        pos_ids.view_of(),
+        mask2,
+    )?
+    let logits2_s = bloodspark.data_f32(pool2, logits2)?
+
+    assert logits1_bits.len() == logits2_s.len()
+    let j: u64 = 0
+    while j < logits1_bits.len() {
+        assert logits1_bits[j] == std.f32.to_bits(logits2_s[j])
+        j += 1
+    }
+
+    let gen2 = provide { bloodspark.rng.SeededRandom(1234) } {
+        bloodspark_examples.tiny_gpt.gpt_generate(mut pool2, model_r, vocab_r, prompt[0..3], 12, 0.8, 8)?
+    }
+    assert gen1.len() == gen2.len()
+    let k: u64 = 0
+    while k < gen1.len() {
+        assert gen1[k] == gen2[k]
+        k += 1
+    }
+    assert std.f32.to_bits(loss2) != 0
+}

@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-31 — `sample_logits` & Pure-Blood Tiny Char GPT
+- Added `sample_logits` (`src/ops/sample.blood`) for `f32`/`f64` logits with temperature scaling, greedy decoding at `temp=0.0`, top-k filtering, explicit `needs { std.sys.Random }`, and typed errors. Root exports are at `246` `pub fn`s; `api.golden` is at `661` fns. `docs/COVERAGE.md` moves `torch.multinomial` to `PARTIAL` (1D logit sampler only; batched `multinomial` deferred).
+- Added `examples/tiny_gpt.blood`: a 2-block causal Pre-Norm `RMSNorm` Tiny Char GPT on Tiny Shakespeare (`V=65, T=64, D=64, H=4, MLP=128`) plus `examples/fetch_shakespeare.sh`. Verified run: `600` steps in `27.45 s` on 1 CPU thread (native), `train_loss 4.17 -> 1.888`, `val_loss=2.022`, `97.59 MB` 1-step auto-warmed arena, `0` heap allocs/step under `@budget(max_heap_allocs: 0)`.
+- Checkpoint: `312 KB` SHA-256 `BSPK` reload verified bit-exact via full-logits 64-bit FNV-1a checksum and character-identical 200-char generation.
+
 ### 2026-12-31 — N-D `cat2` / `var_cat2` & Pure-Blood ViT on MNIST
 - Added N-D `cat2` / `var_cat2` (`src/ops/shape.blood`): AVX2 SIMD contiguous copy path, strided and stride-0 operands via an odometer, and a zero-copy slice VJP for the backward pass. Live PyTorch parity is `12/12` for `cat`; total `934/934` (`905 PASS / 29 EXP_DIFF / 0 FAIL`). Root exports are at `245` `pub fn`s; `api.golden` is at `659` fns.
 - Added `examples/vit_mnist.blood`: a 2-block Pre-Norm Vision Transformer on MNIST with `7x7` patches giving `16 + [CLS]` tokens, `D=64`, `H=4`, `MLP=128`. It reuses the `mnist.blood` IDX loader and trains with `AdamW` + `clip_grad_norm(1.0)`.
