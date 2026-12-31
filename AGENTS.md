@@ -5,17 +5,14 @@ Instructions for coding agents working in **BloodSpark**.
 ## Toolchain & Commands
 
 - **Toolchain:** [Blood `0.0.23`](https://github.com/anomalyco/blood) (`blood -V`) and Clang 16+. Runtime code is 100% pure Blood (zero Python, C, or FFI dependencies).
-- **Fast inner loop:** `blood check && blood test`
-- **Full verification gate (must pass before finishing any change):**
-  ```sh
-  ./scripts/verify_release.sh
-  ```
+- **Fast preflight (run by `worker` before handoff; fail-fast golden/coverage/hygiene/lint + debug tests):** `./scripts/verify_release.sh --fast`
+- **Full release verification gate (CI runs this automatically; pass `--full-local-gate` to `ship_pr.sh` to run locally):** `./scripts/verify_release.sh`
 - **Benchmarks (`1T`, strict IEEE-754):**
   ```sh
   benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step
   ```
 - **Live PyTorch parity diff:** `benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py`
-- **Ship PR (owner-only auto-merge):** Never push directly to `main`. Commit on a branch and run `./scripts/ship_pr.sh "<type>(<scope>): <description>"` (runs the 7/7 local gate, opens/updates the PR, waits event-driven for Sourcery triage, arms owner-only `--auto --squash --delete-branch`, and watches required CI).
+- **Ship PR (owner-only auto-merge):** Never push directly to `main`. Commit on a branch and run `./scripts/ship_pr.sh "<type>(<scope>): <description>"` (runs `verify_release.sh --fast` automatically — do not run `verify_release.sh` twice before calling it; pass `--full-local-gate` for local release builds, opens/updates the PR, waits event-driven for Sourcery triage, arms owner-only `--auto --squash --delete-branch`, and watches required CI).
 
 ## Codebase Map
 
