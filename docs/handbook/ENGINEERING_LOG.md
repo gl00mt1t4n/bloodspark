@@ -7,7 +7,8 @@
 ## Log
 
 ### 2026-12-31 — Arc 3 Gate 1: Batched GEMM, Composable Attention & `1T` Benchmark
-- `matmul` now runs zero-copy batched `NT`/`TN`/`TT` GEMM for `out_batch_rank > 0`, removing the scalar transpose copies that 4D attention and 3D `Linear` backward paid on the batched path. Contiguous `ND @ 2D` collapses into one 2D GEMM instead of a per-batch loop.
+- `matmul` now runs zero-copy batched `f32` `NT`/`TN`/`TT` GEMM for `out_batch_rank > 0`, removing the scalar transpose copies that 4D attention and 3D `Linear` backward paid on the batched path. `f64` batched inner-contiguous operands are zero-copy; `f64` transposed operands still materialize via `tensor_contiguous`. Contiguous `ND @ 2D` collapses into one 2D GEMM instead of a per-batch loop.
+- Attention masks follow the `causal_mask`/`masked_fill` contract (`!= 0.0` = masked to `-inf`, `0.0` = kept), not PyTorch's additive float or inverted-Boolean `attn_mask`. `MultiHeadAttention` is pure attention with no normalization, matching `torch.nn.MultiheadAttention`; Pre-Norm belongs in `TransformerBlock`.
 - Added composable `sdpa` / `sdpa_masked` (+ `var_` autograd variants) and `MultiHeadAttention` (`mha_init_*`, `mha_from_linears`, `mha_bind`, `mha_forward`/`mha_eval`, masked variants, optimizer and checkpoint hooks). 18 new root exports take `lib.blood` to `227` `pub fn`s; `api.golden` is at `623`.
 - Live PyTorch parity: `diff_pytorch.py` runs `910` cases with `0 FAIL`. `sdpa` / `sdpa_causal` are checked fwd+bwd; `mha` / `mha_causal` forward only.
 - Option A speedups: `simd_exp_neg_f32x8` now squares an in-register `expm1` instead of bitcasting per step; the batched GEMM hoists `packed_b` out of the batch loop; `sdpa` pre-scales `Q` once. `softmax_512` (`512x512 f32`, `1T`) went from `627.79 µs` to `243.26 µs`.
