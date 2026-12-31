@@ -316,14 +316,20 @@ pub fn cpu_sigmoid_strided_f64(
 // CPU Kernels: Tanh (contiguous + strided)
 // ---------------------------------------------------------------------------
 
+// The smallest `f32` whose `tanh` rounds to 1.
+const TANH_SAT_F32: f32 = 9.010914
+// The largest `f32` below 1.
+const TANH_MAX_F32: f32 = 0.99999994
+
 // 8-wide `tanh(x) = x * P(x^2) / Q(x^2)`, at most 6 ulp from `std.f32.tanh` (checked on every `f32`).
 //
 // `P` and `Q` are a minimax fit on `[0, 9.02]`. Their constant terms are 1, so small and signed-zero inputs
-// return unchanged. `tanh` rounds to 1 above 9.011, so larger inputs clamp. The last clamp keeps `|y| <= 1`,
-// which `vjp_tanh` needs for `1 - y^2 >= 0`.
+// return unchanged. The result is 1 only where `std.f32.tanh` also rounds to 1. Below that, it stays under 1,
+// so `1 - y^2` in `vjp_tanh` keeps a positive gradient.
 pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let one = std.simd.f32x8.splat(1.0)
-    let xc = std.simd.f32x8.clamp(x, -9.02, 9.02)
+    let sat = std.simd.f32x8.splat(TANH_SAT_F32)
+    let xc = std.simd.f32x8.clamp(x, -TANH_SAT_F32, TANH_SAT_F32)
     let t = std.simd.f32x8.mul(xc, xc)
     let p = std.simd.f32x8.fma(t, std.simd.f32x8.splat(1.3384206631883444e-8), std.simd.f32x8.splat(2.0635763576137833e-5))
     let p = std.simd.f32x8.fma(t, p, std.simd.f32x8.splat(3.4974543377757072e-3))
@@ -333,8 +339,15 @@ pub fn simd_tanh_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(2.5884348899126053e-2))
     let q = std.simd.f32x8.fma(t, q, std.simd.f32x8.splat(4.6716004610061646e-1))
     let q = std.simd.f32x8.fma(t, q, one)
-    let y = std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(xc, p), q), -1.0, 1.0)
+    let y = std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(xc, p), q), -TANH_MAX_F32, TANH_MAX_F32)
+    let y = std.simd.f32x8.select(xc == sat, one, y)
+    let y = std.simd.f32x8.select(xc == std.simd.f32x8.neg(sat), std.simd.f32x8.neg(one), y)
     std.simd.f32x8.select(x == x, y, x)
+}
+
+// One value through the 8-wide kernel, so tails and strided views give the same bits as contiguous data.
+priv fn scalar_tanh_f32(x: f32) -> f32 {
+    std.simd.f32x8.lane(simd_tanh_f32x8(std.simd.f32x8.splat(x)), 0)
 }
 
 pub fn cpu_tanh_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) {
@@ -352,7 +365,7 @@ pub fn cpu_tanh_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) 
         i += 8
     }
     while i < n {
-        slab[dst_off + i] = std.f32.tanh(slab[src_off + i])
+        slab[dst_off + i] = scalar_tanh_f32(slab[src_off + i])
         i += 1
     }
 }
@@ -375,7 +388,7 @@ pub fn cpu_tanh_strided_f32(
         return
     }
     if layout.rank == 0 {
-        slab[dst_base] = std.f32.tanh(slab[src_base + layout.offset])
+        slab[dst_base] = scalar_tanh_f32(slab[src_base + layout.offset])
         return
     }
 
@@ -390,7 +403,7 @@ pub fn cpu_tanh_strided_f32(
         if inner_stride == 1 {
             cpu_tanh_contig_f32(mut slab, src_base + src_off, dst_pos, inner_len)
         } else if inner_stride == 0 {
-            let v = std.f32.tanh(slab[src_base + src_off])
+            let v = scalar_tanh_f32(slab[src_base + src_off])
             let j: u64 = 0
             while j < inner_len {
                 slab[dst_pos + j] = v
@@ -400,7 +413,7 @@ pub fn cpu_tanh_strided_f32(
             let s_pos = src_base + src_off
             let j: u64 = 0
             while j < inner_len {
-                slab[dst_pos + j] = std.f32.tanh(slab[s_pos])
+                slab[dst_pos + j] = scalar_tanh_f32(slab[s_pos])
                 s_pos += inner_stride
                 j += 1
             }

@@ -534,7 +534,27 @@ test "simd_tanh_f32x8 accuracy (< 1e-6 rel), oddness, |y| <= 1, and edge inputs"
     assert odd
     assert bounded
 
-    // 2. Saturation, infinities, NaN, signed zero, and a subnormal
+    // 2. The result is 1 only where `std.f32.tanh` rounds to 1, so the gradient `1 - y^2` does not vanish early
+    let bits: u32 = 8.0f32.to_bits()
+    let last: u32 = 9.02f32.to_bits()
+    let agree = true
+    while bits < last {
+        let m: u64 = 0
+        while m < 8 {
+            src[m] = std.f32.from_bits(bits + m.to_u32())
+            m += 1
+        }
+        std.simd.f32x8.store_slice(simd_tanh_f32x8(std.simd.f32x8.load_slice(src, 0)), mut dst, 0)
+        let k: u64 = 0
+        while k < 8 {
+            agree = agree && (dst[k] == 1.0) == (std.f32.tanh(src[k]) == 1.0)
+            k += 1
+        }
+        bits += 8
+    }
+    assert agree
+
+    // 3. Saturation, infinities, NaN, signed zero, and a subnormal
     let tiny = std.f32.from_bits(1)
     let edges: [f32; 8] = [-1000.0, 9.02, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN, -0.0, 0.0, tiny]
     std.simd.f32x8.store_slice(simd_tanh_f32x8(std.simd.f32x8.load_slice(edges, 0)), mut dst, 0)
@@ -557,11 +577,44 @@ test "cpu_tanh_contig_f32 covers the 16-wide, 8-wide, and scalar parts and write
         let ok = slab[66] == 7.0 && slab[67 + len] == 7.0
         let j: u64 = 0
         while j < len {
-            ok = ok && approx_f32(slab[67 + j], std.f32.tanh(slab[3 + j]), 1e-6)
+            let want = std.simd.f32x8.lane(simd_tanh_f32x8(std.simd.f32x8.splat(slab[3 + j])), 0)
+            ok = ok && slab[67 + j] == want
             j += 1
         }
         assert ok
         len += 1
+    }
+}
+
+test "f32 tanh gives the same bits for contiguous, transposed, stepped, and row-sliced views" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4096, 0)
+    let data: [f32; 60] = [0.0; 60]
+    let i: u64 = 0
+    while i < 60 {
+        data[i] = (i.to_f32() - 30.0) * 0.317
+        i += 1
+    }
+    let x = bloodspark.tensor.tensor_from_slice_f32(mut pool, [3, 20], data)?
+    let full = tensor_tanh(mut pool, x)?
+    let turned = tensor_tanh(mut pool, bloodspark.tensor.tensor_transpose(x, 0, 1)?)?
+    let stepped = tensor_tanh(mut pool, bloodspark.tensor.tensor_slice(x, 1, 0, 10, 2)?)?
+    // the inner stride is 1, but the rows are not adjacent
+    let rows = tensor_tanh(mut pool, bloodspark.tensor.tensor_slice(x, 1, 1, 17, 1)?)?
+    let r: u64 = 0
+    while r < 3 {
+        let c: u64 = 0
+        while c < 20 {
+            let want = bloodspark.tensor.tensor_get_f32(pool, full, [r, c])?
+            assert bloodspark.tensor.tensor_get_f32(pool, turned, [c, r])? == want
+            if c % 2 == 0 {
+                assert bloodspark.tensor.tensor_get_f32(pool, stepped, [r, c / 2])? == want
+            }
+            if c >= 1 && c < 18 {
+                assert bloodspark.tensor.tensor_get_f32(pool, rows, [r, c - 1])? == want
+            }
+            c += 1
+        }
+        r += 1
     }
 }
 

@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2026-12-30 — `f32` `tanh`: Late Saturation & Layout-Independent Results
+- `simd_tanh_f32x8` returned `1` for some inputs just below `9.011`, where `std.f32.tanh` is still below `1`, so `1 - y^2` in `vjp_tanh` became `0` too early. It now returns `±1` only where `std.f32.tanh` also rounds to `±1` (checked on every `f32` from `0` to `10.5`; the error stays at most `6 ulp`).
+- Scalar tails and strided `f32` views now use the same kernel through `scalar_tanh_f32`, so one value gives the same bits in every layout. A transposed `256x128` view went from `196 µs` to `91 µs` (`1T`, Apple M1 Max, Blood `0.0.24`).
+- Kept `simd_tanh_f32x8` `pub fn` (non-breaking; required by `tests/unit/ops/activation_tests.blood` and matches `simd_sigmoid_f32x8`).
+
 ### 2026-12-30 — Causal Masking (`triu`, `tril`, `causal_mask`, N-D `masked_fill` + VJP) & Softmax NaN Propagation Fix
 - Exported `triu`, `tril` (`diagonal: i64`), `causal_mask_f32` / `causal_mask_f64` (`[1, 1, T, T]`), `masked_fill`, and `var_masked_fill` (masked-gradient VJP) from `lib.blood`; mask ops live in `src/ops/mask.blood` and `src/autograd/tape.blood`, registered in `tests/invariants/manifest.blood`.
 - Fixed Pass-1 `row_max` in all 8 `softmax` / `log_softmax` kernels (`src/ops/activation.blood`): `if v > row_max` and `f32x8.max` / `f64x4.max` swallowed `NaN`. Added private NaN-propagating helpers; regression tests cover f32 `cols` 10/16, f64 `cols` 6/8, and axis-0 strided rows.
