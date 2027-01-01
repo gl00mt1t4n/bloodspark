@@ -27,6 +27,7 @@ pub struct MultiHeadAttention {
     pub o_proj: Linear
     pub embed_dim: u64
     pub num_heads: u64
+    pub sdpa_backend: SdpaBackend
 }
 
 pub struct MhaVars {
@@ -35,135 +36,7 @@ pub struct MhaVars {
     pub v: LinearVars
     pub o: LinearVars
     pub num_heads: u64
-}
-
-// 1 / sqrt(D), D = last dimension of q.
-priv fn attn_scale(q: bloodspark.tensor.Tensor) -> f64 {
-    let d = q.layout.shape[q.layout.rank - 1]
-    1.0 / std.f64.sqrt(d.to_f64())
-}
-
-// ---------------------------------------------------------------------------
-// Scaled dot-product attention: softmax(q @ k^T * scale [+ mask]) @ v
-// ---------------------------------------------------------------------------
-
-priv fn tensor_scores(
-    mut pool: bloodspark.storage.StoragePool,
-    q: bloodspark.tensor.Tensor,
-    k: bloodspark.tensor.Tensor,
-) -> bloodspark.tensor.Tensor fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let kt = bloodspark.tensor.tensor_transpose(k, 2, 3)?
-    let q_scaled = if q.layout.rank == 0 {
-        q
-    } else if q.dtype == .F32 {
-        bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, q, attn_scale(q).to_f32())?
-    } else {
-        bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, q, attn_scale(q))?
-    }
-    bloodspark.ops.matmul.tensor_matmul(mut pool, q_scaled, kt)?
-}
-
-priv fn var_scores(
-    mut pool: bloodspark.storage.StoragePool,
-    mut tape: bloodspark.autograd.Tape,
-    q: bloodspark.autograd.Var,
-    k: bloodspark.autograd.Var,
-) -> bloodspark.autograd.Var fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let kt = bloodspark.autograd.matmul_view.var_transpose(mut tape, k, 2, 3)?
-    let q_scaled = if q.tensor.layout.rank == 0 {
-        q
-    } else if q.tensor.dtype == .F32 {
-        bloodspark.autograd.var_mul_scalar_f32(mut pool, mut tape, q, attn_scale(q.tensor).to_f32())?
-    } else {
-        bloodspark.autograd.var_mul_scalar_f64(mut pool, mut tape, q, attn_scale(q.tensor))?
-    }
-    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, q_scaled, kt)?
-}
-
-pub fn tensor_sdpa(
-    mut pool: bloodspark.storage.StoragePool,
-    q: bloodspark.tensor.Tensor,
-    k: bloodspark.tensor.Tensor,
-    v: bloodspark.tensor.Tensor,
-) -> bloodspark.tensor.Tensor fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let s = tensor_scores(mut pool, q, k)?
-    let p = bloodspark.ops.activation.tensor_softmax(mut pool, s, 3)?
-    bloodspark.ops.matmul.tensor_matmul(mut pool, p, v)?
-}
-
-pub fn tensor_sdpa_masked(
-    mut pool: bloodspark.storage.StoragePool,
-    q: bloodspark.tensor.Tensor,
-    k: bloodspark.tensor.Tensor,
-    v: bloodspark.tensor.Tensor,
-    mask: bloodspark.tensor.Tensor,
-) -> bloodspark.tensor.Tensor fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let s = tensor_scores(mut pool, q, k)?
-    let s = bloodspark.ops.mask.tensor_masked_fill(mut pool, s, mask, std.f64.NEG_INFINITY)?
-    let p = bloodspark.ops.activation.tensor_softmax(mut pool, s, 3)?
-    bloodspark.ops.matmul.tensor_matmul(mut pool, p, v)?
-}
-
-pub fn var_sdpa(
-    mut pool: bloodspark.storage.StoragePool,
-    mut tape: bloodspark.autograd.Tape,
-    q: bloodspark.autograd.Var,
-    k: bloodspark.autograd.Var,
-    v: bloodspark.autograd.Var,
-) -> bloodspark.autograd.Var fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let s = var_scores(mut pool, mut tape, q, k)?
-    let p = bloodspark.autograd.reduce_act.var_softmax(mut pool, mut tape, s, 3)?
-    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, p, v)?
-}
-
-pub fn var_sdpa_masked(
-    mut pool: bloodspark.storage.StoragePool,
-    mut tape: bloodspark.autograd.Tape,
-    q: bloodspark.autograd.Var,
-    k: bloodspark.autograd.Var,
-    v: bloodspark.autograd.Var,
-    mask: bloodspark.tensor.Tensor,
-) -> bloodspark.autograd.Var fails {
-    bloodspark.storage.InvalidStorageId,
-    bloodspark.storage.DtypeMismatch,
-    bloodspark.ops.matmul.MatmulShapeMismatch,
-    bloodspark.layout.BroadcastIncompatible,
-    bloodspark.layout.AxisOutOfBounds,
-} {
-    let s = var_scores(mut pool, mut tape, q, k)?
-    let s = bloodspark.autograd.var_masked_fill(mut pool, mut tape, s, mask, std.f64.NEG_INFINITY)?
-    let p = bloodspark.autograd.reduce_act.var_softmax(mut pool, mut tape, s, 3)?
-    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, p, v)?
+    pub sdpa_backend: SdpaBackend
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +67,7 @@ pub fn mha_init_f32(
         o_proj: linear_init_f32(mut pool, embed_dim, embed_dim)?,
         embed_dim: embed_dim,
         num_heads: num_heads,
+        sdpa_backend: .Auto,
     }
 }
 
@@ -215,6 +89,7 @@ pub fn mha_init_f64(
         o_proj: linear_init_f64(mut pool, embed_dim, embed_dim)?,
         embed_dim: embed_dim,
         num_heads: num_heads,
+        sdpa_backend: .Auto,
     }
 }
 
@@ -237,6 +112,7 @@ pub fn mha_init_no_bias_f32(
         o_proj: linear_init_no_bias_f32(mut pool, embed_dim, embed_dim)?,
         embed_dim: embed_dim,
         num_heads: num_heads,
+        sdpa_backend: .Auto,
     }
 }
 
@@ -258,6 +134,7 @@ pub fn mha_init_no_bias_f64(
         o_proj: linear_init_no_bias_f64(mut pool, embed_dim, embed_dim)?,
         embed_dim: embed_dim,
         num_heads: num_heads,
+        sdpa_backend: .Auto,
     }
 }
 
@@ -288,6 +165,22 @@ pub fn mha_from_linears(
         o_proj: o_proj,
         embed_dim: e,
         num_heads: num_heads,
+        sdpa_backend: .Auto,
+    }
+}
+
+pub fn mha_with_backend(
+    move mha: MultiHeadAttention,
+    backend: SdpaBackend,
+) -> MultiHeadAttention {
+    MultiHeadAttention {
+        q_proj: mha.q_proj,
+        k_proj: mha.k_proj,
+        v_proj: mha.v_proj,
+        o_proj: mha.o_proj,
+        embed_dim: mha.embed_dim,
+        num_heads: mha.num_heads,
+        sdpa_backend: backend,
     }
 }
 
@@ -301,6 +194,7 @@ pub fn mha_bind(
         v: linear_bind(mut tape, mha.v_proj),
         o: linear_bind(mut tape, mha.o_proj),
         num_heads: mha.num_heads,
+        sdpa_backend: mha.sdpa_backend,
     }
 }
 
@@ -371,7 +265,7 @@ pub fn mha_forward(
     let k = mha_split_heads(mut pool, mut tape, kx, b, t, h, e / h)?
     let v = mha_split_heads(mut pool, mut tape, vx, b, t, h, e / h)?
 
-    let ctx = var_sdpa(mut pool, mut tape, q, k, v)?
+    let ctx = var_sdpa_with_backend(mut pool, mut tape, q, k, v, vars.sdpa_backend)?
     let merged = mha_merge_heads(mut pool, mut tape, ctx, b, t, e)?
     linear_forward(mut pool, mut tape, vars.o, merged)?
 }
@@ -405,7 +299,7 @@ pub fn mha_forward_masked(
     let k = mha_split_heads(mut pool, mut tape, kx, b, t, h, e / h)?
     let v = mha_split_heads(mut pool, mut tape, vx, b, t, h, e / h)?
 
-    let ctx = var_sdpa_masked(mut pool, mut tape, q, k, v, mask)?
+    let ctx = var_sdpa_masked_with_backend(mut pool, mut tape, q, k, v, mask, vars.sdpa_backend)?
     let merged = mha_merge_heads(mut pool, mut tape, ctx, b, t, e)?
     linear_forward(mut pool, mut tape, vars.o, merged)?
 }
@@ -472,7 +366,7 @@ pub fn mha_eval(
     let k = mha_split_heads_eval(mut pool, kx, b, t, h, e / h)?
     let v = mha_split_heads_eval(mut pool, vx, b, t, h, e / h)?
 
-    let ctx = tensor_sdpa(mut pool, q, k, v)?
+    let ctx = tensor_sdpa_with_backend(mut pool, q, k, v, mha.sdpa_backend)?
     let merged = mha_merge_heads_eval(mut pool, ctx, b, t, e)?
     linear_eval(mut pool, mha.o_proj, merged)?
 }
@@ -505,7 +399,7 @@ pub fn mha_eval_masked(
     let k = mha_split_heads_eval(mut pool, kx, b, t, h, e / h)?
     let v = mha_split_heads_eval(mut pool, vx, b, t, h, e / h)?
 
-    let ctx = tensor_sdpa_masked(mut pool, q, k, v, mask)?
+    let ctx = tensor_sdpa_masked_with_backend(mut pool, q, k, v, mask, mha.sdpa_backend)?
     let merged = mha_merge_heads_eval(mut pool, ctx, b, t, e)?
     linear_eval(mut pool, mha.o_proj, merged)?
 }

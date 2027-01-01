@@ -1,0 +1,3364 @@
+namespace bloodspark.nn
+
+// ---------------------------------------------------------------------------
+// Scaled Dot-Product Attention (SDPA) — Fused FlashAttention-2 (f32 + f64)
+//
+// Blood-native design choices:
+//   - Zero-temp-allocation forward pass: allocates ONLY the output tensor `O`
+//     in `StoragePool` (1 entry, `O.numel` floats; 0 temporary slab bytes).
+//   - L1-resident tiled online softmax (`BR=64, BC=64` for f32; `BR=32, BC=32`
+//     for f64) with stack-allocated tile buffers and AVX2 FMA micro-kernels
+//     (`6x16` f32x8 / `4x8` f64x4) + 8-wide `simd_exp_f32x8`.
+//   - Supports arbitrary 4D shapes `[B, H, Tq, Dk]`, `[B, H, Tk, Dk]`,
+//     `[B, H, Tk, Dv]` (including non-square `Tq != Tk`, `Dk != Dv`, batch/head
+//     broadcasting, non-contiguous views, and arbitrary broadcast masks).
+//   - Tiled recomputation backward (`vjp_sdpa`) with zero `[Tq, Tk]` pool
+//     temporaries and exact `f64` precision for finite-difference gradcheck.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SdpaBackend {
+    Auto
+    Flash
+    Eager
+}
+
+@derive(Copy, Eq, Show)
+pub struct SdpaGradMask {
+    pub need_dq: bool
+    pub need_dk: bool
+    pub need_dv: bool
+}
+
+pub struct SdpaGrads {
+    pub dq: bloodspark.tensor.Tensor
+    pub dk: bloodspark.tensor.Tensor
+    pub dv: bloodspark.tensor.Tensor
+}
+
+priv fn sdpa_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn sdpa_max_f32(a: f32, b: f32) -> f32 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b { a } else { b }
+}
+
+priv fn sdpa_max_f64(a: f64, b: f64) -> f64 {
+    if a != a || b != b {
+        return a + b
+    }
+    if a > b { a } else { b }
+}
+
+priv fn sdpa_simd_max_f32x8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let m = std.simd.f32x8.max(a, b)
+    let wb = std.simd.f32x8.select(b == b, m, b)
+    std.simd.f32x8.select(a == a, wb, a)
+}
+
+priv fn sdpa_sentinel_tensor(dtype: bloodspark.storage.DType) -> bloodspark.tensor.Tensor {
+    let layout = bloodspark.layout.Layout {
+        rank: 1,
+        offset: 0,
+        numel: 0,
+        shape: [0; 8],
+        strides: [1, 0, 0, 0, 0, 0, 0, 0],
+        contiguous: true,
+    }
+    bloodspark.tensor.Tensor {
+        id: bloodspark.storage.StorageId { index: 0, gen: 0 },
+        dtype,
+        layout,
+    }
+}
+
+priv fn sdpa_broadcast_dim2(
+    d0: u64,
+    d1: u64,
+    axis: u64,
+) -> u64 fails { bloodspark.layout.BroadcastIncompatible } {
+    if d0 == d1 {
+        d0
+    } else if d0 == 1 {
+        d1
+    } else if d1 == 1 {
+        d0
+    } else {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: 4,
+            dst_rank: 4,
+            axis,
+            src_dim: d0,
+            dst_dim: d1,
+        }
+    }
+}
+
+priv fn sdpa_broadcast_dim3(
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    axis: u64,
+) -> u64 fails { bloodspark.layout.BroadcastIncompatible } {
+    let d01 = sdpa_broadcast_dim2(d0, d1, axis)?
+    sdpa_broadcast_dim2(d01, d2, axis)?
+}
+
+// Broadcast `mask` layout to 4D `[b, h, tq, tk]` (right-aligned NumPy rules).
+priv fn broadcast_mask_4d(
+    m: bloodspark.layout.Layout,
+    b: u64,
+    h: u64,
+    tq: u64,
+    tk: u64,
+) -> bloodspark.layout.Layout fails { bloodspark.layout.BroadcastIncompatible } {
+    if m.rank > 4 {
+        fail bloodspark.layout.BroadcastIncompatible {
+            src_rank: m.rank,
+            dst_rank: 4,
+            axis: 0,
+            src_dim: m.shape[0],
+            dst_dim: b,
+        }
+    }
+    let target: [u64; 8] = [b, h, tq, tk, 0, 0, 0, 0]
+    let pad = 4 - m.rank
+    let shape: [u64; 8] = [0; 8]
+    let strides: [u64; 8] = [0; 8]
+    let i: u64 = 0
+    while i < 4 {
+        let td = target[i]
+        if i < pad {
+            shape[i] = td
+            strides[i] = 0
+        } else {
+            let sd = m.shape[i - pad]
+            if sd == td {
+                shape[i] = td
+                strides[i] = m.strides[i - pad]
+            } else if sd == 1 {
+                shape[i] = td
+                strides[i] = 0
+            } else {
+                fail bloodspark.layout.BroadcastIncompatible {
+                    src_rank: m.rank,
+                    dst_rank: 4,
+                    axis: i,
+                    src_dim: sd,
+                    dst_dim: td,
+                }
+            }
+        }
+        i += 1
+    }
+    let numel = bloodspark.layout.compute_numel(4, shape)
+    let contiguous = bloodspark.layout.compute_contiguous(4, numel, shape, strides)
+    bloodspark.layout.Layout {
+        rank: 4,
+        offset: m.offset,
+        numel,
+        shape,
+        strides,
+        contiguous,
+    }
+}
+
+priv struct SdpaMeta {
+    pub b: u64
+    pub h: u64
+    pub tq: u64
+    pub tk: u64
+    pub dk: u64
+    pub dv: u64
+    pub out_layout: bloodspark.layout.Layout
+}
+
+priv fn validate_sdpa_inputs(
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+) -> SdpaMeta fails {
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    if q.dtype != k.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: q.dtype, got: k.dtype }
+    }
+    if q.dtype != v.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: q.dtype, got: v.dtype }
+    }
+    if q.layout.rank != 4 || k.layout.rank != 4 {
+        fail bloodspark.ops.matmul.MatmulShapeMismatch {
+            a_rank: q.layout.rank,
+            b_rank: k.layout.rank,
+            a_k: if q.layout.rank > 0 { q.layout.shape[q.layout.rank - 1] } else { 0 },
+            b_k: if k.layout.rank > 0 { k.layout.shape[k.layout.rank - 1] } else { 0 },
+        }
+    }
+    if v.layout.rank != 4 {
+        fail bloodspark.ops.matmul.MatmulShapeMismatch {
+            a_rank: k.layout.rank,
+            b_rank: v.layout.rank,
+            a_k: k.layout.shape[2],
+            b_k: if v.layout.rank > 0 { v.layout.shape[v.layout.rank - 1] } else { 0 },
+        }
+    }
+    let dk = q.layout.shape[3]
+    let k_dk = k.layout.shape[3]
+    if dk != k_dk {
+        fail bloodspark.ops.matmul.MatmulShapeMismatch {
+            a_rank: 4,
+            b_rank: 4,
+            a_k: dk,
+            b_k: k_dk,
+        }
+    }
+    let tk = k.layout.shape[2]
+    let v_tk = v.layout.shape[2]
+    if tk != v_tk {
+        fail bloodspark.ops.matmul.MatmulShapeMismatch {
+            a_rank: 4,
+            b_rank: 4,
+            a_k: tk,
+            b_k: v_tk,
+        }
+    }
+    let b = sdpa_broadcast_dim3(q.layout.shape[0], k.layout.shape[0], v.layout.shape[0], 0)?
+    let h = sdpa_broadcast_dim3(q.layout.shape[1], k.layout.shape[1], v.layout.shape[1], 1)?
+    let tq = q.layout.shape[2]
+    let dv = v.layout.shape[3]
+    let out_shape: [u64; 8] = [b, h, tq, dv, 0, 0, 0, 0]
+    let out_layout = bloodspark.layout.layout_from_shape_arr(4, out_shape)
+    SdpaMeta { b, h, tq, tk, dk, dv, out_layout }
+}
+
+// ---------------------------------------------------------------------------
+// Fused AVX2 FMA FlashAttention-2 Forward Kernel (f32)
+// ---------------------------------------------------------------------------
+
+// Compute `s_tile[0..br, 0..bc] = (Q[0..br, 0..dk] @ K[0..bc, 0..dk]^T) * scale`
+// using a 6x16 AVX2 FMA register-blocked micro-kernel with L1-resident `packed_b`.
+priv fn sdpa_qk_tile_f32(
+    slab: [f32],
+    q_off: u64,
+    q_rs: u64,
+    q_cs: u64,
+    k_off: u64,
+    k_rs: u64,
+    k_cs: u64,
+    br: u64,
+    bc: u64,
+    dk: u64,
+    scale: f32,
+    mut s_tile: [f32],
+    mut packed_b: [f32],
+) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let vscale = std.simd.f32x8.splat(scale)
+    let kc: u64 = 128
+
+    if dk == 0 {
+        let idx: u64 = 0
+        let total = br * bc
+        while idx < total {
+            s_tile[idx] = 0.0
+            idx += 1
+        }
+        return
+    }
+
+    let pc: u64 = 0
+    while pc < dk {
+        let p_end = sdpa_min_u64(pc + kc, dk)
+        let p_len = p_end - pc
+        let first_k = pc == 0
+        let last_k = p_end == dk
+
+        let j: u64 = 0
+        // --- 16-column panels (6x16 AVX2 FMA: 12 YMM accumulators) ---
+        while j + 16 <= bc {
+            // Pack K_tile[j..j+16, pc..p_end]^T -> packed_b[p * 16 + jj]
+            if k_cs == 1 {
+                let jj: u64 = 0
+                while jj < 16 {
+                    let k_row = k_off + (j + jj) * k_rs + pc
+                    let p: u64 = 0
+                    while p < p_len {
+                        packed_b[p * 16 + jj] = slab[k_row + p]
+                        p += 1
+                    }
+                    jj += 1
+                }
+            } else {
+                let jj: u64 = 0
+                while jj < 16 {
+                    let k_row = k_off + (j + jj) * k_rs + pc * k_cs
+                    let p: u64 = 0
+                    while p < p_len {
+                        packed_b[p * 16 + jj] = slab[k_row + p * k_cs]
+                        p += 1
+                    }
+                    jj += 1
+                }
+            }
+
+            let i: u64 = 0
+            while i + 6 <= br {
+                let c0_base = i * bc + j
+                let c1_base = c0_base + bc
+                let c2_base = c1_base + bc
+                let c3_base = c2_base + bc
+                let c4_base = c3_base + bc
+                let c5_base = c4_base + bc
+
+                let c00 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c0_base) }
+                let c01 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c0_base + 8) }
+                let c10 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c1_base) }
+                let c11 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c1_base + 8) }
+                let c20 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c2_base) }
+                let c21 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c2_base + 8) }
+                let c30 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c3_base) }
+                let c31 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c3_base + 8) }
+                let c40 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c4_base) }
+                let c41 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c4_base + 8) }
+                let c50 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c5_base) }
+                let c51 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c5_base + 8) }
+
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let q1_base = q0_base + q_rs
+                let q2_base = q1_base + q_rs
+                let q3_base = q2_base + q_rs
+                let q4_base = q3_base + q_rs
+                let q5_base = q4_base + q_rs
+
+                if q_cs == 1 {
+                    let p: u64 = 0
+                    while p < p_len {
+                        let bp = p * 16
+                        let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                        let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+
+                        let a0 = std.simd.f32x8.splat(slab[q0_base + p])
+                        c00 = std.simd.f32x8.fma(a0, b0, c00)
+                        c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                        let a1 = std.simd.f32x8.splat(slab[q1_base + p])
+                        c10 = std.simd.f32x8.fma(a1, b0, c10)
+                        c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                        let a2 = std.simd.f32x8.splat(slab[q2_base + p])
+                        c20 = std.simd.f32x8.fma(a2, b0, c20)
+                        c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                        let a3 = std.simd.f32x8.splat(slab[q3_base + p])
+                        c30 = std.simd.f32x8.fma(a3, b0, c30)
+                        c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                        let a4 = std.simd.f32x8.splat(slab[q4_base + p])
+                        c40 = std.simd.f32x8.fma(a4, b0, c40)
+                        c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                        let a5 = std.simd.f32x8.splat(slab[q5_base + p])
+                        c50 = std.simd.f32x8.fma(a5, b0, c50)
+                        c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                        p += 1
+                    }
+                } else {
+                    let p: u64 = 0
+                    while p < p_len {
+                        let bp = p * 16
+                        let po = p * q_cs
+                        let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                        let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+
+                        let a0 = std.simd.f32x8.splat(slab[q0_base + po])
+                        c00 = std.simd.f32x8.fma(a0, b0, c00)
+                        c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                        let a1 = std.simd.f32x8.splat(slab[q1_base + po])
+                        c10 = std.simd.f32x8.fma(a1, b0, c10)
+                        c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                        let a2 = std.simd.f32x8.splat(slab[q2_base + po])
+                        c20 = std.simd.f32x8.fma(a2, b0, c20)
+                        c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                        let a3 = std.simd.f32x8.splat(slab[q3_base + po])
+                        c30 = std.simd.f32x8.fma(a3, b0, c30)
+                        c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                        let a4 = std.simd.f32x8.splat(slab[q4_base + po])
+                        c40 = std.simd.f32x8.fma(a4, b0, c40)
+                        c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                        let a5 = std.simd.f32x8.splat(slab[q5_base + po])
+                        c50 = std.simd.f32x8.fma(a5, b0, c50)
+                        c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                        p += 1
+                    }
+                }
+
+                if last_k {
+                    c00 = std.simd.f32x8.mul(c00, vscale)
+                    c01 = std.simd.f32x8.mul(c01, vscale)
+                    c10 = std.simd.f32x8.mul(c10, vscale)
+                    c11 = std.simd.f32x8.mul(c11, vscale)
+                    c20 = std.simd.f32x8.mul(c20, vscale)
+                    c21 = std.simd.f32x8.mul(c21, vscale)
+                    c30 = std.simd.f32x8.mul(c30, vscale)
+                    c31 = std.simd.f32x8.mul(c31, vscale)
+                    c40 = std.simd.f32x8.mul(c40, vscale)
+                    c41 = std.simd.f32x8.mul(c41, vscale)
+                    c50 = std.simd.f32x8.mul(c50, vscale)
+                    c51 = std.simd.f32x8.mul(c51, vscale)
+                }
+
+                std.simd.f32x8.store_slice(c00, mut s_tile, c0_base)
+                std.simd.f32x8.store_slice(c01, mut s_tile, c0_base + 8)
+                std.simd.f32x8.store_slice(c10, mut s_tile, c1_base)
+                std.simd.f32x8.store_slice(c11, mut s_tile, c1_base + 8)
+                std.simd.f32x8.store_slice(c20, mut s_tile, c2_base)
+                std.simd.f32x8.store_slice(c21, mut s_tile, c2_base + 8)
+                std.simd.f32x8.store_slice(c30, mut s_tile, c3_base)
+                std.simd.f32x8.store_slice(c31, mut s_tile, c3_base + 8)
+                std.simd.f32x8.store_slice(c40, mut s_tile, c4_base)
+                std.simd.f32x8.store_slice(c41, mut s_tile, c4_base + 8)
+                std.simd.f32x8.store_slice(c50, mut s_tile, c5_base)
+                std.simd.f32x8.store_slice(c51, mut s_tile, c5_base + 8)
+
+                i += 6
+            }
+
+            while i < br {
+                let c0_base = i * bc + j
+                let c00 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c0_base) }
+                let c01 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c0_base + 8) }
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let p: u64 = 0
+                while p < p_len {
+                    let bp = p * 16
+                    let a0 = std.simd.f32x8.splat(slab[q0_base + p * q_cs])
+                    c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp), c00)
+                    c01 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp + 8), c01)
+                    p += 1
+                }
+                if last_k {
+                    c00 = std.simd.f32x8.mul(c00, vscale)
+                    c01 = std.simd.f32x8.mul(c01, vscale)
+                }
+                std.simd.f32x8.store_slice(c00, mut s_tile, c0_base)
+                std.simd.f32x8.store_slice(c01, mut s_tile, c0_base + 8)
+                i += 1
+            }
+
+            j += 16
+        }
+
+        // --- 8-column tail panel ---
+        if j + 8 <= bc {
+            let jj: u64 = 0
+            while jj < 8 {
+                let k_row = k_off + (j + jj) * k_rs + pc * k_cs
+                let p: u64 = 0
+                while p < p_len {
+                    packed_b[p * 8 + jj] = slab[k_row + p * k_cs]
+                    p += 1
+                }
+                jj += 1
+            }
+            let i: u64 = 0
+            while i < br {
+                let c0_base = i * bc + j
+                let c00 = if first_k { zero } else { std.simd.f32x8.load_slice(s_tile, c0_base) }
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let p: u64 = 0
+                while p < p_len {
+                    let a0 = std.simd.f32x8.splat(slab[q0_base + p * q_cs])
+                    c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, p * 8), c00)
+                    p += 1
+                }
+                if last_k {
+                    c00 = std.simd.f32x8.mul(c00, vscale)
+                }
+                std.simd.f32x8.store_slice(c00, mut s_tile, c0_base)
+                i += 1
+            }
+            j += 8
+        }
+
+        // --- Scalar remainder columns (bc % 8) ---
+        while j < bc {
+            let k_row = k_off + j * k_rs + pc * k_cs
+            let i: u64 = 0
+            while i < br {
+                let acc: f32 = if first_k { 0.0 } else { s_tile[i * bc + j] }
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let p: u64 = 0
+                while p < p_len {
+                    acc += slab[q0_base + p * q_cs] * slab[k_row + p * k_cs]
+                    p += 1
+                }
+                s_tile[i * bc + j] = if last_k { acc * scale } else { acc }
+                i += 1
+            }
+            j += 1
+        }
+
+        pc = p_end
+    }
+}
+
+// Compute `O[0..br, 0..dv] = diag(alpha) * O[0..br, 0..dv] + P_tile[0..br, 0..bc] @ V[0..bc, 0..dv]`
+// using a 6x16 AVX2 FMA micro-kernel with L1-resident `packed_b`.
+priv fn sdpa_pv_tile_f32(
+    mut slab: [f32],
+    p_tile: [f32],
+    v_off: u64,
+    v_rs: u64,
+    v_cs: u64,
+    o_off: u64,
+    dv: u64,
+    br: u64,
+    bc: u64,
+    first_tile: bool,
+    row_alpha: [f32],
+    mut packed_b: [f32],
+) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let j: u64 = 0
+
+    // --- 16-column panels (6x16 AVX2 FMA: 12 YMM accumulators) ---
+    while j + 16 <= dv {
+        // Pack V[0..bc, j..j+16] into contiguous `packed_b[p * 16 .. p * 16 + 16]`
+        if v_cs == 1 {
+            let p: u64 = 0
+            while p < bc {
+                let v_row = v_off + p * v_rs + j
+                let dst_p = p * 16
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, v_row), mut packed_b, dst_p)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, v_row + 8), mut packed_b, dst_p + 8)
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < bc {
+                let v_row = v_off + p * v_rs + j * v_cs
+                let dst_p = p * 16
+                let jj: u64 = 0
+                while jj < 16 {
+                    packed_b[dst_p + jj] = slab[v_row + jj * v_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+
+        let i: u64 = 0
+        while i + 6 <= br {
+            let c0_base = o_off + i * dv + j
+            let c1_base = c0_base + dv
+            let c2_base = c1_base + dv
+            let c3_base = c2_base + dv
+            let c4_base = c3_base + dv
+            let c5_base = c4_base + dv
+
+            let c00 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c0_base), std.simd.f32x8.splat(row_alpha[i]))
+            }
+            let c01 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c0_base + 8), std.simd.f32x8.splat(row_alpha[i]))
+            }
+            let c10 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c1_base), std.simd.f32x8.splat(row_alpha[i + 1]))
+            }
+            let c11 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c1_base + 8), std.simd.f32x8.splat(row_alpha[i + 1]))
+            }
+            let c20 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c2_base), std.simd.f32x8.splat(row_alpha[i + 2]))
+            }
+            let c21 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c2_base + 8), std.simd.f32x8.splat(row_alpha[i + 2]))
+            }
+            let c30 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c3_base), std.simd.f32x8.splat(row_alpha[i + 3]))
+            }
+            let c31 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c3_base + 8), std.simd.f32x8.splat(row_alpha[i + 3]))
+            }
+            let c40 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c4_base), std.simd.f32x8.splat(row_alpha[i + 4]))
+            }
+            let c41 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c4_base + 8), std.simd.f32x8.splat(row_alpha[i + 4]))
+            }
+            let c50 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c5_base), std.simd.f32x8.splat(row_alpha[i + 5]))
+            }
+            let c51 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c5_base + 8), std.simd.f32x8.splat(row_alpha[i + 5]))
+            }
+
+            let p0_base = i * bc
+            let p1_base = p0_base + bc
+            let p2_base = p1_base + bc
+            let p3_base = p2_base + bc
+            let p4_base = p3_base + bc
+            let p5_base = p4_base + bc
+
+            let p: u64 = 0
+            while p < bc {
+                let bp = p * 16
+                let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+
+                let a0 = std.simd.f32x8.splat(p_tile[p0_base + p])
+                c00 = std.simd.f32x8.fma(a0, b0, c00)
+                c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                let a1 = std.simd.f32x8.splat(p_tile[p1_base + p])
+                c10 = std.simd.f32x8.fma(a1, b0, c10)
+                c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                let a2 = std.simd.f32x8.splat(p_tile[p2_base + p])
+                c20 = std.simd.f32x8.fma(a2, b0, c20)
+                c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                let a3 = std.simd.f32x8.splat(p_tile[p3_base + p])
+                c30 = std.simd.f32x8.fma(a3, b0, c30)
+                c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                let a4 = std.simd.f32x8.splat(p_tile[p4_base + p])
+                c40 = std.simd.f32x8.fma(a4, b0, c40)
+                c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                let a5 = std.simd.f32x8.splat(p_tile[p5_base + p])
+                c50 = std.simd.f32x8.fma(a5, b0, c50)
+                c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                p += 1
+            }
+
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            std.simd.f32x8.store_slice(c10, mut slab, c1_base)
+            std.simd.f32x8.store_slice(c11, mut slab, c1_base + 8)
+            std.simd.f32x8.store_slice(c20, mut slab, c2_base)
+            std.simd.f32x8.store_slice(c21, mut slab, c2_base + 8)
+            std.simd.f32x8.store_slice(c30, mut slab, c3_base)
+            std.simd.f32x8.store_slice(c31, mut slab, c3_base + 8)
+            std.simd.f32x8.store_slice(c40, mut slab, c4_base)
+            std.simd.f32x8.store_slice(c41, mut slab, c4_base + 8)
+            std.simd.f32x8.store_slice(c50, mut slab, c5_base)
+            std.simd.f32x8.store_slice(c51, mut slab, c5_base + 8)
+
+            i += 6
+        }
+
+        while i < br {
+            let c0_base = o_off + i * dv + j
+            let c00 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c0_base), std.simd.f32x8.splat(row_alpha[i]))
+            }
+            let c01 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c0_base + 8), std.simd.f32x8.splat(row_alpha[i]))
+            }
+            let p0_base = i * bc
+            let p: u64 = 0
+            while p < bc {
+                let bp = p * 16
+                let a0 = std.simd.f32x8.splat(p_tile[p0_base + p])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp), c00)
+                c01 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp + 8), c01)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            i += 1
+        }
+
+        j += 16
+    }
+
+    // --- 8-column tail panel ---
+    if j + 8 <= dv {
+        if v_cs == 1 {
+            let p: u64 = 0
+            while p < bc {
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.load_slice(slab, v_off + p * v_rs + j),
+                    mut packed_b,
+                    p * 8,
+                )
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < bc {
+                let v_row = v_off + p * v_rs + j * v_cs
+                let jj: u64 = 0
+                while jj < 8 {
+                    packed_b[p * 8 + jj] = slab[v_row + jj * v_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+        let i: u64 = 0
+        while i < br {
+            let c0_base = o_off + i * dv + j
+            let c00 = if first_tile { zero } else {
+                std.simd.f32x8.mul(std.simd.f32x8.load_slice(slab, c0_base), std.simd.f32x8.splat(row_alpha[i]))
+            }
+            let p0_base = i * bc
+            let p: u64 = 0
+            while p < bc {
+                let a0 = std.simd.f32x8.splat(p_tile[p0_base + p])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, p * 8), c00)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            i += 1
+        }
+        j += 8
+    }
+
+    // --- Scalar remainder columns (dv % 8) ---
+    while j < dv {
+        let i: u64 = 0
+        while i < br {
+            let c_pos = o_off + i * dv + j
+            let acc: f32 = if first_tile { 0.0 } else { slab[c_pos] * row_alpha[i] }
+            let p0_base = i * bc
+            let p: u64 = 0
+            while p < bc {
+                acc += p_tile[p0_base + p] * slab[v_off + p * v_rs + j * v_cs]
+                p += 1
+            }
+            slab[c_pos] = acc
+            i += 1
+        }
+        j += 1
+    }
+}
+
+priv fn sdpa_tile_all_masked_f32(
+    slab: [f32],
+    m_head: u64,
+    q_start: u64,
+    k_start: u64,
+    m_rs: u64,
+    m_cs: u64,
+    br: u64,
+    bc: u64,
+) -> bool {
+    let r_limit: u64 = if m_rs == 0 { 1 } else { br }
+    if m_cs == 1 {
+        if slab[m_head + q_start * m_rs + k_start] == 0.0 {
+            return false
+        }
+        let v_zero = std.simd.f32x8.splat(0.0)
+        let v_one = std.simd.f32x8.splat(1.0)
+        let r: u64 = 0
+        while r < r_limit {
+            let m_row = m_head + (q_start + r) * m_rs + k_start
+            let v_has_zero = v_zero
+            let c: u64 = 0
+            while c + 8 <= bc {
+                let vm = std.simd.f32x8.load_slice(slab, m_row + c)
+                v_has_zero = std.simd.f32x8.select(vm == v_zero, v_one, v_has_zero)
+                c += 8
+            }
+            if std.simd.f32x8.reduce_max(v_has_zero) != 0.0 {
+                return false
+            }
+            while c < bc {
+                if slab[m_row + c] == 0.0 {
+                    return false
+                }
+                c += 1
+            }
+            r += 1
+        }
+        true
+    } else if m_cs == 0 {
+        let r: u64 = 0
+        while r < r_limit {
+            if slab[m_head + (q_start + r) * m_rs] == 0.0 {
+                return false
+            }
+            r += 1
+        }
+        true
+    } else {
+        let r: u64 = 0
+        while r < r_limit {
+            let m_row = m_head + (q_start + r) * m_rs + k_start * m_cs
+            let c: u64 = 0
+            while c < bc {
+                if slab[m_row + c * m_cs] == 0.0 {
+                    return false
+                }
+                c += 1
+            }
+            r += 1
+        }
+        true
+    }
+}
+
+priv fn cpu_sdpa_fwd_f32(
+    mut slab: [f32],
+    q_base: u64,
+    ql: bloodspark.layout.Layout,
+    k_base: u64,
+    kl: bloodspark.layout.Layout,
+    v_base: u64,
+    vl: bloodspark.layout.Layout,
+    has_mask: bool,
+    m_base: u64,
+    ml: bloodspark.layout.Layout,
+    o_base: u64,
+    save_lse: bool,
+    lse_base: u64,
+    meta: SdpaMeta,
+) {
+    let br_cap: u64 = 64
+    let bc_cap: u64 = 64
+    let s_tile: [f32; 4096] = [0.0; 4096]
+    let packed_b: [f32; 2048] = [0.0; 2048]
+    let row_m: [f32; 64] = [0.0; 64]
+    let row_l: [f32; 64] = [0.0; 64]
+    let row_alpha: [f32; 64] = [0.0; 64]
+
+    let scale: f32 = if meta.dk > 0 { (1.0 / std.f64.sqrt(meta.dk.to_f64())).to_f32() } else { 0.0 }
+    let neg_inf = std.f32.NEG_INFINITY
+    let v_zero = std.simd.f32x8.splat(0.0)
+    let v_neg_inf = std.simd.f32x8.splat(neg_inf)
+
+    let qs0 = if ql.shape[0] == 1 { 0 } else { ql.strides[0] }
+    let qs1 = if ql.shape[1] == 1 { 0 } else { ql.strides[1] }
+    let q_rs = ql.strides[2]
+    let q_cs = ql.strides[3]
+
+    let ks0 = if kl.shape[0] == 1 { 0 } else { kl.strides[0] }
+    let ks1 = if kl.shape[1] == 1 { 0 } else { kl.strides[1] }
+    let k_rs = kl.strides[2]
+    let k_cs = kl.strides[3]
+
+    let vs0 = if vl.shape[0] == 1 { 0 } else { vl.strides[0] }
+    let vs1 = if vl.shape[1] == 1 { 0 } else { vl.strides[1] }
+    let v_rs = vl.strides[2]
+    let v_cs = vl.strides[3]
+
+    let ms0 = ml.strides[0]
+    let ms1 = ml.strides[1]
+    let m_rs = ml.strides[2]
+    let m_cs = ml.strides[3]
+
+    let o_head_stride = meta.tq * meta.dv
+    let o_batch_stride = meta.h * o_head_stride
+    let lse_head_stride = meta.tq
+    let lse_batch_stride = meta.h * lse_head_stride
+
+    let b: u64 = 0
+    while b < meta.b {
+        let h: u64 = 0
+        while h < meta.h {
+            let q_head = q_base + ql.offset + b * qs0 + h * qs1
+            let k_head = k_base + kl.offset + b * ks0 + h * ks1
+            let v_head = v_base + vl.offset + b * vs0 + h * vs1
+            let m_head = m_base + ml.offset + b * ms0 + h * ms1
+            let o_head = o_base + b * o_batch_stride + h * o_head_stride
+            let lse_head = lse_base + b * lse_batch_stride + h * lse_head_stride
+
+            let q_start: u64 = 0
+            while q_start < meta.tq {
+                let br = sdpa_min_u64(br_cap, meta.tq - q_start)
+                let q_tile_off = q_head + q_start * q_rs
+                let o_tile_off = o_head + q_start * meta.dv
+
+                let has_seen_tile: bool = false
+                let k_start: u64 = 0
+                while k_start < meta.tk {
+                    let bc = sdpa_min_u64(bc_cap, meta.tk - k_start)
+                    if has_mask && sdpa_tile_all_masked_f32(slab, m_head, q_start, k_start, m_rs, m_cs, br, bc) {
+                        k_start += bc
+                        continue
+                    }
+                    let first_tile = !has_seen_tile
+                    has_seen_tile = true
+                    let k_tile_off = k_head + k_start * k_rs
+                    let v_tile_off = v_head + k_start * v_rs
+
+                    // Stage 1: S_tile = (Q_tile @ K_tile^T) * scale
+                    sdpa_qk_tile_f32(
+                        slab,
+                        q_tile_off,
+                        q_rs,
+                        q_cs,
+                        k_tile_off,
+                        k_rs,
+                        k_cs,
+                        br,
+                        bc,
+                        meta.dk,
+                        scale,
+                        mut s_tile,
+                        mut packed_b,
+                    )
+
+                    // Stage 2: Mask + Online Softmax (in-place S_tile -> P_tile)
+                    let r: u64 = 0
+                    while r < br {
+                        let s_row = r * bc
+
+                        if has_mask {
+                            let m_row = m_head + (q_start + r) * m_rs + k_start * m_cs
+                            if m_cs == 1 {
+                                let c: u64 = 0
+                                while c + 8 <= bc {
+                                    let vm = std.simd.f32x8.load_slice(slab, m_row + c)
+                                    let vs = std.simd.f32x8.load_slice(s_tile, s_row + c)
+                                    std.simd.f32x8.store_slice(
+                                        std.simd.f32x8.select(vm == v_zero, vs, v_neg_inf),
+                                        mut s_tile,
+                                        s_row + c,
+                                    )
+                                    c += 8
+                                }
+                                while c < bc {
+                                    if slab[m_row + c] != 0.0 {
+                                        s_tile[s_row + c] = neg_inf
+                                    }
+                                    c += 1
+                                }
+                            } else if m_cs == 0 {
+                                if slab[m_row] != 0.0 {
+                                    let c: u64 = 0
+                                    while c + 8 <= bc {
+                                        std.simd.f32x8.store_slice(v_neg_inf, mut s_tile, s_row + c)
+                                        c += 8
+                                    }
+                                    while c < bc {
+                                        s_tile[s_row + c] = neg_inf
+                                        c += 1
+                                    }
+                                }
+                            } else {
+                                let c: u64 = 0
+                                while c < bc {
+                                    if slab[m_row + c * m_cs] != 0.0 {
+                                        s_tile[s_row + c] = neg_inf
+                                    }
+                                    c += 1
+                                }
+                            }
+                        }
+
+                        // Row max over bc elements (AVX2)
+                        let vmax = v_neg_inf
+                        let c: u64 = 0
+                        while c + 8 <= bc {
+                            vmax = sdpa_simd_max_f32x8(vmax, std.simd.f32x8.load_slice(s_tile, s_row + c))
+                            c += 8
+                        }
+                        let m_tile = std.simd.f32x8.reduce_max(vmax)
+                        while c < bc {
+                            m_tile = sdpa_max_f32(m_tile, s_tile[s_row + c])
+                            c += 1
+                        }
+
+                        if m_tile == neg_inf {
+                            // Entire tile row is masked out: P_tile row = 0, keep previous stats
+                            let cz: u64 = 0
+                            while cz + 8 <= bc {
+                                std.simd.f32x8.store_slice(v_zero, mut s_tile, s_row + cz)
+                                cz += 8
+                            }
+                            while cz < bc {
+                                s_tile[s_row + cz] = 0.0
+                                cz += 1
+                            }
+                            if first_tile {
+                                row_m[r] = neg_inf
+                                row_l[r] = 0.0
+                                row_alpha[r] = 0.0
+                            } else {
+                                row_alpha[r] = 1.0
+                            }
+                        } else {
+                            let m_new = if first_tile { m_tile } else { sdpa_max_f32(row_m[r], m_tile) }
+                            let alpha: f32 = if first_tile || row_m[r] == neg_inf {
+                                0.0
+                            } else {
+                                std.f32.exp(row_m[r] - m_new)
+                            }
+                            let vm_new = std.simd.f32x8.splat(m_new)
+                            let vsum = v_zero
+                            let ce: u64 = 0
+                            while ce + 8 <= bc {
+                                let vs = std.simd.f32x8.load_slice(s_tile, s_row + ce)
+                                let ve = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(vs, vm_new))
+                                std.simd.f32x8.store_slice(ve, mut s_tile, s_row + ce)
+                                vsum = std.simd.f32x8.add(vsum, ve)
+                                ce += 8
+                            }
+                            let l_tile = std.simd.f32x8.reduce_add(vsum)
+                            while ce < bc {
+                                let ev = std.f32.exp(s_tile[s_row + ce] - m_new)
+                                s_tile[s_row + ce] = ev
+                                l_tile += ev
+                                ce += 1
+                            }
+                            row_m[r] = m_new
+                            row_l[r] = if first_tile { l_tile } else { row_l[r] * alpha + l_tile }
+                            row_alpha[r] = alpha
+                        }
+                        r += 1
+                    }
+
+                    // Stage 3: O_tile = diag(alpha) * O_tile + P_tile @ V_tile
+                    sdpa_pv_tile_f32(
+                        mut slab,
+                        s_tile,
+                        v_tile_off,
+                        v_rs,
+                        v_cs,
+                        o_tile_off,
+                        meta.dv,
+                        br,
+                        bc,
+                        first_tile,
+                        row_alpha,
+                        mut packed_b,
+                    )
+
+                    k_start += bc
+                }
+
+                // Final row normalization: O[r, :] *= 1 / row_l[r] (+ optional logsumexp L)
+                if !has_seen_tile {
+                    let vnan = std.simd.f32x8.splat(std.f32.NAN)
+                    let r: u64 = 0
+                    while r < br {
+                        let o_row = o_tile_off + r * meta.dv
+                        let d: u64 = 0
+                        while d + 8 <= meta.dv {
+                            std.simd.f32x8.store_slice(vnan, mut slab, o_row + d)
+                            d += 8
+                        }
+                        while d < meta.dv {
+                            slab[o_row + d] = std.f32.NAN
+                            d += 1
+                        }
+                        if save_lse {
+                            slab[lse_head + q_start + r] = neg_inf
+                        }
+                        r += 1
+                    }
+                } else {
+                    let r: u64 = 0
+                    while r < br {
+                        let inv_l: f32 = if row_l[r] == 0.0 { std.f32.NAN } else { 1.0 / row_l[r] }
+                        let vinv = std.simd.f32x8.splat(inv_l)
+                        let o_row = o_tile_off + r * meta.dv
+                        let d: u64 = 0
+                        while d + 8 <= meta.dv {
+                            let vo = std.simd.f32x8.load_slice(slab, o_row + d)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.mul(vo, vinv), mut slab, o_row + d)
+                            d += 8
+                        }
+                        while d < meta.dv {
+                            slab[o_row + d] = slab[o_row + d] * inv_l
+                            d += 1
+                        }
+                        if save_lse {
+                            slab[lse_head + q_start + r] = if row_l[r] == 0.0 {
+                                neg_inf
+                            } else {
+                                row_m[r] + std.f32.ln(row_l[r])
+                            }
+                        }
+                        r += 1
+                    }
+                }
+
+                q_start += br
+            }
+
+            h += 1
+        }
+        b += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused AVX2 FMA FlashAttention-2 Forward Kernel (f64)
+// ---------------------------------------------------------------------------
+
+priv fn sdpa_qk_tile_f64(
+    slab: [f64],
+    q_off: u64,
+    q_rs: u64,
+    q_cs: u64,
+    k_off: u64,
+    k_rs: u64,
+    k_cs: u64,
+    br: u64,
+    bc: u64,
+    dk: u64,
+    scale: f64,
+    mut s_tile: [f64],
+    mut packed_b: [f64],
+) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let vscale = std.simd.f64x4.splat(scale)
+    let kc: u64 = 64
+
+    if dk == 0 {
+        let idx: u64 = 0
+        let total = br * bc
+        while idx < total {
+            s_tile[idx] = 0.0
+            idx += 1
+        }
+        return
+    }
+
+    let pc: u64 = 0
+    while pc < dk {
+        let p_end = sdpa_min_u64(pc + kc, dk)
+        let p_len = p_end - pc
+        let first_k = pc == 0
+        let last_k = p_end == dk
+
+        let j: u64 = 0
+        // --- 8-column panels (4x8 AVX2 FMA: 8 YMM accumulators) ---
+        while j + 8 <= bc {
+            let jj: u64 = 0
+            while jj < 8 {
+                let k_row = k_off + (j + jj) * k_rs + pc * k_cs
+                let p: u64 = 0
+                while p < p_len {
+                    packed_b[p * 8 + jj] = slab[k_row + p * k_cs]
+                    p += 1
+                }
+                jj += 1
+            }
+
+            let i: u64 = 0
+            while i + 4 <= br {
+                let c0_base = i * bc + j
+                let c1_base = c0_base + bc
+                let c2_base = c1_base + bc
+                let c3_base = c2_base + bc
+
+                let c00 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c0_base) }
+                let c01 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c0_base + 4) }
+                let c10 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c1_base) }
+                let c11 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c1_base + 4) }
+                let c20 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c2_base) }
+                let c21 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c2_base + 4) }
+                let c30 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c3_base) }
+                let c31 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c3_base + 4) }
+
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let q1_base = q0_base + q_rs
+                let q2_base = q1_base + q_rs
+                let q3_base = q2_base + q_rs
+
+                let p: u64 = 0
+                while p < p_len {
+                    let bp = p * 8
+                    let po = p * q_cs
+                    let b0 = std.simd.f64x4.load_slice(packed_b, bp)
+                    let b1 = std.simd.f64x4.load_slice(packed_b, bp + 4)
+
+                    let a0 = std.simd.f64x4.splat(slab[q0_base + po])
+                    c00 = std.simd.f64x4.fma(a0, b0, c00)
+                    c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                    let a1 = std.simd.f64x4.splat(slab[q1_base + po])
+                    c10 = std.simd.f64x4.fma(a1, b0, c10)
+                    c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                    let a2 = std.simd.f64x4.splat(slab[q2_base + po])
+                    c20 = std.simd.f64x4.fma(a2, b0, c20)
+                    c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                    let a3 = std.simd.f64x4.splat(slab[q3_base + po])
+                    c30 = std.simd.f64x4.fma(a3, b0, c30)
+                    c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                    p += 1
+                }
+
+                if last_k {
+                    c00 = std.simd.f64x4.mul(c00, vscale)
+                    c01 = std.simd.f64x4.mul(c01, vscale)
+                    c10 = std.simd.f64x4.mul(c10, vscale)
+                    c11 = std.simd.f64x4.mul(c11, vscale)
+                    c20 = std.simd.f64x4.mul(c20, vscale)
+                    c21 = std.simd.f64x4.mul(c21, vscale)
+                    c30 = std.simd.f64x4.mul(c30, vscale)
+                    c31 = std.simd.f64x4.mul(c31, vscale)
+                }
+
+                std.simd.f64x4.store_slice(c00, mut s_tile, c0_base)
+                std.simd.f64x4.store_slice(c01, mut s_tile, c0_base + 4)
+                std.simd.f64x4.store_slice(c10, mut s_tile, c1_base)
+                std.simd.f64x4.store_slice(c11, mut s_tile, c1_base + 4)
+                std.simd.f64x4.store_slice(c20, mut s_tile, c2_base)
+                std.simd.f64x4.store_slice(c21, mut s_tile, c2_base + 4)
+                std.simd.f64x4.store_slice(c30, mut s_tile, c3_base)
+                std.simd.f64x4.store_slice(c31, mut s_tile, c3_base + 4)
+
+                i += 4
+            }
+
+            while i < br {
+                let c0_base = i * bc + j
+                let c00 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c0_base) }
+                let c01 = if first_k { zero } else { std.simd.f64x4.load_slice(s_tile, c0_base + 4) }
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let p: u64 = 0
+                while p < p_len {
+                    let bp = p * 8
+                    let a0 = std.simd.f64x4.splat(slab[q0_base + p * q_cs])
+                    c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp), c00)
+                    c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp + 4), c01)
+                    p += 1
+                }
+                if last_k {
+                    c00 = std.simd.f64x4.mul(c00, vscale)
+                    c01 = std.simd.f64x4.mul(c01, vscale)
+                }
+                std.simd.f64x4.store_slice(c00, mut s_tile, c0_base)
+                std.simd.f64x4.store_slice(c01, mut s_tile, c0_base + 4)
+                i += 1
+            }
+
+            j += 8
+        }
+
+        // --- Scalar remainder columns (bc % 8) ---
+        while j < bc {
+            let k_row = k_off + j * k_rs + pc * k_cs
+            let i: u64 = 0
+            while i < br {
+                let acc: f64 = if first_k { 0.0 } else { s_tile[i * bc + j] }
+                let q0_base = q_off + i * q_rs + pc * q_cs
+                let p: u64 = 0
+                while p < p_len {
+                    acc += slab[q0_base + p * q_cs] * slab[k_row + p * k_cs]
+                    p += 1
+                }
+                s_tile[i * bc + j] = if last_k { acc * scale } else { acc }
+                i += 1
+            }
+            j += 1
+        }
+
+        pc = p_end
+    }
+}
+
+priv fn sdpa_pv_tile_f64(
+    mut slab: [f64],
+    p_tile: [f64],
+    v_off: u64,
+    v_rs: u64,
+    v_cs: u64,
+    o_off: u64,
+    dv: u64,
+    br: u64,
+    bc: u64,
+    first_tile: bool,
+    row_alpha: [f64],
+    mut packed_b: [f64],
+) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let j: u64 = 0
+
+    while j + 8 <= dv {
+        if v_cs == 1 {
+            let p: u64 = 0
+            while p < bc {
+                let v_row = v_off + p * v_rs + j
+                let dst_p = p * 8
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(slab, v_row), mut packed_b, dst_p)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(slab, v_row + 4), mut packed_b, dst_p + 4)
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < bc {
+                let v_row = v_off + p * v_rs + j * v_cs
+                let dst_p = p * 8
+                let jj: u64 = 0
+                while jj < 8 {
+                    packed_b[dst_p + jj] = slab[v_row + jj * v_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+
+        let i: u64 = 0
+        while i + 4 <= br {
+            let c0_base = o_off + i * dv + j
+            let c1_base = c0_base + dv
+            let c2_base = c1_base + dv
+            let c3_base = c2_base + dv
+
+            let c00 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c0_base), std.simd.f64x4.splat(row_alpha[i]))
+            }
+            let c01 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c0_base + 4), std.simd.f64x4.splat(row_alpha[i]))
+            }
+            let c10 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c1_base), std.simd.f64x4.splat(row_alpha[i + 1]))
+            }
+            let c11 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c1_base + 4), std.simd.f64x4.splat(row_alpha[i + 1]))
+            }
+            let c20 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c2_base), std.simd.f64x4.splat(row_alpha[i + 2]))
+            }
+            let c21 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c2_base + 4), std.simd.f64x4.splat(row_alpha[i + 2]))
+            }
+            let c30 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c3_base), std.simd.f64x4.splat(row_alpha[i + 3]))
+            }
+            let c31 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c3_base + 4), std.simd.f64x4.splat(row_alpha[i + 3]))
+            }
+
+            let p0_base = i * bc
+            let p1_base = p0_base + bc
+            let p2_base = p1_base + bc
+            let p3_base = p2_base + bc
+
+            let p: u64 = 0
+            while p < bc {
+                let bp = p * 8
+                let b0 = std.simd.f64x4.load_slice(packed_b, bp)
+                let b1 = std.simd.f64x4.load_slice(packed_b, bp + 4)
+
+                let a0 = std.simd.f64x4.splat(p_tile[p0_base + p])
+                c00 = std.simd.f64x4.fma(a0, b0, c00)
+                c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+                let a1 = std.simd.f64x4.splat(p_tile[p1_base + p])
+                c10 = std.simd.f64x4.fma(a1, b0, c10)
+                c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+                let a2 = std.simd.f64x4.splat(p_tile[p2_base + p])
+                c20 = std.simd.f64x4.fma(a2, b0, c20)
+                c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+                let a3 = std.simd.f64x4.splat(p_tile[p3_base + p])
+                c30 = std.simd.f64x4.fma(a3, b0, c30)
+                c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+                p += 1
+            }
+
+            std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+            std.simd.f64x4.store_slice(c01, mut slab, c0_base + 4)
+            std.simd.f64x4.store_slice(c10, mut slab, c1_base)
+            std.simd.f64x4.store_slice(c11, mut slab, c1_base + 4)
+            std.simd.f64x4.store_slice(c20, mut slab, c2_base)
+            std.simd.f64x4.store_slice(c21, mut slab, c2_base + 4)
+            std.simd.f64x4.store_slice(c30, mut slab, c3_base)
+            std.simd.f64x4.store_slice(c31, mut slab, c3_base + 4)
+
+            i += 4
+        }
+
+        while i < br {
+            let c0_base = o_off + i * dv + j
+            let c00 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c0_base), std.simd.f64x4.splat(row_alpha[i]))
+            }
+            let c01 = if first_tile { zero } else {
+                std.simd.f64x4.mul(std.simd.f64x4.load_slice(slab, c0_base + 4), std.simd.f64x4.splat(row_alpha[i]))
+            }
+            let p0_base = i * bc
+            let p: u64 = 0
+            while p < bc {
+                let bp = p * 8
+                let a0 = std.simd.f64x4.splat(p_tile[p0_base + p])
+                c00 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp), c00)
+                c01 = std.simd.f64x4.fma(a0, std.simd.f64x4.load_slice(packed_b, bp + 4), c01)
+                p += 1
+            }
+            std.simd.f64x4.store_slice(c00, mut slab, c0_base)
+            std.simd.f64x4.store_slice(c01, mut slab, c0_base + 4)
+            i += 1
+        }
+
+        j += 8
+    }
+
+    while j < dv {
+        let i: u64 = 0
+        while i < br {
+            let c_pos = o_off + i * dv + j
+            let acc: f64 = if first_tile { 0.0 } else { slab[c_pos] * row_alpha[i] }
+            let p0_base = i * bc
+            let p: u64 = 0
+            while p < bc {
+                acc += p_tile[p0_base + p] * slab[v_off + p * v_rs + j * v_cs]
+                p += 1
+            }
+            slab[c_pos] = acc
+            i += 1
+        }
+        j += 1
+    }
+}
+
+priv fn sdpa_tile_all_masked_f64(
+    slab: [f64],
+    m_head: u64,
+    q_start: u64,
+    k_start: u64,
+    m_rs: u64,
+    m_cs: u64,
+    br: u64,
+    bc: u64,
+) -> bool {
+    let r_limit: u64 = if m_rs == 0 { 1 } else { br }
+    if m_cs == 0 {
+        let r: u64 = 0
+        while r < r_limit {
+            if slab[m_head + (q_start + r) * m_rs] == 0.0 {
+                return false
+            }
+            r += 1
+        }
+        true
+    } else {
+        let r: u64 = 0
+        while r < r_limit {
+            let m_row = m_head + (q_start + r) * m_rs + k_start * m_cs
+            let c: u64 = 0
+            while c < bc {
+                if slab[m_row + c * m_cs] == 0.0 {
+                    return false
+                }
+                c += 1
+            }
+            r += 1
+        }
+        true
+    }
+}
+
+priv fn cpu_sdpa_fwd_f64(
+    mut slab: [f64],
+    q_base: u64,
+    ql: bloodspark.layout.Layout,
+    k_base: u64,
+    kl: bloodspark.layout.Layout,
+    v_base: u64,
+    vl: bloodspark.layout.Layout,
+    has_mask: bool,
+    m_base: u64,
+    ml: bloodspark.layout.Layout,
+    o_base: u64,
+    save_lse: bool,
+    lse_base: u64,
+    meta: SdpaMeta,
+) {
+    let br_cap: u64 = 32
+    let bc_cap: u64 = 32
+    let s_tile: [f64; 1024] = [0.0; 1024]
+    let packed_b: [f64; 512] = [0.0; 512]
+    let row_m: [f64; 32] = [0.0; 32]
+    let row_l: [f64; 32] = [0.0; 32]
+    let row_alpha: [f64; 32] = [0.0; 32]
+
+    let scale: f64 = if meta.dk > 0 { 1.0 / std.f64.sqrt(meta.dk.to_f64()) } else { 0.0 }
+    let neg_inf = std.f64.NEG_INFINITY
+
+    let qs0 = if ql.shape[0] == 1 { 0 } else { ql.strides[0] }
+    let qs1 = if ql.shape[1] == 1 { 0 } else { ql.strides[1] }
+    let q_rs = ql.strides[2]
+    let q_cs = ql.strides[3]
+
+    let ks0 = if kl.shape[0] == 1 { 0 } else { kl.strides[0] }
+    let ks1 = if kl.shape[1] == 1 { 0 } else { kl.strides[1] }
+    let k_rs = kl.strides[2]
+    let k_cs = kl.strides[3]
+
+    let vs0 = if vl.shape[0] == 1 { 0 } else { vl.strides[0] }
+    let vs1 = if vl.shape[1] == 1 { 0 } else { vl.strides[1] }
+    let v_rs = vl.strides[2]
+    let v_cs = vl.strides[3]
+
+    let ms0 = ml.strides[0]
+    let ms1 = ml.strides[1]
+    let m_rs = ml.strides[2]
+    let m_cs = ml.strides[3]
+
+    let o_head_stride = meta.tq * meta.dv
+    let o_batch_stride = meta.h * o_head_stride
+    let lse_head_stride = meta.tq
+    let lse_batch_stride = meta.h * lse_head_stride
+
+    let b: u64 = 0
+    while b < meta.b {
+        let h: u64 = 0
+        while h < meta.h {
+            let q_head = q_base + ql.offset + b * qs0 + h * qs1
+            let k_head = k_base + kl.offset + b * ks0 + h * ks1
+            let v_head = v_base + vl.offset + b * vs0 + h * vs1
+            let m_head = m_base + ml.offset + b * ms0 + h * ms1
+            let o_head = o_base + b * o_batch_stride + h * o_head_stride
+            let lse_head = lse_base + b * lse_batch_stride + h * lse_head_stride
+
+            let q_start: u64 = 0
+            while q_start < meta.tq {
+                let br = sdpa_min_u64(br_cap, meta.tq - q_start)
+                let q_tile_off = q_head + q_start * q_rs
+                let o_tile_off = o_head + q_start * meta.dv
+
+                let has_seen_tile: bool = false
+                let k_start: u64 = 0
+                while k_start < meta.tk {
+                    let bc = sdpa_min_u64(bc_cap, meta.tk - k_start)
+                    if has_mask && sdpa_tile_all_masked_f64(slab, m_head, q_start, k_start, m_rs, m_cs, br, bc) {
+                        k_start += bc
+                        continue
+                    }
+                    let first_tile = !has_seen_tile
+                    has_seen_tile = true
+                    let k_tile_off = k_head + k_start * k_rs
+                    let v_tile_off = v_head + k_start * v_rs
+
+                    sdpa_qk_tile_f64(
+                        slab,
+                        q_tile_off,
+                        q_rs,
+                        q_cs,
+                        k_tile_off,
+                        k_rs,
+                        k_cs,
+                        br,
+                        bc,
+                        meta.dk,
+                        scale,
+                        mut s_tile,
+                        mut packed_b,
+                    )
+
+                    let r: u64 = 0
+                    while r < br {
+                        let s_row = r * bc
+                        if has_mask {
+                            let m_row = m_head + (q_start + r) * m_rs + k_start * m_cs
+                            let c: u64 = 0
+                            while c < bc {
+                                if slab[m_row + c * m_cs] != 0.0 {
+                                    s_tile[s_row + c] = neg_inf
+                                }
+                                c += 1
+                            }
+                        }
+
+                        let m_tile = neg_inf
+                        let c: u64 = 0
+                        while c < bc {
+                            m_tile = sdpa_max_f64(m_tile, s_tile[s_row + c])
+                            c += 1
+                        }
+
+                        if m_tile == neg_inf {
+                            let cz: u64 = 0
+                            while cz < bc {
+                                s_tile[s_row + cz] = 0.0
+                                cz += 1
+                            }
+                            if first_tile {
+                                row_m[r] = neg_inf
+                                row_l[r] = 0.0
+                                row_alpha[r] = 0.0
+                            } else {
+                                row_alpha[r] = 1.0
+                            }
+                        } else {
+                            let m_new = if first_tile { m_tile } else { sdpa_max_f64(row_m[r], m_tile) }
+                            let alpha: f64 = if first_tile || row_m[r] == neg_inf {
+                                0.0
+                            } else {
+                                std.f64.exp(row_m[r] - m_new)
+                            }
+                            let l_tile: f64 = 0.0
+                            let ce: u64 = 0
+                            while ce < bc {
+                                let ev = std.f64.exp(s_tile[s_row + ce] - m_new)
+                                s_tile[s_row + ce] = ev
+                                l_tile += ev
+                                ce += 1
+                            }
+                            row_m[r] = m_new
+                            row_l[r] = if first_tile { l_tile } else { row_l[r] * alpha + l_tile }
+                            row_alpha[r] = alpha
+                        }
+                        r += 1
+                    }
+
+                    sdpa_pv_tile_f64(
+                        mut slab,
+                        s_tile,
+                        v_tile_off,
+                        v_rs,
+                        v_cs,
+                        o_tile_off,
+                        meta.dv,
+                        br,
+                        bc,
+                        first_tile,
+                        row_alpha,
+                        mut packed_b,
+                    )
+
+                    k_start += bc
+                }
+
+                if !has_seen_tile {
+                    let vnan = std.simd.f64x4.splat(std.f64.NAN)
+                    let r: u64 = 0
+                    while r < br {
+                        let o_row = o_tile_off + r * meta.dv
+                        let d: u64 = 0
+                        while d + 4 <= meta.dv {
+                            std.simd.f64x4.store_slice(vnan, mut slab, o_row + d)
+                            d += 4
+                        }
+                        while d < meta.dv {
+                            slab[o_row + d] = std.f64.NAN
+                            d += 1
+                        }
+                        if save_lse {
+                            slab[lse_head + q_start + r] = neg_inf
+                        }
+                        r += 1
+                    }
+                } else {
+                    let r: u64 = 0
+                    while r < br {
+                        let inv_l: f64 = if row_l[r] == 0.0 { std.f64.NAN } else { 1.0 / row_l[r] }
+                        let vinv = std.simd.f64x4.splat(inv_l)
+                        let o_row = o_tile_off + r * meta.dv
+                        let d: u64 = 0
+                        while d + 4 <= meta.dv {
+                            let vo = std.simd.f64x4.load_slice(slab, o_row + d)
+                            std.simd.f64x4.store_slice(std.simd.f64x4.mul(vo, vinv), mut slab, o_row + d)
+                            d += 4
+                        }
+                        while d < meta.dv {
+                            slab[o_row + d] = slab[o_row + d] * inv_l
+                            d += 1
+                        }
+                        if save_lse {
+                            slab[lse_head + q_start + r] = if row_l[r] == 0.0 {
+                                neg_inf
+                            } else {
+                                row_m[r] + std.f64.ln(row_l[r])
+                            }
+                        }
+                        r += 1
+                    }
+                }
+
+                q_start += br
+            }
+
+            h += 1
+        }
+        b += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Tensor Forward API (`bloodspark.nn.tensor_sdpa[_masked]`)
+// ---------------------------------------------------------------------------
+
+priv struct SdpaFwdResult {
+    pub out: bloodspark.tensor.Tensor
+    pub lse: bloodspark.tensor.Tensor
+}
+
+priv fn sdpa_forward_impl(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    has_mask: bool,
+    mask: bloodspark.tensor.Tensor,
+    save_lse: bool,
+) -> SdpaFwdResult fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let meta = validate_sdpa_inputs(q, k, v)?
+    if meta.out_layout.rank <= 3 {
+        fail bloodspark.layout.AxisOutOfBounds { axis: 3, rank: meta.out_layout.rank }
+    }
+    if has_mask && mask.dtype != q.dtype {
+        fail bloodspark.storage.DtypeMismatch { expected: q.dtype, got: mask.dtype }
+    }
+    let m_layout = if has_mask {
+        broadcast_mask_4d(mask.layout, meta.b, meta.h, meta.tq, meta.tk)?
+    } else {
+        bloodspark.layout.layout_scalar()
+    }
+    let lse_shape: [u64; 8] = [meta.b, meta.h, meta.tq, 0, 0, 0, 0, 0]
+    let lse_layout = bloodspark.layout.layout_from_shape_arr(3, lse_shape)
+
+    match q.dtype {
+        .F32 => {
+            let qs = bloodspark.storage.pool_resolve_f32(pool, q.id)?
+            let ks = bloodspark.storage.pool_resolve_f32(pool, k.id)?
+            let vs = bloodspark.storage.pool_resolve_f32(pool, v.id)?
+            let m_base: u64 = if has_mask {
+                let ms = bloodspark.storage.pool_resolve_f32(pool, mask.id)?
+                ms.base
+            } else {
+                0
+            }
+            if meta.out_layout.numel == 0 {
+                let dst = bloodspark.storage.pool_alloc_f32(mut pool, 0)
+                let lse = if save_lse {
+                    let ls = bloodspark.storage.pool_alloc_f32(mut pool, 0)
+                    bloodspark.tensor.Tensor { id: ls.id, dtype: .F32, layout: lse_layout }
+                } else {
+                    sdpa_sentinel_tensor(.F32)
+                }
+                return SdpaFwdResult {
+                    out: bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: meta.out_layout },
+                    lse,
+                }
+            }
+            if meta.tk == 0 {
+                let dst_id = bloodspark.storage.pool_alloc_fill_f32(mut pool, meta.out_layout.numel, 0.0)
+                let lse = if save_lse {
+                    let ls = bloodspark.storage.pool_alloc_f32(mut pool, 0)
+                    bloodspark.tensor.Tensor { id: ls.id, dtype: .F32, layout: lse_layout }
+                } else {
+                    sdpa_sentinel_tensor(.F32)
+                }
+                return SdpaFwdResult {
+                    out: bloodspark.tensor.Tensor { id: dst_id, dtype: .F32, layout: meta.out_layout },
+                    lse,
+                }
+            }
+            let dst = bloodspark.storage.pool_alloc_f32(mut pool, meta.out_layout.numel)
+            let lse = if save_lse {
+                let ls = bloodspark.storage.pool_alloc_f32(mut pool, lse_layout.numel)
+                bloodspark.tensor.Tensor { id: ls.id, dtype: .F32, layout: lse_layout }
+            } else {
+                sdpa_sentinel_tensor(.F32)
+            }
+            let lse_base: u64 = if save_lse {
+                bloodspark.storage.pool_resolve_f32(pool, lse.id)?.base
+            } else {
+                0
+            }
+            cpu_sdpa_fwd_f32(
+                mut pool.f32_slab,
+                qs.base,
+                q.layout,
+                ks.base,
+                k.layout,
+                vs.base,
+                v.layout,
+                has_mask,
+                m_base,
+                m_layout,
+                dst.base,
+                save_lse,
+                lse_base,
+                meta,
+            )
+            SdpaFwdResult {
+                out: bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: meta.out_layout },
+                lse,
+            }
+        },
+        .F64 => {
+            let qs = bloodspark.storage.pool_resolve_f64(pool, q.id)?
+            let ks = bloodspark.storage.pool_resolve_f64(pool, k.id)?
+            let vs = bloodspark.storage.pool_resolve_f64(pool, v.id)?
+            let m_base: u64 = if has_mask {
+                let ms = bloodspark.storage.pool_resolve_f64(pool, mask.id)?
+                ms.base
+            } else {
+                0
+            }
+            if meta.out_layout.numel == 0 {
+                let dst = bloodspark.storage.pool_alloc_f64(mut pool, 0)
+                let lse = if save_lse {
+                    let ls = bloodspark.storage.pool_alloc_f64(mut pool, 0)
+                    bloodspark.tensor.Tensor { id: ls.id, dtype: .F64, layout: lse_layout }
+                } else {
+                    sdpa_sentinel_tensor(.F64)
+                }
+                return SdpaFwdResult {
+                    out: bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: meta.out_layout },
+                    lse,
+                }
+            }
+            if meta.tk == 0 {
+                let dst_id = bloodspark.storage.pool_alloc_fill_f64(mut pool, meta.out_layout.numel, 0.0)
+                let lse = if save_lse {
+                    let ls = bloodspark.storage.pool_alloc_f64(mut pool, 0)
+                    bloodspark.tensor.Tensor { id: ls.id, dtype: .F64, layout: lse_layout }
+                } else {
+                    sdpa_sentinel_tensor(.F64)
+                }
+                return SdpaFwdResult {
+                    out: bloodspark.tensor.Tensor { id: dst_id, dtype: .F64, layout: meta.out_layout },
+                    lse,
+                }
+            }
+            let dst = bloodspark.storage.pool_alloc_f64(mut pool, meta.out_layout.numel)
+            let lse = if save_lse {
+                let ls = bloodspark.storage.pool_alloc_f64(mut pool, lse_layout.numel)
+                bloodspark.tensor.Tensor { id: ls.id, dtype: .F64, layout: lse_layout }
+            } else {
+                sdpa_sentinel_tensor(.F64)
+            }
+            let lse_base: u64 = if save_lse {
+                bloodspark.storage.pool_resolve_f64(pool, lse.id)?.base
+            } else {
+                0
+            }
+            cpu_sdpa_fwd_f64(
+                mut pool.f64_slab,
+                qs.base,
+                q.layout,
+                ks.base,
+                k.layout,
+                vs.base,
+                v.layout,
+                has_mask,
+                m_base,
+                m_layout,
+                dst.base,
+                save_lse,
+                lse_base,
+                meta,
+            )
+            SdpaFwdResult {
+                out: bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: meta.out_layout },
+                lse,
+            }
+        },
+    }
+}
+
+priv fn sdpa_use_flash(
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    has_mask: bool,
+    backend: SdpaBackend,
+) -> bool {
+    match backend {
+        .Flash => true,
+        .Eager => false,
+        .Auto => has_mask || (q.layout.rank == 4 && k.layout.rank == 4 && q.layout.shape[2] * k.layout.shape[2] > 4096),
+    }
+}
+
+// 1 / sqrt(D), D = last dimension of q.
+priv fn sdpa_attn_scale(q: bloodspark.tensor.Tensor) -> f64 {
+    let d = q.layout.shape[q.layout.rank - 1]
+    1.0 / std.f64.sqrt(d.to_f64())
+}
+
+priv fn tensor_scores_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let kt = bloodspark.tensor.tensor_transpose(k, 2, 3)?
+    let q_scaled = if q.layout.rank == 0 {
+        q
+    } else if q.dtype == .F32 {
+        bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, q, sdpa_attn_scale(q).to_f32())?
+    } else {
+        bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, q, sdpa_attn_scale(q))?
+    }
+    bloodspark.ops.matmul.tensor_matmul(mut pool, q_scaled, kt)?
+}
+
+priv fn var_scores_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let kt = bloodspark.autograd.matmul_view.var_transpose(mut tape, k, 2, 3)?
+    let q_scaled = if q.tensor.layout.rank == 0 {
+        q
+    } else if q.tensor.dtype == .F32 {
+        bloodspark.autograd.var_mul_scalar_f32(mut pool, mut tape, q, sdpa_attn_scale(q.tensor).to_f32())?
+    } else {
+        bloodspark.autograd.var_mul_scalar_f64(mut pool, mut tape, q, sdpa_attn_scale(q.tensor))?
+    }
+    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, q_scaled, kt)?
+}
+
+priv fn tensor_sdpa_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let s = tensor_scores_eager(mut pool, q, k)?
+    let p = bloodspark.ops.activation.tensor_softmax(mut pool, s, 3)?
+    bloodspark.ops.matmul.tensor_matmul(mut pool, p, v)?
+}
+
+priv fn tensor_sdpa_masked_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let s = tensor_scores_eager(mut pool, q, k)?
+    let s = bloodspark.ops.mask.tensor_masked_fill(mut pool, s, mask, std.f64.NEG_INFINITY)?
+    let p = bloodspark.ops.activation.tensor_softmax(mut pool, s, 3)?
+    bloodspark.ops.matmul.tensor_matmul(mut pool, p, v)?
+}
+
+priv fn var_sdpa_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let s = var_scores_eager(mut pool, mut tape, q, k)?
+    let p = bloodspark.autograd.reduce_act.var_softmax(mut pool, mut tape, s, 3)?
+    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, p, v)?
+}
+
+priv fn var_sdpa_masked_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let s = var_scores_eager(mut pool, mut tape, q, k)?
+    let s = bloodspark.autograd.var_masked_fill(mut pool, mut tape, s, mask, std.f64.NEG_INFINITY)?
+    let p = bloodspark.autograd.reduce_act.var_softmax(mut pool, mut tape, s, 3)?
+    bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, p, v)?
+}
+
+pub fn tensor_sdpa_with_backend(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    backend: SdpaBackend,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if !sdpa_use_flash(q, k, false, backend) {
+        return tensor_sdpa_eager(mut pool, q, k, v)?
+    }
+    let sentinel = sdpa_sentinel_tensor(q.dtype)
+    sdpa_forward_impl(mut pool, q, k, v, false, sentinel, false)?.out
+}
+
+pub fn tensor_sdpa_masked_with_backend(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+    backend: SdpaBackend,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if !sdpa_use_flash(q, k, true, backend) {
+        return tensor_sdpa_masked_eager(mut pool, q, k, v, mask)?
+    }
+    sdpa_forward_impl(mut pool, q, k, v, true, mask, false)?.out
+}
+
+pub fn tensor_sdpa(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    tensor_sdpa_with_backend(mut pool, q, k, v, .Auto)?
+}
+
+pub fn tensor_sdpa_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    tensor_sdpa_masked_with_backend(mut pool, q, k, v, mask, .Auto)?
+}
+
+// ---------------------------------------------------------------------------
+// Public Autograd Forward API (`bloodspark.nn.var_sdpa[_masked][_with_backend]`)
+// ---------------------------------------------------------------------------
+
+pub fn var_sdpa_with_backend(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+    backend: SdpaBackend,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if !sdpa_use_flash(q.tensor, k.tensor, false, backend) {
+        return var_sdpa_eager(mut pool, mut tape, q, k, v)?
+    }
+    let sentinel = sdpa_sentinel_tensor(q.tensor.dtype)
+    let need_grad = q.requires_grad || k.requires_grad || v.requires_grad
+    let res = sdpa_forward_impl(mut pool, q.tensor, k.tensor, v.tensor, false, sentinel, need_grad)?
+    bloodspark.autograd.tape_push_sdpa(mut tape, q, k, v, res.out, res.lse)
+}
+
+pub fn var_sdpa_masked_with_backend(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+    backend: SdpaBackend,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    if !sdpa_use_flash(q.tensor, k.tensor, true, backend) {
+        return var_sdpa_masked_eager(mut pool, mut tape, q, k, v, mask)?
+    }
+    let need_grad = q.requires_grad || k.requires_grad || v.requires_grad
+    let res = sdpa_forward_impl(mut pool, q.tensor, k.tensor, v.tensor, true, mask, need_grad)?
+    bloodspark.autograd.tape_push_sdpa_masked(mut tape, q, k, v, mask, res.out, res.lse)
+}
+
+pub fn var_sdpa(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    var_sdpa_with_backend(mut pool, mut tape, q, k, v, .Auto)?
+}
+
+pub fn var_sdpa_masked(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    q: bloodspark.autograd.Var,
+    k: bloodspark.autograd.Var,
+    v: bloodspark.autograd.Var,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.autograd.Var fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    var_sdpa_masked_with_backend(mut pool, mut tape, q, k, v, mask, .Auto)?
+}
+
+// ---------------------------------------------------------------------------
+// Tiled Recomputation Backward Kernels (f32 + f64, zero [Tq, Tk] pool allocs)
+// ---------------------------------------------------------------------------
+
+// Accumulate `C[0..m, 0..n] += A[0..m, 0..k] @ B[0..k, 0..n]`
+// where `a_tile` is row-major `[m, k]`, `B` is strided in `slab`, and `C` is
+// contiguous row-major `[m, n]` in `slab`. Uses a 6x16 AVX2 FMA micro-kernel.
+priv fn sdpa_gemm_accum_f32(
+    mut slab: [f32],
+    a_tile: [f32],
+    b_off: u64,
+    b_rs: u64,
+    b_cs: u64,
+    c_off: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    mut packed_b: [f32],
+) {
+    let j: u64 = 0
+
+    // --- 16-column panels (6x16 AVX2 FMA: 12 YMM accumulators) ---
+    while j + 16 <= n {
+        if b_cs == 1 {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j
+                let dst_p = p * 16
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row), mut packed_b, dst_p)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row + 8), mut packed_b, dst_p + 8)
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j * b_cs
+                let dst_p = p * 16
+                let jj: u64 = 0
+                while jj < 16 {
+                    packed_b[dst_p + jj] = slab[b_row + jj * b_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+
+        let i: u64 = 0
+        while i + 6 <= m {
+            let c0_base = c_off + i * n + j
+            let c1_base = c0_base + n
+            let c2_base = c1_base + n
+            let c3_base = c2_base + n
+            let c4_base = c3_base + n
+            let c5_base = c4_base + n
+
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let c01 = std.simd.f32x8.load_slice(slab, c0_base + 8)
+            let c10 = std.simd.f32x8.load_slice(slab, c1_base)
+            let c11 = std.simd.f32x8.load_slice(slab, c1_base + 8)
+            let c20 = std.simd.f32x8.load_slice(slab, c2_base)
+            let c21 = std.simd.f32x8.load_slice(slab, c2_base + 8)
+            let c30 = std.simd.f32x8.load_slice(slab, c3_base)
+            let c31 = std.simd.f32x8.load_slice(slab, c3_base + 8)
+            let c40 = std.simd.f32x8.load_slice(slab, c4_base)
+            let c41 = std.simd.f32x8.load_slice(slab, c4_base + 8)
+            let c50 = std.simd.f32x8.load_slice(slab, c5_base)
+            let c51 = std.simd.f32x8.load_slice(slab, c5_base + 8)
+
+            let a0_base = i * k
+            let a1_base = a0_base + k
+            let a2_base = a1_base + k
+            let a3_base = a2_base + k
+            let a4_base = a3_base + k
+            let a5_base = a4_base + k
+
+            let p: u64 = 0
+            while p < k {
+                let bp = p * 16
+                let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+
+                let a0 = std.simd.f32x8.splat(a_tile[a0_base + p])
+                c00 = std.simd.f32x8.fma(a0, b0, c00)
+                c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                let a1 = std.simd.f32x8.splat(a_tile[a1_base + p])
+                c10 = std.simd.f32x8.fma(a1, b0, c10)
+                c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                let a2 = std.simd.f32x8.splat(a_tile[a2_base + p])
+                c20 = std.simd.f32x8.fma(a2, b0, c20)
+                c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                let a3 = std.simd.f32x8.splat(a_tile[a3_base + p])
+                c30 = std.simd.f32x8.fma(a3, b0, c30)
+                c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                let a4 = std.simd.f32x8.splat(a_tile[a4_base + p])
+                c40 = std.simd.f32x8.fma(a4, b0, c40)
+                c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                let a5 = std.simd.f32x8.splat(a_tile[a5_base + p])
+                c50 = std.simd.f32x8.fma(a5, b0, c50)
+                c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                p += 1
+            }
+
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            std.simd.f32x8.store_slice(c10, mut slab, c1_base)
+            std.simd.f32x8.store_slice(c11, mut slab, c1_base + 8)
+            std.simd.f32x8.store_slice(c20, mut slab, c2_base)
+            std.simd.f32x8.store_slice(c21, mut slab, c2_base + 8)
+            std.simd.f32x8.store_slice(c30, mut slab, c3_base)
+            std.simd.f32x8.store_slice(c31, mut slab, c3_base + 8)
+            std.simd.f32x8.store_slice(c40, mut slab, c4_base)
+            std.simd.f32x8.store_slice(c41, mut slab, c4_base + 8)
+            std.simd.f32x8.store_slice(c50, mut slab, c5_base)
+            std.simd.f32x8.store_slice(c51, mut slab, c5_base + 8)
+
+            i += 6
+        }
+
+        while i < m {
+            let c0_base = c_off + i * n + j
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let c01 = std.simd.f32x8.load_slice(slab, c0_base + 8)
+            let a0_base = i * k
+            let p: u64 = 0
+            while p < k {
+                let bp = p * 16
+                let a0 = std.simd.f32x8.splat(a_tile[a0_base + p])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp), c00)
+                c01 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp + 8), c01)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            i += 1
+        }
+
+        j += 16
+    }
+
+    // --- 8-column tail panel ---
+    if j + 8 <= n {
+        if b_cs == 1 {
+            let p: u64 = 0
+            while p < k {
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.load_slice(slab, b_off + p * b_rs + j),
+                    mut packed_b,
+                    p * 8,
+                )
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j * b_cs
+                let jj: u64 = 0
+                while jj < 8 {
+                    packed_b[p * 8 + jj] = slab[b_row + jj * b_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+        let i: u64 = 0
+        while i < m {
+            let c0_base = c_off + i * n + j
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let a0_base = i * k
+            let p: u64 = 0
+            while p < k {
+                let a0 = std.simd.f32x8.splat(a_tile[a0_base + p])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, p * 8), c00)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            i += 1
+        }
+        j += 8
+    }
+
+    // --- Scalar remainder columns (n % 8) ---
+    while j < n {
+        let i: u64 = 0
+        while i < m {
+            let c_pos = c_off + i * n + j
+            let acc = slab[c_pos]
+            let a0_base = i * k
+            let p: u64 = 0
+            while p < k {
+                acc += a_tile[a0_base + p] * slab[b_off + p * b_rs + j * b_cs]
+                p += 1
+            }
+            slab[c_pos] = acc
+            i += 1
+        }
+        j += 1
+    }
+}
+
+// Accumulate `C[0..m, 0..n] += A[0..k, 0..m]^T @ B[0..k, 0..n]`
+// where `a_tile` is row-major `[k, m]` (so `A^T[i, p] = a_tile[p * m + i]`),
+// `B` is strided in `slab`, and `C` is contiguous row-major `[m, n]` in `slab`.
+// Uses a 6x16 AVX2 FMA micro-kernel.
+priv fn sdpa_gemm_at_accum_f32(
+    mut slab: [f32],
+    a_tile: [f32],
+    b_off: u64,
+    b_rs: u64,
+    b_cs: u64,
+    c_off: u64,
+    m: u64,
+    n: u64,
+    k: u64,
+    mut packed_b: [f32],
+) {
+    let j: u64 = 0
+
+    // --- 16-column panels (6x16 AVX2 FMA: 12 YMM accumulators) ---
+    while j + 16 <= n {
+        if b_cs == 1 {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j
+                let dst_p = p * 16
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row), mut packed_b, dst_p)
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(slab, b_row + 8), mut packed_b, dst_p + 8)
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j * b_cs
+                let dst_p = p * 16
+                let jj: u64 = 0
+                while jj < 16 {
+                    packed_b[dst_p + jj] = slab[b_row + jj * b_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+
+        let i: u64 = 0
+        while i + 6 <= m {
+            let c0_base = c_off + i * n + j
+            let c1_base = c0_base + n
+            let c2_base = c1_base + n
+            let c3_base = c2_base + n
+            let c4_base = c3_base + n
+            let c5_base = c4_base + n
+
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let c01 = std.simd.f32x8.load_slice(slab, c0_base + 8)
+            let c10 = std.simd.f32x8.load_slice(slab, c1_base)
+            let c11 = std.simd.f32x8.load_slice(slab, c1_base + 8)
+            let c20 = std.simd.f32x8.load_slice(slab, c2_base)
+            let c21 = std.simd.f32x8.load_slice(slab, c2_base + 8)
+            let c30 = std.simd.f32x8.load_slice(slab, c3_base)
+            let c31 = std.simd.f32x8.load_slice(slab, c3_base + 8)
+            let c40 = std.simd.f32x8.load_slice(slab, c4_base)
+            let c41 = std.simd.f32x8.load_slice(slab, c4_base + 8)
+            let c50 = std.simd.f32x8.load_slice(slab, c5_base)
+            let c51 = std.simd.f32x8.load_slice(slab, c5_base + 8)
+
+            let p: u64 = 0
+            while p < k {
+                let bp = p * 16
+                let b0 = std.simd.f32x8.load_slice(packed_b, bp)
+                let b1 = std.simd.f32x8.load_slice(packed_b, bp + 8)
+                let ap = p * m + i
+
+                let a0 = std.simd.f32x8.splat(a_tile[ap])
+                c00 = std.simd.f32x8.fma(a0, b0, c00)
+                c01 = std.simd.f32x8.fma(a0, b1, c01)
+
+                let a1 = std.simd.f32x8.splat(a_tile[ap + 1])
+                c10 = std.simd.f32x8.fma(a1, b0, c10)
+                c11 = std.simd.f32x8.fma(a1, b1, c11)
+
+                let a2 = std.simd.f32x8.splat(a_tile[ap + 2])
+                c20 = std.simd.f32x8.fma(a2, b0, c20)
+                c21 = std.simd.f32x8.fma(a2, b1, c21)
+
+                let a3 = std.simd.f32x8.splat(a_tile[ap + 3])
+                c30 = std.simd.f32x8.fma(a3, b0, c30)
+                c31 = std.simd.f32x8.fma(a3, b1, c31)
+
+                let a4 = std.simd.f32x8.splat(a_tile[ap + 4])
+                c40 = std.simd.f32x8.fma(a4, b0, c40)
+                c41 = std.simd.f32x8.fma(a4, b1, c41)
+
+                let a5 = std.simd.f32x8.splat(a_tile[ap + 5])
+                c50 = std.simd.f32x8.fma(a5, b0, c50)
+                c51 = std.simd.f32x8.fma(a5, b1, c51)
+
+                p += 1
+            }
+
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            std.simd.f32x8.store_slice(c10, mut slab, c1_base)
+            std.simd.f32x8.store_slice(c11, mut slab, c1_base + 8)
+            std.simd.f32x8.store_slice(c20, mut slab, c2_base)
+            std.simd.f32x8.store_slice(c21, mut slab, c2_base + 8)
+            std.simd.f32x8.store_slice(c30, mut slab, c3_base)
+            std.simd.f32x8.store_slice(c31, mut slab, c3_base + 8)
+            std.simd.f32x8.store_slice(c40, mut slab, c4_base)
+            std.simd.f32x8.store_slice(c41, mut slab, c4_base + 8)
+            std.simd.f32x8.store_slice(c50, mut slab, c5_base)
+            std.simd.f32x8.store_slice(c51, mut slab, c5_base + 8)
+
+            i += 6
+        }
+
+        while i < m {
+            let c0_base = c_off + i * n + j
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let c01 = std.simd.f32x8.load_slice(slab, c0_base + 8)
+            let p: u64 = 0
+            while p < k {
+                let bp = p * 16
+                let a0 = std.simd.f32x8.splat(a_tile[p * m + i])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp), c00)
+                c01 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, bp + 8), c01)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            std.simd.f32x8.store_slice(c01, mut slab, c0_base + 8)
+            i += 1
+        }
+
+        j += 16
+    }
+
+    // --- 8-column tail panel ---
+    if j + 8 <= n {
+        if b_cs == 1 {
+            let p: u64 = 0
+            while p < k {
+                std.simd.f32x8.store_slice(
+                    std.simd.f32x8.load_slice(slab, b_off + p * b_rs + j),
+                    mut packed_b,
+                    p * 8,
+                )
+                p += 1
+            }
+        } else {
+            let p: u64 = 0
+            while p < k {
+                let b_row = b_off + p * b_rs + j * b_cs
+                let jj: u64 = 0
+                while jj < 8 {
+                    packed_b[p * 8 + jj] = slab[b_row + jj * b_cs]
+                    jj += 1
+                }
+                p += 1
+            }
+        }
+        let i: u64 = 0
+        while i < m {
+            let c0_base = c_off + i * n + j
+            let c00 = std.simd.f32x8.load_slice(slab, c0_base)
+            let p: u64 = 0
+            while p < k {
+                let a0 = std.simd.f32x8.splat(a_tile[p * m + i])
+                c00 = std.simd.f32x8.fma(a0, std.simd.f32x8.load_slice(packed_b, p * 8), c00)
+                p += 1
+            }
+            std.simd.f32x8.store_slice(c00, mut slab, c0_base)
+            i += 1
+        }
+        j += 8
+    }
+
+    // --- Scalar remainder columns (n % 8) ---
+    while j < n {
+        let i: u64 = 0
+        while i < m {
+            let c_pos = c_off + i * n + j
+            let acc = slab[c_pos]
+            let p: u64 = 0
+            while p < k {
+                acc += a_tile[p * m + i] * slab[b_off + p * b_rs + j * b_cs]
+                p += 1
+            }
+            slab[c_pos] = acc
+            i += 1
+        }
+        j += 1
+    }
+}
+
+priv fn cpu_sdpa_bwd_f32(
+    mut slab: [f32],
+    q_base: u64,
+    ql: bloodspark.layout.Layout,
+    k_base: u64,
+    kl: bloodspark.layout.Layout,
+    v_base: u64,
+    vl: bloodspark.layout.Layout,
+    o_base: u64,
+    ol: bloodspark.layout.Layout,
+    lse_base: u64,
+    do_base: u64,
+    dol: bloodspark.layout.Layout,
+    has_mask: bool,
+    m_base: u64,
+    ml: bloodspark.layout.Layout,
+    dq_base: u64,
+    dk_base: u64,
+    dv_base: u64,
+    mask_flags: SdpaGradMask,
+    meta: SdpaMeta,
+) {
+    let br_cap: u64 = 64
+    let bc_cap: u64 = 64
+    let p_tile: [f32; 4096] = [0.0; 4096]
+    let dp_tile: [f32; 4096] = [0.0; 4096]
+    let packed_b: [f32; 2048] = [0.0; 2048]
+    let row_d: [f32; 64] = [0.0; 64]
+    let row_lse: [f32; 64] = [0.0; 64]
+
+    let scale: f32 = if meta.dk > 0 { (1.0 / std.f64.sqrt(meta.dk.to_f64())).to_f32() } else { 0.0 }
+    let neg_inf = std.f32.NEG_INFINITY
+    let v_zero = std.simd.f32x8.splat(0.0)
+    let v_scale = std.simd.f32x8.splat(scale)
+
+    let qs0 = if ql.shape[0] == 1 { 0 } else { ql.strides[0] }
+    let qs1 = if ql.shape[1] == 1 { 0 } else { ql.strides[1] }
+    let q_rs = ql.strides[2]
+    let q_cs = ql.strides[3]
+
+    let ks0 = if kl.shape[0] == 1 { 0 } else { kl.strides[0] }
+    let ks1 = if kl.shape[1] == 1 { 0 } else { kl.strides[1] }
+    let k_rs = kl.strides[2]
+    let k_cs = kl.strides[3]
+
+    let vs0 = if vl.shape[0] == 1 { 0 } else { vl.strides[0] }
+    let vs1 = if vl.shape[1] == 1 { 0 } else { vl.strides[1] }
+    let v_rs = vl.strides[2]
+    let v_cs = vl.strides[3]
+
+    let os0 = ol.strides[0]
+    let os1 = ol.strides[1]
+    let o_rs = ol.strides[2]
+    let o_cs = ol.strides[3]
+
+    let dos0 = dol.strides[0]
+    let dos1 = dol.strides[1]
+    let do_rs = dol.strides[2]
+    let do_cs = dol.strides[3]
+
+    let ms0 = ml.strides[0]
+    let ms1 = ml.strides[1]
+    let m_rs = ml.strides[2]
+    let m_cs = ml.strides[3]
+
+    let lse_h_stride = meta.tq
+    let lse_b_stride = meta.h * lse_h_stride
+
+    let dq_h_stride = meta.tq * meta.dk
+    let dq_b_stride = ql.shape[1] * dq_h_stride
+    let dk_h_stride = meta.tk * meta.dk
+    let dk_b_stride = kl.shape[1] * dk_h_stride
+    let dv_h_stride = meta.tk * meta.dv
+    let dv_b_stride = vl.shape[1] * dv_h_stride
+
+    let need_dqk = mask_flags.need_dq || mask_flags.need_dk
+
+    let b: u64 = 0
+    while b < meta.b {
+        let bq = if ql.shape[0] == 1 { 0 } else { b }
+        let bk = if kl.shape[0] == 1 { 0 } else { b }
+        let bv = if vl.shape[0] == 1 { 0 } else { b }
+
+        let h: u64 = 0
+        while h < meta.h {
+            let hq = if ql.shape[1] == 1 { 0 } else { h }
+            let hk = if kl.shape[1] == 1 { 0 } else { h }
+            let hv = if vl.shape[1] == 1 { 0 } else { h }
+
+            let q_head = q_base + ql.offset + b * qs0 + h * qs1
+            let k_head = k_base + kl.offset + b * ks0 + h * ks1
+            let v_head = v_base + vl.offset + b * vs0 + h * vs1
+            let o_head = o_base + ol.offset + b * os0 + h * os1
+            let lse_head = lse_base + b * lse_b_stride + h * lse_h_stride
+            let do_head = do_base + dol.offset + b * dos0 + h * dos1
+            let m_head = m_base + ml.offset + b * ms0 + h * ms1
+
+            let dq_head = dq_base + bq * dq_b_stride + hq * dq_h_stride
+            let dk_head = dk_base + bk * dk_b_stride + hk * dk_h_stride
+            let dv_head = dv_base + bv * dv_b_stride + hv * dv_h_stride
+
+            let q_start: u64 = 0
+            while q_start < meta.tq {
+                let br = sdpa_min_u64(br_cap, meta.tq - q_start)
+                let q_tile_off = q_head + q_start * q_rs
+                let do_tile_off = do_head + q_start * do_rs
+                let dq_tile_off = dq_head + q_start * meta.dk
+
+                // Load saved L[r] and compute D[r] = sum_d dO[r, d] * O[r, d] (AVX2)
+                let r: u64 = 0
+                while r < br {
+                    let lse_r = slab[lse_head + q_start + r]
+                    row_lse[r] = lse_r
+                    if lse_r == neg_inf {
+                        row_d[r] = 0.0
+                    } else {
+                        let o_row = o_head + (q_start + r) * o_rs
+                        let do_row = do_head + (q_start + r) * do_rs
+                        if o_cs == 1 && do_cs == 1 {
+                            let vacc = v_zero
+                            let d: u64 = 0
+                            while d + 8 <= meta.dv {
+                                let vdo = std.simd.f32x8.load_slice(slab, do_row + d)
+                                let vo = std.simd.f32x8.load_slice(slab, o_row + d)
+                                vacc = std.simd.f32x8.fma(vdo, vo, vacc)
+                                d += 8
+                            }
+                            let acc = std.simd.f32x8.reduce_add(vacc)
+                            while d < meta.dv {
+                                acc += slab[do_row + d] * slab[o_row + d]
+                                d += 1
+                            }
+                            row_d[r] = acc
+                        } else {
+                            let acc: f32 = 0.0
+                            let d: u64 = 0
+                            while d < meta.dv {
+                                acc += slab[do_row + d * do_cs] * slab[o_row + d * o_cs]
+                                d += 1
+                            }
+                            row_d[r] = acc
+                        }
+                    }
+                    r += 1
+                }
+
+                // Single pass over K/V tiles using saved logsumexp L
+                let k_start: u64 = 0
+                while k_start < meta.tk {
+                    let bc = sdpa_min_u64(bc_cap, meta.tk - k_start)
+                    if has_mask && sdpa_tile_all_masked_f32(slab, m_head, q_start, k_start, m_rs, m_cs, br, bc) {
+                        k_start += bc
+                        continue
+                    }
+
+                    let k_tile_off = k_head + k_start * k_rs
+                    let v_tile_off = v_head + k_start * v_rs
+                    let dk_tile_off = dk_head + k_start * meta.dk
+                    let dv_tile_off = dv_head + k_start * meta.dv
+
+                    // Stage A: S_tile = (Q_tile @ K_tile^T) * scale (6x16 AVX2 FMA)
+                    sdpa_qk_tile_f32(
+                        slab,
+                        q_tile_off,
+                        q_rs,
+                        q_cs,
+                        k_tile_off,
+                        k_rs,
+                        k_cs,
+                        br,
+                        bc,
+                        meta.dk,
+                        scale,
+                        mut p_tile,
+                        mut packed_b,
+                    )
+
+                    // Stage B: P_tile = exp(S_tile - L[r]) with mask (AVX2 simd_exp_f32x8)
+                    let rr: u64 = 0
+                    while rr < br {
+                        let p_row = rr * bc
+                        let lse_r = row_lse[rr]
+                        if lse_r == neg_inf {
+                            let c: u64 = 0
+                            while c + 8 <= bc {
+                                std.simd.f32x8.store_slice(v_zero, mut p_tile, p_row + c)
+                                c += 8
+                            }
+                            while c < bc {
+                                p_tile[p_row + c] = 0.0
+                                c += 1
+                            }
+                        } else {
+                            let vlse = std.simd.f32x8.splat(lse_r)
+                            if has_mask {
+                                let m_row = m_head + (q_start + rr) * m_rs + k_start * m_cs
+                                if m_cs == 1 {
+                                    let c: u64 = 0
+                                    while c + 8 <= bc {
+                                        let vm = std.simd.f32x8.load_slice(slab, m_row + c)
+                                        let vs = std.simd.f32x8.load_slice(p_tile, p_row + c)
+                                        let ve = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(vs, vlse))
+                                        std.simd.f32x8.store_slice(
+                                            std.simd.f32x8.select(vm == v_zero, ve, v_zero),
+                                            mut p_tile,
+                                            p_row + c,
+                                        )
+                                        c += 8
+                                    }
+                                    while c < bc {
+                                        p_tile[p_row + c] = if slab[m_row + c] != 0.0 {
+                                            0.0
+                                        } else {
+                                            std.f32.exp(p_tile[p_row + c] - lse_r)
+                                        }
+                                        c += 1
+                                    }
+                                } else if m_cs == 0 {
+                                    if slab[m_row] != 0.0 {
+                                        let c: u64 = 0
+                                        while c + 8 <= bc {
+                                            std.simd.f32x8.store_slice(v_zero, mut p_tile, p_row + c)
+                                            c += 8
+                                        }
+                                        while c < bc {
+                                            p_tile[p_row + c] = 0.0
+                                            c += 1
+                                        }
+                                    } else {
+                                        let c: u64 = 0
+                                        while c + 8 <= bc {
+                                            let vs = std.simd.f32x8.load_slice(p_tile, p_row + c)
+                                            let ve = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(vs, vlse))
+                                            std.simd.f32x8.store_slice(ve, mut p_tile, p_row + c)
+                                            c += 8
+                                        }
+                                        while c < bc {
+                                            p_tile[p_row + c] = std.f32.exp(p_tile[p_row + c] - lse_r)
+                                            c += 1
+                                        }
+                                    }
+                                } else {
+                                    let c: u64 = 0
+                                    while c < bc {
+                                        p_tile[p_row + c] = if slab[m_row + c * m_cs] != 0.0 {
+                                            0.0
+                                        } else {
+                                            std.f32.exp(p_tile[p_row + c] - lse_r)
+                                        }
+                                        c += 1
+                                    }
+                                }
+                            } else {
+                                let c: u64 = 0
+                                while c + 8 <= bc {
+                                    let vs = std.simd.f32x8.load_slice(p_tile, p_row + c)
+                                    let ve = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.sub(vs, vlse))
+                                    std.simd.f32x8.store_slice(ve, mut p_tile, p_row + c)
+                                    c += 8
+                                }
+                                while c < bc {
+                                    p_tile[p_row + c] = std.f32.exp(p_tile[p_row + c] - lse_r)
+                                    c += 1
+                                }
+                            }
+                        }
+                        rr += 1
+                    }
+
+                    // Stage C: dV += P_tile^T @ dO_tile (6x16 AVX2 FMA)
+                    if mask_flags.need_dv {
+                        sdpa_gemm_at_accum_f32(
+                            mut slab,
+                            p_tile,
+                            do_tile_off,
+                            do_rs,
+                            do_cs,
+                            dv_tile_off,
+                            bc,
+                            meta.dv,
+                            br,
+                            mut packed_b,
+                        )
+                    }
+
+                    if need_dqk {
+                        // Stage D: dP_tile = dO_tile @ V_tile^T (6x16 AVX2 FMA)
+                        sdpa_qk_tile_f32(
+                            slab,
+                            do_tile_off,
+                            do_rs,
+                            do_cs,
+                            v_tile_off,
+                            v_rs,
+                            v_cs,
+                            br,
+                            bc,
+                            meta.dv,
+                            1.0,
+                            mut dp_tile,
+                            mut packed_b,
+                        )
+
+                        // Stage E: dS_tile[r, c] = P_tile[r, c] * (dP_tile[r, c] - D[r]) * scale (AVX2)
+                        let rd: u64 = 0
+                        while rd < br {
+                            let row_off = rd * bc
+                            if row_lse[rd] == neg_inf {
+                                let c: u64 = 0
+                                while c + 8 <= bc {
+                                    std.simd.f32x8.store_slice(v_zero, mut dp_tile, row_off + c)
+                                    c += 8
+                                }
+                                while c < bc {
+                                    dp_tile[row_off + c] = 0.0
+                                    c += 1
+                                }
+                            } else {
+                                let dr = row_d[rd]
+                                let vdr = std.simd.f32x8.splat(dr)
+                                let c: u64 = 0
+                                while c + 8 <= bc {
+                                    let vp = std.simd.f32x8.load_slice(p_tile, row_off + c)
+                                    let vdp = std.simd.f32x8.load_slice(dp_tile, row_off + c)
+                                    let vds = std.simd.f32x8.mul(
+                                        std.simd.f32x8.mul(vp, std.simd.f32x8.sub(vdp, vdr)),
+                                        v_scale,
+                                    )
+                                    std.simd.f32x8.store_slice(
+                                        std.simd.f32x8.select(vp == v_zero, v_zero, vds),
+                                        mut dp_tile,
+                                        row_off + c,
+                                    )
+                                    c += 8
+                                }
+                                while c < bc {
+                                    let pv = p_tile[row_off + c]
+                                    dp_tile[row_off + c] = if pv == 0.0 {
+                                        0.0
+                                    } else {
+                                        pv * (dp_tile[row_off + c] - dr) * scale
+                                    }
+                                    c += 1
+                                }
+                            }
+                            rd += 1
+                        }
+
+                        // Stage F: dQ += dS_tile @ K_tile (6x16 AVX2 FMA)
+                        if mask_flags.need_dq {
+                            sdpa_gemm_accum_f32(
+                                mut slab,
+                                dp_tile,
+                                k_tile_off,
+                                k_rs,
+                                k_cs,
+                                dq_tile_off,
+                                br,
+                                meta.dk,
+                                bc,
+                                mut packed_b,
+                            )
+                        }
+
+                        // Stage G: dK += dS_tile^T @ Q_tile (6x16 AVX2 FMA)
+                        if mask_flags.need_dk {
+                            sdpa_gemm_at_accum_f32(
+                                mut slab,
+                                dp_tile,
+                                q_tile_off,
+                                q_rs,
+                                q_cs,
+                                dk_tile_off,
+                                bc,
+                                meta.dk,
+                                br,
+                                mut packed_b,
+                            )
+                        }
+                    }
+
+                    k_start += bc
+                }
+
+                q_start += br
+            }
+
+            h += 1
+        }
+        b += 1
+    }
+}
+
+priv fn cpu_sdpa_bwd_f64(
+    mut slab: [f64],
+    q_base: u64,
+    ql: bloodspark.layout.Layout,
+    k_base: u64,
+    kl: bloodspark.layout.Layout,
+    v_base: u64,
+    vl: bloodspark.layout.Layout,
+    o_base: u64,
+    ol: bloodspark.layout.Layout,
+    lse_base: u64,
+    do_base: u64,
+    dol: bloodspark.layout.Layout,
+    has_mask: bool,
+    m_base: u64,
+    ml: bloodspark.layout.Layout,
+    dq_base: u64,
+    dk_base: u64,
+    dv_base: u64,
+    mask_flags: SdpaGradMask,
+    meta: SdpaMeta,
+) {
+    let br_cap: u64 = 32
+    let bc_cap: u64 = 32
+    let s_tile: [f64; 1024] = [0.0; 1024]
+    let packed_b: [f64; 512] = [0.0; 512]
+    let row_d: [f64; 32] = [0.0; 32]
+    let row_lse: [f64; 32] = [0.0; 32]
+
+    let scale: f64 = if meta.dk > 0 { 1.0 / std.f64.sqrt(meta.dk.to_f64()) } else { 0.0 }
+    let neg_inf = std.f64.NEG_INFINITY
+    let v_zero = std.simd.f64x4.splat(0.0)
+
+    let qs0 = if ql.shape[0] == 1 { 0 } else { ql.strides[0] }
+    let qs1 = if ql.shape[1] == 1 { 0 } else { ql.strides[1] }
+    let q_rs = ql.strides[2]
+    let q_cs = ql.strides[3]
+
+    let ks0 = if kl.shape[0] == 1 { 0 } else { kl.strides[0] }
+    let ks1 = if kl.shape[1] == 1 { 0 } else { kl.strides[1] }
+    let k_rs = kl.strides[2]
+    let k_cs = kl.strides[3]
+
+    let vs0 = if vl.shape[0] == 1 { 0 } else { vl.strides[0] }
+    let vs1 = if vl.shape[1] == 1 { 0 } else { vl.strides[1] }
+    let v_rs = vl.strides[2]
+    let v_cs = vl.strides[3]
+
+    let os0 = ol.strides[0]
+    let os1 = ol.strides[1]
+    let o_rs = ol.strides[2]
+    let o_cs = ol.strides[3]
+
+    let dos0 = dol.strides[0]
+    let dos1 = dol.strides[1]
+    let do_rs = dol.strides[2]
+    let do_cs = dol.strides[3]
+
+    let ms0 = ml.strides[0]
+    let ms1 = ml.strides[1]
+    let m_rs = ml.strides[2]
+    let m_cs = ml.strides[3]
+
+    let lse_h_stride = meta.tq
+    let lse_b_stride = meta.h * lse_h_stride
+
+    let dq_h_stride = meta.tq * meta.dk
+    let dq_b_stride = ql.shape[1] * dq_h_stride
+    let dk_h_stride = meta.tk * meta.dk
+    let dk_b_stride = kl.shape[1] * dk_h_stride
+    let dv_h_stride = meta.tk * meta.dv
+    let dv_b_stride = vl.shape[1] * dv_h_stride
+
+    let b: u64 = 0
+    while b < meta.b {
+        let bq = if ql.shape[0] == 1 { 0 } else { b }
+        let bk = if kl.shape[0] == 1 { 0 } else { b }
+        let bv = if vl.shape[0] == 1 { 0 } else { b }
+
+        let h: u64 = 0
+        while h < meta.h {
+            let hq = if ql.shape[1] == 1 { 0 } else { h }
+            let hk = if kl.shape[1] == 1 { 0 } else { h }
+            let hv = if vl.shape[1] == 1 { 0 } else { h }
+
+            let q_head = q_base + ql.offset + b * qs0 + h * qs1
+            let k_head = k_base + kl.offset + b * ks0 + h * ks1
+            let v_head = v_base + vl.offset + b * vs0 + h * vs1
+            let o_head = o_base + ol.offset + b * os0 + h * os1
+            let lse_head = lse_base + b * lse_b_stride + h * lse_h_stride
+            let do_head = do_base + dol.offset + b * dos0 + h * dos1
+            let m_head = m_base + ml.offset + b * ms0 + h * ms1
+
+            let dq_head = dq_base + bq * dq_b_stride + hq * dq_h_stride
+            let dk_head = dk_base + bk * dk_b_stride + hk * dk_h_stride
+            let dv_head = dv_base + bv * dv_b_stride + hv * dv_h_stride
+
+            let q_start: u64 = 0
+            while q_start < meta.tq {
+                let br = sdpa_min_u64(br_cap, meta.tq - q_start)
+                let q_tile_off = q_head + q_start * q_rs
+
+                let r: u64 = 0
+                while r < br {
+                    let lse_r = slab[lse_head + q_start + r]
+                    row_lse[r] = lse_r
+                    if lse_r == neg_inf {
+                        row_d[r] = 0.0
+                    } else {
+                        let o_row = o_head + (q_start + r) * o_rs
+                        let do_row = do_head + (q_start + r) * do_rs
+                        if o_cs == 1 && do_cs == 1 {
+                            let vacc = v_zero
+                            let d: u64 = 0
+                            while d + 4 <= meta.dv {
+                                let vdo = std.simd.f64x4.load_slice(slab, do_row + d)
+                                let vo = std.simd.f64x4.load_slice(slab, o_row + d)
+                                vacc = std.simd.f64x4.fma(vdo, vo, vacc)
+                                d += 4
+                            }
+                            let acc = std.simd.f64x4.reduce_add(vacc)
+                            while d < meta.dv {
+                                acc += slab[do_row + d] * slab[o_row + d]
+                                d += 1
+                            }
+                            row_d[r] = acc
+                        } else {
+                            let acc: f64 = 0.0
+                            let d: u64 = 0
+                            while d < meta.dv {
+                                acc += slab[do_row + d * do_cs] * slab[o_row + d * o_cs]
+                                d += 1
+                            }
+                            row_d[r] = acc
+                        }
+                    }
+                    r += 1
+                }
+
+                // Single pass over K/V tiles using saved logsumexp L
+                let k_start: u64 = 0
+                while k_start < meta.tk {
+                    let bc = sdpa_min_u64(bc_cap, meta.tk - k_start)
+                    if has_mask && sdpa_tile_all_masked_f64(slab, m_head, q_start, k_start, m_rs, m_cs, br, bc) {
+                        k_start += bc
+                        continue
+                    }
+
+                    let k_tile_off = k_head + k_start * k_rs
+                    let v_tile_off = v_head + k_start * v_rs
+                    sdpa_qk_tile_f64(
+                        slab,
+                        q_tile_off,
+                        q_rs,
+                        q_cs,
+                        k_tile_off,
+                        k_rs,
+                        k_cs,
+                        br,
+                        bc,
+                        meta.dk,
+                        scale,
+                        mut s_tile,
+                        mut packed_b,
+                    )
+
+                    let rr: u64 = 0
+                    while rr < br {
+                        let s_row = rr * bc
+                        let m_row = m_head + (q_start + rr) * m_rs + k_start * m_cs
+                        let lse_r = row_lse[rr]
+                        let do_row = do_head + (q_start + rr) * do_rs
+                        let q_row = q_head + (q_start + rr) * q_rs
+                        let dq_row = dq_head + (q_start + rr) * meta.dk
+                        let dr = row_d[rr]
+
+                        let c: u64 = 0
+                        while c < bc {
+                            let p_val: f64 = if (has_mask && slab[m_row + c * m_cs] != 0.0) || lse_r == neg_inf {
+                                0.0
+                            } else {
+                                std.f64.exp(s_tile[s_row + c] - lse_r)
+                            }
+
+                            if mask_flags.need_dv && p_val != 0.0 {
+                                let dv_row = dv_head + (k_start + c) * meta.dv
+                                let d: u64 = 0
+                                while d < meta.dv {
+                                    slab[dv_row + d] = slab[dv_row + d] + p_val * slab[do_row + d * do_cs]
+                                    d += 1
+                                }
+                            }
+
+                            if (mask_flags.need_dq || mask_flags.need_dk) && p_val != 0.0 {
+                                let v_row = v_tile_off + c * v_rs
+                                let dp: f64 = 0.0
+                                let d: u64 = 0
+                                while d < meta.dv {
+                                    dp += slab[do_row + d * do_cs] * slab[v_row + d * v_cs]
+                                    d += 1
+                                }
+                                let ds_scaled = p_val * (dp - dr) * scale
+                                if mask_flags.need_dq {
+                                    let k_row = k_tile_off + c * k_rs
+                                    let d2: u64 = 0
+                                    while d2 < meta.dk {
+                                        slab[dq_row + d2] = slab[dq_row + d2] + ds_scaled * slab[k_row + d2 * k_cs]
+                                        d2 += 1
+                                    }
+                                }
+                                if mask_flags.need_dk {
+                                    let dk_row = dk_head + (k_start + c) * meta.dk
+                                    let d2: u64 = 0
+                                    while d2 < meta.dk {
+                                        slab[dk_row + d2] = slab[dk_row + d2] + ds_scaled * slab[q_row + d2 * q_cs]
+                                        d2 += 1
+                                    }
+                                }
+                            }
+
+                            c += 1
+                        }
+                        rr += 1
+                    }
+                    k_start += bc
+                }
+
+                q_start += br
+            }
+
+            h += 1
+        }
+        b += 1
+    }
+}
+
+pub fn vjp_sdpa(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    out: bloodspark.tensor.Tensor,
+    lse: bloodspark.tensor.Tensor,
+    dout: bloodspark.tensor.Tensor,
+    has_mask: bool,
+    mask: bloodspark.tensor.Tensor,
+    mask_flags: SdpaGradMask,
+) -> SdpaGrads fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+} {
+    let meta = validate_sdpa_inputs(q, k, v)?
+    let m_layout = if has_mask {
+        broadcast_mask_4d(mask.layout, meta.b, meta.h, meta.tq, meta.tk)?
+    } else {
+        bloodspark.layout.layout_scalar()
+    }
+
+    let dq_layout = bloodspark.layout.layout_from_shape_arr(4, q.layout.shape)
+    let dk_layout = bloodspark.layout.layout_from_shape_arr(4, k.layout.shape)
+    let dv_layout = bloodspark.layout.layout_from_shape_arr(4, v.layout.shape)
+
+    match q.dtype {
+        .F32 => {
+            let qs = bloodspark.storage.pool_resolve_f32(pool, q.id)?
+            let ks = bloodspark.storage.pool_resolve_f32(pool, k.id)?
+            let vs = bloodspark.storage.pool_resolve_f32(pool, v.id)?
+            let os = bloodspark.storage.pool_resolve_f32(pool, out.id)?
+            let ls = bloodspark.storage.pool_resolve_f32(pool, lse.id)?
+            let dos = bloodspark.storage.pool_resolve_f32(pool, dout.id)?
+            let m_base: u64 = if has_mask {
+                let ms = bloodspark.storage.pool_resolve_f32(pool, mask.id)?
+                ms.base
+            } else {
+                0
+            }
+
+            let dq = if mask_flags.need_dq {
+                let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, dq_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F32, layout: dq_layout }
+            } else {
+                sdpa_sentinel_tensor(.F32)
+            }
+            let dk = if mask_flags.need_dk {
+                let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, dk_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F32, layout: dk_layout }
+            } else {
+                sdpa_sentinel_tensor(.F32)
+            }
+            let dv = if mask_flags.need_dv {
+                let id = bloodspark.storage.pool_alloc_fill_f32(mut pool, dv_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F32, layout: dv_layout }
+            } else {
+                sdpa_sentinel_tensor(.F32)
+            }
+
+            let dq_base = if mask_flags.need_dq {
+                bloodspark.storage.pool_resolve_f32(pool, dq.id)?.base
+            } else { 0 }
+            let dk_base = if mask_flags.need_dk {
+                bloodspark.storage.pool_resolve_f32(pool, dk.id)?.base
+            } else { 0 }
+            let dv_base = if mask_flags.need_dv {
+                bloodspark.storage.pool_resolve_f32(pool, dv.id)?.base
+            } else { 0 }
+
+            if meta.out_layout.numel > 0 && meta.tk > 0 {
+                cpu_sdpa_bwd_f32(
+                    mut pool.f32_slab,
+                    qs.base,
+                    q.layout,
+                    ks.base,
+                    k.layout,
+                    vs.base,
+                    v.layout,
+                    os.base,
+                    out.layout,
+                    ls.base,
+                    dos.base,
+                    dout.layout,
+                    has_mask,
+                    m_base,
+                    m_layout,
+                    dq_base,
+                    dk_base,
+                    dv_base,
+                    mask_flags,
+                    meta,
+                )
+            }
+            SdpaGrads { dq, dk, dv }
+        },
+        .F64 => {
+            let qs = bloodspark.storage.pool_resolve_f64(pool, q.id)?
+            let ks = bloodspark.storage.pool_resolve_f64(pool, k.id)?
+            let vs = bloodspark.storage.pool_resolve_f64(pool, v.id)?
+            let os = bloodspark.storage.pool_resolve_f64(pool, out.id)?
+            let ls = bloodspark.storage.pool_resolve_f64(pool, lse.id)?
+            let dos = bloodspark.storage.pool_resolve_f64(pool, dout.id)?
+            let m_base: u64 = if has_mask {
+                let ms = bloodspark.storage.pool_resolve_f64(pool, mask.id)?
+                ms.base
+            } else {
+                0
+            }
+
+            let dq = if mask_flags.need_dq {
+                let id = bloodspark.storage.pool_alloc_fill_f64(mut pool, dq_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F64, layout: dq_layout }
+            } else {
+                sdpa_sentinel_tensor(.F64)
+            }
+            let dk = if mask_flags.need_dk {
+                let id = bloodspark.storage.pool_alloc_fill_f64(mut pool, dk_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F64, layout: dk_layout }
+            } else {
+                sdpa_sentinel_tensor(.F64)
+            }
+            let dv = if mask_flags.need_dv {
+                let id = bloodspark.storage.pool_alloc_fill_f64(mut pool, dv_layout.numel, 0.0)
+                bloodspark.tensor.Tensor { id, dtype: .F64, layout: dv_layout }
+            } else {
+                sdpa_sentinel_tensor(.F64)
+            }
+
+            let dq_base = if mask_flags.need_dq {
+                bloodspark.storage.pool_resolve_f64(pool, dq.id)?.base
+            } else { 0 }
+            let dk_base = if mask_flags.need_dk {
+                bloodspark.storage.pool_resolve_f64(pool, dk.id)?.base
+            } else { 0 }
+            let dv_base = if mask_flags.need_dv {
+                bloodspark.storage.pool_resolve_f64(pool, dv.id)?.base
+            } else { 0 }
+
+            if meta.out_layout.numel > 0 && meta.tk > 0 {
+                cpu_sdpa_bwd_f64(
+                    mut pool.f64_slab,
+                    qs.base,
+                    q.layout,
+                    ks.base,
+                    k.layout,
+                    vs.base,
+                    v.layout,
+                    os.base,
+                    out.layout,
+                    ls.base,
+                    dos.base,
+                    dout.layout,
+                    has_mask,
+                    m_base,
+                    m_layout,
+                    dq_base,
+                    dk_base,
+                    dv_base,
+                    mask_flags,
+                    meta,
+                )
+            }
+            SdpaGrads { dq, dk, dv }
+        },
+    }
+}
