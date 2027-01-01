@@ -1,0 +1,120 @@
+namespace bloodspark_cuda.ptx_smoke
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    provide { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch } {
+        let ok = run_ptx_smoke() catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("IO error reading PTX file or writing stdout")
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}
+
+priv fn run_ptx_smoke() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, std.sys.Stdio, std.sys.Fs }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        std.sys.IoError,
+    }
+{
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+
+    let pool = bloodspark_cuda.pool.gpu_pool_new(1 * 1024 * 1024, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    if (pool.alloc_calls != 1) {
+        write_line("FAIL: expected pool.alloc_calls=1, got ${pool.alloc_calls}")?
+        return false
+    }
+
+    let mod_ptx = bloodspark_cuda.ptx.module_load_ptx_file("kernels/ptx/smoke_add.ptx")?
+    defer {
+        bloodspark_cuda.ptx.module_unload(mut mod_ptx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer module unload error in $op: $code")
+            }
+        }
+    }
+
+    let func = bloodspark_cuda.ptx.module_get_function(mod_ptx, "smoke_add_f32")?
+
+    let n: u64 = 1000
+    let in_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, n, bloodspark_cuda.pool.GpuDtype.F32)?
+    let out_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, n, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    let in_host: Vec<f32> = Vec.with_capacity(n)
+    let out_host: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        in_host.push(i.to_f32())
+        out_host.push(-999.0)
+    }
+
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, in_buf, in_host)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, out_buf, out_host)?
+
+    let args = bloodspark_cuda.ptx.args_new()
+    bloodspark_cuda.ptx.args_push_u64(mut args, in_buf.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out_buf.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, n)
+
+    bloodspark_cuda.ptx.launch_1d(func, n, 256, 0, args)?
+    bloodspark_cuda.device.sync(ctx)?
+
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut out_host, out_buf)?
+    bloodspark_cuda.device.sync(ctx)?
+
+    for i in 0..n {
+        let expected: f32 = (i + 1).to_f32()
+        if (out_host[i].to_bits() != expected.to_bits()) {
+            write_line("FAIL: mismatch at index $i: got ${out_host[i]}, expected $expected")?
+            return false
+        }
+    }
+
+    write_line("PTX_SMOKE_OK n=$n grid=4 block=256 alloc_calls=${pool.alloc_calls} args_bytes=${args.buf.len()} out0=${out_host[0]} out999=${out_host[999]}")?
+    write_line("PTX_SMOKE_PASS")?
+    true
+}
