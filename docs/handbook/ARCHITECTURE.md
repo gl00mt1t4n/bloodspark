@@ -62,6 +62,7 @@ These invariants are non-negotiable and mechanically checked by `blood check`, `
 - See [ADR 0001](../adr/0001-generational-storage-pool-arena.md).
 - On a warmed `StoragePool`, `Tape`, and `GradStore` inside a `pool_mark` / `pool_reset` frame, forward ops, `tape_backward_into`, and `sgd_step_tape` / `adamw_step_tape` must perform **zero** heap allocations.
 - `pool_reset` increments the pool's `epoch` so stale `StorageId` handles fail deterministically with `InvalidStorageId` instead of reading reused memory.
+- The tape's side store (`Tape.extra_tensors`, written by `tape_push_extra_tensor`) holds the extra tensors SDPA needs for backward (`v` and the saved logsumexp `lse`). It is reused across steps like the node array and is rewound by `tape_reset`. See [ADR 0006](../adr/0006-sdpa-tape-side-store-and-logsumexp.md).
 
 ### 3.2 Zero-Copy Views
 - `transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`, and `tensor_clone` must **never** allocate or copy slab storage; they only transform `Layout` metadata while sharing `StorageId`.

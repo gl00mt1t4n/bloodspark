@@ -11,6 +11,7 @@ This directory records the *why* behind BloodSpark's core architectural decision
 | [0003](./0003-strict-typed-errors-over-silent-nan.md) | IEEE-754 `NaN` propagation with strict typed errors on invalid reductions | Accepted | 2026-12-28 |
 | [0004](./0004-flat-root-api-and-manifest-enforcement.md) | Flat `bloodspark.*` root API with manifest and golden-file enforcement | Accepted | 2026-12-28 |
 | [0005](./0005-epoch-guarded-storage-marks-and-tape-vars.md) | Epoch-guarded `StorageMark` and autograd `Var` handles | Accepted | 2026-12-29 |
+| [0006](./0006-sdpa-tape-side-store-and-logsumexp.md) | SDPA tape nodes with a tape-owned side store and saved logsumexp | Accepted | 2027-01-01 |
 
 ## Template
 

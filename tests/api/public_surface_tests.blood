@@ -431,24 +431,42 @@ test "public bloodspark.* attention root API end-to-end" {
     let cm = bloodspark.causal_mask_f64(mut pool, 2)?
     let s = bloodspark.sdpa(mut pool, q, q, v)?
     let sm = bloodspark.sdpa_masked(mut pool, q, q, v, cm)?
+    let sa = bloodspark.sdpa_with_backend(mut pool, q, q, v, .Auto)?
+    let sf = bloodspark.sdpa_with_backend(mut pool, q, q, v, .Flash)?
+    let se = bloodspark.sdpa_with_backend(mut pool, q, q, v, .Eager)?
+    let sma = bloodspark.sdpa_masked_with_backend(mut pool, q, q, v, cm, .Auto)?
+    let smf = bloodspark.sdpa_masked_with_backend(mut pool, q, q, v, cm, .Flash)?
+    let sme = bloodspark.sdpa_masked_with_backend(mut pool, q, q, v, cm, .Eager)?
     assert s.layout.numel == 4 && sm.layout.numel == 4
+    assert sa.layout.numel == 4 && sf.layout.numel == 4 && se.layout.numel == 4
+    assert sma.layout.numel == 4 && smf.layout.numel == 4 && sme.layout.numel == 4
     let qv = bloodspark.tape_param(mut tape, q)
     let vv = bloodspark.tape_param(mut tape, v)
     let vs = bloodspark.var_sdpa(mut pool, mut tape, qv, qv, vv)?
     let vsm = bloodspark.var_sdpa_masked(mut pool, mut tape, qv, qv, vv, cm)?
+    let vsf = bloodspark.var_sdpa_with_backend(mut pool, mut tape, qv, qv, vv, .Flash)?
+    let vse = bloodspark.var_sdpa_with_backend(mut pool, mut tape, qv, qv, vv, .Eager)?
+    let vsma = bloodspark.var_sdpa_masked_with_backend(mut pool, mut tape, qv, qv, vv, cm, .Auto)?
+    let vsmf = bloodspark.var_sdpa_masked_with_backend(mut pool, mut tape, qv, qv, vv, cm, .Flash)?
+    let vsme = bloodspark.var_sdpa_masked_with_backend(mut pool, mut tape, qv, qv, vv, cm, .Eager)?
     assert vs.tensor.layout.numel == 4 && vsm.tensor.layout.numel == 4
+    assert vsf.tensor.layout.numel == 4 && vse.tensor.layout.numel == 4
+    assert vsma.tensor.layout.numel == 4 && vsmf.tensor.layout.numel == 4 && vsme.tensor.layout.numel == 4
 
     // MHA forward (tape) and tape-free eval, masked and unmasked.
     let xt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [1, 3, 4], [
         0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8, 0.9, 1.0, -1.1, 1.2,
     ])?
     let cm3 = bloodspark.causal_mask_f64(mut pool, 3)?
+    let mha_flash = bloodspark.mha_with_backend(rebuilt.clone(), .Flash)
+    let mha_eager = bloodspark.mha_with_backend(rebuilt, .Eager)
+    assert mha_flash.sdpa_backend == .Flash && mha_eager.sdpa_backend == .Eager
     let vars = bloodspark.mha_bind(mut tape, mha)
     let xv = bloodspark.tape_param(mut tape, xt)
     let y = bloodspark.mha_forward(mut pool, mut tape, vars, xv)?
     let ym = bloodspark.mha_forward_masked(mut pool, mut tape, vars, xv, cm3)?
-    let ye = bloodspark.mha_eval(mut pool, rebuilt, xt)?
-    let yme = bloodspark.mha_eval_masked(mut pool, mha, xt, cm3)?
+    let ye = bloodspark.mha_eval(mut pool, mha_flash, xt)?
+    let yme = bloodspark.mha_eval_masked(mut pool, mha_eager, xt, cm3)?
     assert y.tensor.layout.numel == 12 && ym.tensor.layout.numel == 12
     assert ye.layout.numel == 12 && yme.layout.numel == 12
 

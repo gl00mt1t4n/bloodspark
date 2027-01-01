@@ -209,6 +209,7 @@ priv fn tfm_with_weight(
         o_proj: block.attn.o_proj.clone(),
         embed_dim: block.attn.embed_dim,
         num_heads: block.attn.num_heads,
+        sdpa_backend: block.attn.sdpa_backend,
     }
     let fc1 = if which == 3 {
         let wt = bloodspark.tensor.tensor_from_slice_f64(mut pool, [4, 8], w)?

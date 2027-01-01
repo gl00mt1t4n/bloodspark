@@ -36,6 +36,7 @@ Index: [`../adr/README.md`](../adr/README.md)
 | [`0003`](../adr/0003-strict-typed-errors-over-silent-nan.md) | IEEE-754 `NaN` propagation with strict typed errors on invalid reductions | Accepted |
 | [`0004`](../adr/0004-flat-root-api-and-manifest-enforcement.md) | Flat `bloodspark.*` root API with manifest and golden-file enforcement | Accepted |
 | [`0005`](../adr/0005-epoch-guarded-storage-marks-and-tape-vars.md) | Epoch-guarded `StorageMark` and `Var` handles | Accepted |
+| [`0006`](../adr/0006-sdpa-tape-side-store-and-logsumexp.md) | SDPA tape nodes with a tape-owned side store and saved logsumexp | Accepted |
 
 ## Registries, Manifests & Golden Files
 

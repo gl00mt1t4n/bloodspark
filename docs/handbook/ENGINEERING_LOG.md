@@ -6,6 +6,16 @@
 
 ## Log
 
+### 2027-01-01 — Vectorized FlashAttention-2 SDPA with `SdpaBackend` (`perf(nn)`)
+- Added an L1-resident FlashAttention-2 forward (`src/nn/sdpa.blood`): `6x16` AVX2 FMA micro-kernel on `f32x8` and `4x8` on `f64x4`, `entries_delta = 1`, and zero temp slab floats. The forward saves the `O(B*H*Tq)` logsumexp `L`, and all-masked tiles are skipped.
+- Added an AVX2-vectorized recomputation backward (`vjp_sdpa`) that reuses the saved `L`, so no `Tq x Tk` attention matrix is stored.
+- Added `SdpaBackend` (`Auto`, `Flash`, `Eager`) with `*_with_backend` variants (`tensor_sdpa_with_backend`, `var_sdpa_with_backend`, and masked forms) and `mha_with_backend`. `.Auto` routes masked/causal calls and any `Tq * Tk > 4096` to `Flash`; small unmasked calls stay on `Eager`.
+- Measured, `1T`, `[16, 4, T, 32]`, `f32`:
+  - Causal forward: `1.75x–2.72x` faster than `Eager`.
+  - Causal forward+backward: `1.01x–1.79x` faster.
+  - `StoragePool` peak memory cut `4x–50x` (`416 MB -> 16.1 MB` at `T=512`, causal fwd+bwd).
+- Verified: `scripts/parity/diff_pytorch.py` `934/934` (`0` fails); `blood test` `277/277` passed; `blood lint` `0` findings.
+
 ### 2027-01-01 — Standalone CUDA Package (`packages/bloodspark-cuda/`) — Arc 1 (`G1.1` + `G1.2`)
 - Added standalone `packages/bloodspark-cuda/` package with zero `std.Unsafe`, affine GPU resource tracking in `blood-lint.json`, and a 22-line `src/c/launch.c` `cuLaunchKernel` helper.
 - Verified on A100 #0: GEMM `19.02 / 135.16 / 266.83` TFLOPS, `RMSNorm` `1,277 GB/s`, `GELU` `1,320 GB/s`, and 5-op seam `93.70 µs` vs PyTorch `204.80 µs`.

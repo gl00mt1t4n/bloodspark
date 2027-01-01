@@ -47,6 +47,7 @@ priv fn attn_replace_weight(
         o_proj: if which == 3 { lin } else { mha.o_proj.clone() },
         embed_dim: mha.embed_dim,
         num_heads: mha.num_heads,
+        sdpa_backend: mha.sdpa_backend,
     }
 }
 

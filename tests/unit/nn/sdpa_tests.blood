@@ -1,0 +1,479 @@
+namespace bloodspark.nn
+
+priv fn sdpa_abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn sdpa_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn make_det_f32(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let i: u64 = 0
+    while i < n {
+        let v = (((i * 37 + seed * 13 + 7) % 101).to_f32() - 50.0) * 0.04
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn make_det_f64(n: u64, seed: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n)
+    let i: u64 = 0
+    while i < n {
+        let v = (((i * 37 + seed * 13 + 7) % 101).to_f64() - 50.0) * 0.04
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+// Reference eager SDPA using BloodSpark's existing matmul + masked_fill + softmax ops
+priv fn ref_sdpa_eager(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    has_mask: bool,
+    mask: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+} {
+    let dk = q.layout.shape[3]
+    let scale = 1.0 / std.f64.sqrt(dk.to_f64())
+    let kt = bloodspark.tensor.tensor_transpose(k, 2, 3)?
+    let scores = bloodspark.ops.matmul.tensor_matmul(mut pool, q, kt)?
+    let scaled = match q.dtype {
+        .F32 => bloodspark.ops.unary.tensor_mul_scalar_f32(mut pool, scores, scale.to_f32())?,
+        .F64 => bloodspark.ops.unary.tensor_mul_scalar_f64(mut pool, scores, scale)?,
+    }
+    let masked = if has_mask {
+        bloodspark.ops.mask.tensor_masked_fill(mut pool, scaled, mask, std.f64.NEG_INFINITY)?
+    } else {
+        scaled
+    }
+    let probs = bloodspark.ops.activation.tensor_softmax(mut pool, masked, 3)?
+    bloodspark.ops.matmul.tensor_matmul(mut pool, probs, v)?
+}
+
+priv fn assert_close_f32(
+    pool: bloodspark.storage.StoragePool,
+    got: bloodspark.tensor.Tensor,
+    expected: bloodspark.tensor.Tensor,
+    atol: f32,
+    rtol: f32,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    assert bloodspark.layout.layout_same_shape(got.layout, expected.layout)
+    let gd = bloodspark.tensor.tensor_data_f32(pool, got)?
+    let ed = bloodspark.tensor.tensor_data_f32(pool, expected)?
+    assert gd.len() == ed.len()
+    let i: u64 = 0
+    while i < gd.len() {
+        let diff = sdpa_abs_f32(gd[i] - ed[i])
+        let tol = atol + rtol * sdpa_abs_f32(ed[i])
+        assert diff <= tol
+        i += 1
+    }
+}
+
+priv fn assert_close_f64(
+    pool: bloodspark.storage.StoragePool,
+    got: bloodspark.tensor.Tensor,
+    expected: bloodspark.tensor.Tensor,
+    atol: f64,
+    rtol: f64,
+) fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.layout.NonContiguousView,
+} {
+    assert bloodspark.layout.layout_same_shape(got.layout, expected.layout)
+    let gd = bloodspark.tensor.tensor_data_f64(pool, got)?
+    let ed = bloodspark.tensor.tensor_data_f64(pool, expected)?
+    assert gd.len() == ed.len()
+    let i: u64 = 0
+    while i < gd.len() {
+        let diff = sdpa_abs_f64(gd[i] - ed[i])
+        let tol = atol + rtol * sdpa_abs_f64(ed[i])
+        assert diff <= tol
+        i += 1
+    }
+}
+
+test "SDPA forward parity vs eager reference (f32 + f64, square, non-square, multi-tile)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 2 * 1024 * 1024, 512 * 1024)
+
+    // 1. Non-square f32: [2, 3, 7, 13] @ [2, 3, 11, 13]^T @ [2, 3, 11, 9]
+    let q1 = bloodspark.from_slice_f32(mut pool, [2, 3, 7, 13], make_det_f32(2 * 3 * 7 * 13, 1).view_of())?
+    let k1 = bloodspark.from_slice_f32(mut pool, [2, 3, 11, 13], make_det_f32(2 * 3 * 11 * 13, 2).view_of())?
+    let v1 = bloodspark.from_slice_f32(mut pool, [2, 3, 11, 9], make_det_f32(2 * 3 * 11 * 9, 3).view_of())?
+    let got1 = bloodspark.sdpa(mut pool, q1, k1, v1)?
+    let ref1 = ref_sdpa_eager(mut pool, q1, k1, v1, false, q1)?
+    assert_close_f32(pool, got1, ref1, 1e-5, 1e-5)?
+
+    // 2. Multi-tile f32 (Tq=70 > 64, Tk=75 > 64, D=32)
+    let q2 = bloodspark.from_slice_f32(mut pool, [1, 2, 70, 32], make_det_f32(2 * 70 * 32, 4).view_of())?
+    let k2 = bloodspark.from_slice_f32(mut pool, [1, 2, 75, 32], make_det_f32(2 * 75 * 32, 5).view_of())?
+    let v2 = bloodspark.from_slice_f32(mut pool, [1, 2, 75, 24], make_det_f32(2 * 75 * 24, 6).view_of())?
+    let got2 = bloodspark.sdpa(mut pool, q2, k2, v2)?
+    let ref2 = ref_sdpa_eager(mut pool, q2, k2, v2, false, q2)?
+    assert_close_f32(pool, got2, ref2, 1e-5, 1e-5)?
+
+    // 3. Non-square + multi-tile f64 (Tq=35 > 32, Tk=37 > 32, Dk=13, Dv=11)
+    let q3 = bloodspark.from_slice_f64(mut pool, [1, 2, 35, 13], make_det_f64(2 * 35 * 13, 7).view_of())?
+    let k3 = bloodspark.from_slice_f64(mut pool, [1, 2, 37, 13], make_det_f64(2 * 37 * 13, 8).view_of())?
+    let v3 = bloodspark.from_slice_f64(mut pool, [1, 2, 37, 11], make_det_f64(2 * 37 * 11, 9).view_of())?
+    let got3 = bloodspark.sdpa(mut pool, q3, k3, v3)?
+    let ref3 = ref_sdpa_eager(mut pool, q3, k3, v3, false, q3)?
+    assert_close_f64(pool, got3, ref3, 1e-12, 1e-12)?
+}
+
+test "SDPA masked forward parity (causal, 2D, padding broadcast, f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 1024 * 1024, 512 * 1024)
+
+    // 1. Causal mask [1, 1, 70, 70] on multi-tile f32
+    let q1 = bloodspark.from_slice_f32(mut pool, [2, 2, 70, 17], make_det_f32(4 * 70 * 17, 11).view_of())?
+    let k1 = bloodspark.from_slice_f32(mut pool, [2, 2, 70, 17], make_det_f32(4 * 70 * 17, 12).view_of())?
+    let v1 = bloodspark.from_slice_f32(mut pool, [2, 2, 70, 19], make_det_f32(4 * 70 * 19, 13).view_of())?
+    let cm1 = bloodspark.causal_mask_f32(mut pool, 70)?
+    let got1 = bloodspark.sdpa_masked(mut pool, q1, k1, v1, cm1)?
+    let ref1 = ref_sdpa_eager(mut pool, q1, k1, v1, true, cm1)?
+    assert_close_f32(pool, got1, ref1, 1e-5, 1e-5)?
+
+    // 2. Padding broadcast mask [2, 1, 1, 11] on non-square f64
+    let q2 = bloodspark.from_slice_f64(mut pool, [2, 3, 7, 9], make_det_f64(6 * 7 * 9, 14).view_of())?
+    let k2 = bloodspark.from_slice_f64(mut pool, [2, 3, 11, 9], make_det_f64(6 * 11 * 9, 15).view_of())?
+    let v2 = bloodspark.from_slice_f64(mut pool, [2, 3, 11, 6], make_det_f64(6 * 11 * 6, 16).view_of())?
+    let pm_data = [
+        0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        0.0f64, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ]
+    let pm2 = bloodspark.from_slice_f64(mut pool, [2, 1, 1, 11], pm_data)?
+    let got2 = bloodspark.sdpa_masked(mut pool, q2, k2, v2, pm2)?
+    let ref2 = ref_sdpa_eager(mut pool, q2, k2, v2, true, pm2)?
+    assert_close_f64(pool, got2, ref2, 1e-12, 1e-12)?
+}
+
+test "SDPA non-contiguous transposed inputs match contiguous" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 256 * 1024, 64 * 1024)
+    // Simulate MHA layout: [B, T, H, D].transpose(1, 2) -> [B, H, T, D]
+    let q_raw = bloodspark.from_slice_f32(mut pool, [2, 13, 3, 16], make_det_f32(2 * 13 * 3 * 16, 21).view_of())?
+    let k_raw = bloodspark.from_slice_f32(mut pool, [2, 19, 3, 16], make_det_f32(2 * 19 * 3 * 16, 22).view_of())?
+    let v_raw = bloodspark.from_slice_f32(mut pool, [2, 19, 3, 16], make_det_f32(2 * 19 * 3 * 16, 23).view_of())?
+
+    let q_view = bloodspark.transpose(q_raw, 1, 2)?
+    let k_view = bloodspark.transpose(k_raw, 1, 2)?
+    let v_view = bloodspark.transpose(v_raw, 1, 2)?
+
+    let got = bloodspark.sdpa(mut pool, q_view, k_view, v_view)?
+    let expected = ref_sdpa_eager(mut pool, q_view, k_view, v_view, false, q_view)?
+    assert_close_f32(pool, got, expected, 1e-5, 1e-5)?
+}
+
+test "SDPA StoragePool budget: exactly 1 entry and O.numel floats on [16, 4, 64, 32] f32" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 4 * 131072 + 1024, 64)
+    let n: u64 = 16 * 4 * 64 * 32
+    let q = bloodspark.from_slice_f32(mut pool, [16, 4, 64, 32], make_det_f32(n, 31).view_of())?
+    let k = bloodspark.from_slice_f32(mut pool, [16, 4, 64, 32], make_det_f32(n, 32).view_of())?
+    let v = bloodspark.from_slice_f32(mut pool, [16, 4, 64, 32], make_det_f32(n, 33).view_of())?
+
+    let before = bloodspark.pool_mark(pool)
+    let out = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Flash)?
+    let after = bloodspark.pool_mark(pool)
+
+    assert out.layout.numel == n
+    assert after.entries_used - before.entries_used == 1
+    assert after.f32_used - before.f32_used == n
+    assert after.f64_used - before.f64_used == 0
+}
+
+test "SDPA f64 central finite-difference gradcheck (unmasked, dQ/dK/dV)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 64, 64 * 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // Non-square [1, 2, 4, 5], [1, 2, 6, 5], [1, 2, 6, 3]
+    let q_data = make_det_f64(2 * 4 * 5, 41)
+    let k_data = make_det_f64(2 * 6 * 5, 42)
+    let v_data = make_det_f64(2 * 6 * 3, 43)
+    let w_data = make_det_f64(2 * 4 * 3, 44)
+
+    let q_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 4, 5], q_data.view_of())?
+    let k_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 6, 5], k_data.view_of())?
+    let v_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 6, 3], v_data.view_of())?
+    let w_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 4, 3], w_data.view_of())?
+
+    let rep_q = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 4, 5], q_data.view_of(), cfg) { mut p, mut t, qv =>
+        let kv = bloodspark.autograd.tape_const(mut t, k_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, v_fixed)
+        let y = bloodspark.var_sdpa(mut p, mut t, qv, kv, vv)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_q.passed
+
+    let rep_k = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 6, 5], k_data.view_of(), cfg) { mut p, mut t, kv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, v_fixed)
+        let y = bloodspark.var_sdpa(mut p, mut t, qv, kv, vv)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_k.passed
+
+    let rep_v = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 6, 3], v_data.view_of(), cfg) { mut p, mut t, vv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let kv = bloodspark.autograd.tape_const(mut t, k_fixed)
+        let y = bloodspark.var_sdpa(mut p, mut t, qv, kv, vv)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_v.passed
+}
+
+test "SDPA f64 central finite-difference gradcheck (masked causal + aliased self-attn)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 64, 64 * 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    let q_data = make_det_f64(2 * 5 * 4, 51)
+    let k_data = make_det_f64(2 * 5 * 4, 52)
+    let v_data = make_det_f64(2 * 5 * 4, 53)
+    let w_data = make_det_f64(2 * 5 * 4, 54)
+
+    let q_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], q_data.view_of())?
+    let k_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], k_data.view_of())?
+    let v_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], v_data.view_of())?
+    let w_fixed = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], w_data.view_of())?
+    let mask = bloodspark.causal_mask_f64(mut pool, 5)?
+
+    let rep_q = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 5, 4], q_data.view_of(), cfg) { mut p, mut t, qv =>
+        let kv = bloodspark.autograd.tape_const(mut t, k_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, v_fixed)
+        let y = bloodspark.var_sdpa_masked(mut p, mut t, qv, kv, vv, mask)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_q.passed
+
+    let rep_k = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 5, 4], k_data.view_of(), cfg) { mut p, mut t, kv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, v_fixed)
+        let y = bloodspark.var_sdpa_masked(mut p, mut t, qv, kv, vv, mask)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_k.passed
+
+    let rep_v = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 5, 4], v_data.view_of(), cfg) { mut p, mut t, vv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let kv = bloodspark.autograd.tape_const(mut t, k_fixed)
+        let y = bloodspark.var_sdpa_masked(mut p, mut t, qv, kv, vv, mask)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_v.passed
+
+    // Aliased self-attention: var_sdpa_masked(x, x, x, mask)
+    let rep_self = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 5, 4], q_data.view_of(), cfg) { mut p, mut t, xv =>
+        let y = bloodspark.var_sdpa_masked(mut p, mut t, xv, xv, xv, mask)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_self.passed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdpa_fwd_zero_alloc(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.NonContiguousView,
+} {
+    let out = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Flash)?
+    let val = bloodspark.data_f32(pool, out)?[0]
+    bloodspark.pool_reset(mut pool, mark)
+    val
+}
+
+test "SDPA warmed forward loop executes with 0 heap allocations" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 512 * 1024, 64)
+    let n: u64 = 2 * 2 * 32 * 16
+    let q = bloodspark.from_slice_f32(mut pool, [2, 2, 32, 16], make_det_f32(n, 61).view_of())?
+    let k = bloodspark.from_slice_f32(mut pool, [2, 2, 32, 16], make_det_f32(n, 62).view_of())?
+    let v = bloodspark.from_slice_f32(mut pool, [2, 2, 32, 16], make_det_f32(n, 63).view_of())?
+    let mark = bloodspark.pool_mark(pool)
+    // Warm up slab once and verify single-entry Flash allocation.
+    let _ = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Flash)?
+    let after = bloodspark.pool_mark(pool)
+    assert after.entries_used - mark.entries_used == 1
+    bloodspark.pool_reset(mut pool, mark)
+
+    let v0 = sdpa_fwd_zero_alloc(mut pool, q, k, v, mark)?
+    let v1 = sdpa_fwd_zero_alloc(mut pool, q, k, v, mark)?
+    assert v0 == v1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sdpa_bwd_zero_alloc(
+    mut pool: bloodspark.storage.StoragePool,
+    mut tape: bloodspark.autograd.Tape,
+    mut grads: bloodspark.autograd.GradStore,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mark: bloodspark.storage.StorageMark,
+) -> f32 fails {
+    bloodspark.storage.InvalidStorageId,
+    bloodspark.storage.DtypeMismatch,
+    bloodspark.ops.matmul.MatmulShapeMismatch,
+    bloodspark.layout.BroadcastIncompatible,
+    bloodspark.layout.AxisOutOfBounds,
+    bloodspark.layout.NonContiguousView,
+    bloodspark.layout.RankOverflow,
+    bloodspark.layout.CannotSqueezeNonUnitDim,
+    bloodspark.autograd.NonScalarBackward,
+    bloodspark.autograd.InvalidNodeId,
+    bloodspark.autograd.MissingGrad,
+} {
+    bloodspark.autograd.tape_reset(mut tape)
+    let qv = bloodspark.autograd.tape_param(mut tape, q)
+    let kv = bloodspark.autograd.tape_param(mut tape, k)
+    let vv = bloodspark.autograd.tape_param(mut tape, v)
+    let y = bloodspark.var_sdpa_with_backend(mut pool, mut tape, qv, kv, vv, .Flash)?
+    let loss = bloodspark.var_sum(mut pool, mut tape, y)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, loss, mut grads)?
+    let dq = bloodspark.autograd.grad_of(grads, qv)?
+    let val = bloodspark.data_f32(pool, dq)?[0]
+    bloodspark.pool_reset(mut pool, mark)
+    val
+}
+
+test "SDPA Flash vs Eager parity (fwd+bwd), gradcheck, zero-alloc bwd, and mha_with_backend" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 2 * 1024 * 1024, 512 * 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(64)
+    let grads = bloodspark.autograd.grad_store_with_capacity(64)
+
+    let n: u64 = 2 * 2 * 16 * 8
+    let q = bloodspark.from_slice_f32(mut pool, [2, 2, 16, 8], make_det_f32(n, 71).view_of())?
+    let k = bloodspark.from_slice_f32(mut pool, [2, 2, 16, 8], make_det_f32(n, 72).view_of())?
+    let v = bloodspark.from_slice_f32(mut pool, [2, 2, 16, 8], make_det_f32(n, 73).view_of())?
+
+    // Forward parity: .Flash vs .Eager
+    let of = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Flash)?
+    let oe = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Eager)?
+    let sf = bloodspark.data_f32(pool, of)?
+    let se = bloodspark.data_f32(pool, oe)?
+    let i: u64 = 0
+    while i < n {
+        assert std.f32.abs(sf[i] - se[i]) <= 1.0e-5
+        i += 1
+    }
+
+    // Backward parity: .Flash vs .Eager
+    bloodspark.autograd.tape_reset(mut tape)
+    let qf = bloodspark.autograd.tape_param(mut tape, q)
+    let kf = bloodspark.autograd.tape_param(mut tape, k)
+    let vf = bloodspark.autograd.tape_param(mut tape, v)
+    let yf = bloodspark.var_sdpa_with_backend(mut pool, mut tape, qf, kf, vf, .Flash)?
+    let lf = bloodspark.var_sum(mut pool, mut tape, yf)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, lf, mut grads)?
+    let dqf_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, qf)?)?
+    let dkf_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, kf)?)?
+    let dvf_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, vf)?)?
+
+    bloodspark.autograd.tape_reset(mut tape)
+    let qe = bloodspark.autograd.tape_param(mut tape, q)
+    let ke = bloodspark.autograd.tape_param(mut tape, k)
+    let ve = bloodspark.autograd.tape_param(mut tape, v)
+    let ye = bloodspark.var_sdpa_with_backend(mut pool, mut tape, qe, ke, ve, .Eager)?
+    let le = bloodspark.var_sum(mut pool, mut tape, ye)?
+    bloodspark.autograd.tape_backward_into(mut pool, tape, le, mut grads)?
+    let dqe_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, qe)?)?
+    let dke_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, ke)?)?
+    let dve_c = bloodspark.tensor.tensor_contiguous(mut pool, bloodspark.autograd.grad_of(grads, ve)?)?
+    let dqf_s = bloodspark.data_f32(pool, dqf_c)?
+    let dkf_s = bloodspark.data_f32(pool, dkf_c)?
+    let dvf_s = bloodspark.data_f32(pool, dvf_c)?
+    let dqe_s = bloodspark.data_f32(pool, dqe_c)?
+    let dke_s = bloodspark.data_f32(pool, dke_c)?
+    let dve_s = bloodspark.data_f32(pool, dve_c)?
+    let j: u64 = 0
+    while j < n {
+        assert std.f32.abs(dqf_s[j] - dqe_s[j]) <= 1.0e-5
+        assert std.f32.abs(dkf_s[j] - dke_s[j]) <= 1.0e-5
+        assert std.f32.abs(dvf_s[j] - dve_s[j]) <= 1.0e-5
+        j += 1
+    }
+
+    // Zero-alloc backward loop on .Flash
+    let mark = bloodspark.pool_mark(pool)
+    let _ = sdpa_bwd_zero_alloc(mut pool, mut tape, mut grads, q, k, v, mark)?
+    let b0 = sdpa_bwd_zero_alloc(mut pool, mut tape, mut grads, q, k, v, mark)?
+    let b1 = sdpa_bwd_zero_alloc(mut pool, mut tape, mut grads, q, k, v, mark)?
+    assert b0 == b1
+
+    // Explicit .Flash f64 gradcheck
+    let n64: u64 = 1 * 2 * 5 * 4
+    let q64_d = make_det_f64(n64, 81)
+    let k64_d = make_det_f64(n64, 82)
+    let v64_d = make_det_f64(n64, 83)
+    let w64_d = make_det_f64(n64, 84)
+    let k64 = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], k64_d.view_of())?
+    let v64 = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], v64_d.view_of())?
+    let w64 = bloodspark.from_slice_f64(mut pool, [1, 2, 5, 4], w64_d.view_of())?
+    let cfg = bloodspark.gradcheck.default_config()
+    let rep = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 2, 5, 4], q64_d.view_of(), cfg) { mut p, mut t, qv =>
+        let kv = bloodspark.autograd.tape_const(mut t, k64)
+        let vv = bloodspark.autograd.tape_const(mut t, v64)
+        let y = bloodspark.var_sdpa_with_backend(mut p, mut t, qv, kv, vv, .Flash)?
+        let wv = bloodspark.autograd.tape_const(mut t, w64)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep.passed
+
+    // mha_with_backend parity (.Flash vs .Eager)
+    let mha = provide { bloodspark.rng.SeededRandom(42) } {
+        bloodspark.mha_init_f64(mut pool, 8, 2)?
+    }
+    let mha_f = bloodspark.mha_with_backend(mha.clone(), .Flash)
+    let mha_e = bloodspark.mha_with_backend(mha, .Eager)
+    let x = bloodspark.from_slice_f64(mut pool, [1, 4, 8], make_det_f64(32, 91).view_of())?
+    let mf = bloodspark.mha_eval(mut pool, mha_f, x)?
+    let me = bloodspark.mha_eval(mut pool, mha_e, x)?
+    let mfs = bloodspark.data_f64(pool, mf)?
+    let mes = bloodspark.data_f64(pool, me)?
+    let m: u64 = 0
+    while m < 32 {
+        assert std.f64.abs(mfs[m] - mes[m]) <= 1.0e-12
+        m += 1
+    }
+}

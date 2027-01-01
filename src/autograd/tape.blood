@@ -80,10 +80,12 @@ pub enum OpKind {
     HuberLossMean
     SmoothL1LossElem
     SmoothL1LossMean
-    // Fused normalization layers
+    // Fused normalization & attention layers
     RmsNorm
     LayerNorm
     Embedding
+    Sdpa
+    SdpaMasked
 }
 
 @derive(Eq, Show)
@@ -123,6 +125,8 @@ pub struct Tape {
     pub epoch: u64
     pub idx_slab: Vec<u64>
     pub idx_used: u64
+    pub extra_tensors: Vec<bloodspark.tensor.Tensor>
+    pub extra_used: u64
 }
 
 pub struct GradStore {
@@ -177,6 +181,8 @@ pub fn tape_with_capacity(cap: u64) -> Tape {
         epoch: 1,
         idx_slab: Vec.with_capacity<u64>(cap),
         idx_used: 0,
+        extra_tensors: Vec.with_capacity<bloodspark.tensor.Tensor>(16),
+        extra_used: 0,
     }
 }
 
@@ -188,7 +194,115 @@ pub fn tape_reset(mut tape: Tape) {
     tape.used = 0
     tape.leaf_used = 0
     tape.idx_used = 0
+    tape.extra_used = 0
     tape.epoch += 1
+}
+
+priv fn tape_push_extra_tensor(mut tape: Tape, t: bloodspark.tensor.Tensor) -> u64 {
+    let slot = tape.extra_used
+    if slot < tape.extra_tensors.len() {
+        tape.extra_tensors[slot] = tensor_clone(t)
+    } else {
+        tape.extra_tensors.push(tensor_clone(t))
+    }
+    tape.extra_used = slot + 1
+    slot
+}
+
+pub fn tape_push_sdpa(
+    mut tape: Tape,
+    q: Var,
+    k: Var,
+    v: Var,
+    out: bloodspark.tensor.Tensor,
+    lse: bloodspark.tensor.Tensor,
+) -> Var {
+    if !q.requires_grad && !k.requires_grad && !v.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+            epoch: 0,
+        }
+    }
+    let v_slot = tape_push_extra_tensor(mut tape, v.tensor)
+    let lse_slot = tape_push_extra_tensor(mut tape, lse)
+    let node = TapeNode {
+        op: .Sdpa,
+        in0: q.node,
+        has_in0: true,
+        in0_rg: q.requires_grad,
+        in1: k.node,
+        has_in1: true,
+        in1_rg: k.requires_grad,
+        in2: v.node,
+        has_in2: true,
+        in2_rg: v.requires_grad,
+        saved0: tensor_clone(q.tensor),
+        saved1: tensor_clone(k.tensor),
+        out: tensor_clone(out),
+        axis0: v_slot,
+        axis1: 0,
+        axis2: lse_slot,
+        keepdim: false,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+        epoch: tape.epoch,
+    }
+}
+
+pub fn tape_push_sdpa_masked(
+    mut tape: Tape,
+    q: Var,
+    k: Var,
+    v: Var,
+    mask: bloodspark.tensor.Tensor,
+    out: bloodspark.tensor.Tensor,
+    lse: bloodspark.tensor.Tensor,
+) -> Var {
+    if !q.requires_grad && !k.requires_grad && !v.requires_grad {
+        return Var {
+            tensor: tensor_clone(out),
+            node: 0,
+            requires_grad: false,
+            epoch: 0,
+        }
+    }
+    let v_slot = tape_push_extra_tensor(mut tape, v.tensor)
+    let m_slot = tape_push_extra_tensor(mut tape, mask)
+    let lse_slot = tape_push_extra_tensor(mut tape, lse)
+    let node = TapeNode {
+        op: .SdpaMasked,
+        in0: q.node,
+        has_in0: true,
+        in0_rg: q.requires_grad,
+        in1: k.node,
+        has_in1: true,
+        in1_rg: k.requires_grad,
+        in2: v.node,
+        has_in2: true,
+        in2_rg: v.requires_grad,
+        saved0: tensor_clone(q.tensor),
+        saved1: tensor_clone(k.tensor),
+        out: tensor_clone(out),
+        axis0: v_slot,
+        axis1: m_slot,
+        axis2: lse_slot,
+        keepdim: true,
+        scalar_f64: 0.0,
+    }
+    let id = tape_push_raw(mut tape, move node)
+    Var {
+        tensor: tensor_clone(out),
+        node: id,
+        requires_grad: true,
+        epoch: tape.epoch,
+    }
 }
 
 priv fn tape_push_raw(mut tape: Tape, move node: TapeNode) -> u64 {
@@ -1507,6 +1621,65 @@ pub fn tape_backward_into(
                     }
                     if in2_rg {
                         accumulate_grad(mut pool, mut store, in2, grads.db)?
+                    }
+                },
+                .Sdpa => {
+                    let v_slot = tape.nodes[idx].axis0
+                    let lse_slot = tape.nodes[idx].axis2
+                    let grads = bloodspark.nn.vjp_sdpa(
+                        mut pool,
+                        tape.nodes[idx].saved0,
+                        tape.nodes[idx].saved1,
+                        tape.extra_tensors[v_slot],
+                        tape.nodes[idx].out,
+                        tape.extra_tensors[lse_slot],
+                        dout,
+                        false,
+                        tape.nodes[idx].out,
+                        bloodspark.nn.SdpaGradMask {
+                            need_dq: in0_rg,
+                            need_dk: in1_rg,
+                            need_dv: in2_rg,
+                        },
+                    )?
+                    if in0_rg {
+                        accumulate_grad(mut pool, mut store, in0, grads.dq)?
+                    }
+                    if in1_rg {
+                        accumulate_grad(mut pool, mut store, in1, grads.dk)?
+                    }
+                    if in2_rg {
+                        accumulate_grad(mut pool, mut store, in2, grads.dv)?
+                    }
+                },
+                .SdpaMasked => {
+                    let v_slot = tape.nodes[idx].axis0
+                    let m_slot = tape.nodes[idx].axis1
+                    let lse_slot = tape.nodes[idx].axis2
+                    let grads = bloodspark.nn.vjp_sdpa(
+                        mut pool,
+                        tape.nodes[idx].saved0,
+                        tape.nodes[idx].saved1,
+                        tape.extra_tensors[v_slot],
+                        tape.nodes[idx].out,
+                        tape.extra_tensors[lse_slot],
+                        dout,
+                        true,
+                        tape.extra_tensors[m_slot],
+                        bloodspark.nn.SdpaGradMask {
+                            need_dq: in0_rg,
+                            need_dk: in1_rg,
+                            need_dv: in2_rg,
+                        },
+                    )?
+                    if in0_rg {
+                        accumulate_grad(mut pool, mut store, in0, grads.dq)?
+                    }
+                    if in1_rg {
+                        accumulate_grad(mut pool, mut store, in1, grads.dk)?
+                    }
+                    if in2_rg {
+                        accumulate_grad(mut pool, mut store, in2, grads.dv)?
                     }
                 },
             }
