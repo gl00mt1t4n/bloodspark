@@ -1,0 +1,176 @@
+namespace bloodspark_cuda.ptx
+
+pub struct CudaModule {
+    pub handle: u64
+}
+
+@derive(Copy)
+pub struct CudaFunction {
+    pub handle: u64
+}
+
+pub struct KernelArgs {
+    pub buf: Vec<u8>
+}
+
+pub fn args_new() -> KernelArgs {
+    KernelArgs { buf: Vec.with_capacity(64) }
+}
+
+pub fn args_with_capacity(cap: u64) -> KernelArgs {
+    KernelArgs { buf: Vec.with_capacity(cap) }
+}
+
+pub fn args_reset(mut args: KernelArgs) {
+    args.buf.clear()
+}
+
+priv fn args_align(mut args: KernelArgs, align: u64) {
+    let rem = args.buf.len() % align
+    if (rem != 0) {
+        let pad = align - rem
+        for _ in 0..pad {
+            args.buf.push(0)
+        }
+    }
+}
+
+pub fn args_push_u64(mut args: KernelArgs, v: u64) {
+    args_align(mut args, 8)
+    args.buf.push((v & 255).to_u8())
+    args.buf.push(((v >> 8) & 255).to_u8())
+    args.buf.push(((v >> 16) & 255).to_u8())
+    args.buf.push(((v >> 24) & 255).to_u8())
+    args.buf.push(((v >> 32) & 255).to_u8())
+    args.buf.push(((v >> 40) & 255).to_u8())
+    args.buf.push(((v >> 48) & 255).to_u8())
+    args.buf.push(((v >> 56) & 255).to_u8())
+}
+
+pub fn args_push_u32(mut args: KernelArgs, v: u32) {
+    args_align(mut args, 4)
+    args.buf.push((v & 255).to_u8())
+    args.buf.push(((v >> 8) & 255).to_u8())
+    args.buf.push(((v >> 16) & 255).to_u8())
+    args.buf.push(((v >> 24) & 255).to_u8())
+}
+
+pub fn args_push_i32(mut args: KernelArgs, v: i32) {
+    args_push_u32(mut args, v.to_u32())
+}
+
+pub fn args_push_f32(mut args: KernelArgs, v: f32) {
+    args_push_u32(mut args, std.f32.to_bits(v))
+}
+
+priv fn max_ptx_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+pub fn module_load_ptx_bytes(ptx: [u8]) -> CudaModule
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let img: Vec<u8> = Vec.with_capacity(ptx.len() + 1)
+    for i in 0..ptx.len() {
+        img.push(ptx[i])
+    }
+    img.push(0)
+    let handle: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuModuleLoadData",
+        bloodspark_cuda.ffi.CudaDriver.cu_module_load_data(mut handle, img),
+    )?
+    CudaModule { handle: handle }
+}
+
+pub fn module_load_ptx_file(path: str) -> CudaModule
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_ptx_bytes())?
+    let img: Vec<u8> = bytes.into_vec()
+    img.push(0)
+    let handle: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuModuleLoadData",
+        bloodspark_cuda.ffi.CudaDriver.cu_module_load_data(mut handle, img),
+    )?
+    CudaModule { handle: handle }
+}
+
+pub fn module_get_function(m: CudaModule, name: str) -> CudaFunction
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let c_name = std.bytes.Bytes.new()
+    c_name.push_str(name)
+    c_name.push_byte(0)
+    let handle: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuModuleGetFunction",
+        bloodspark_cuda.ffi.CudaDriver.cu_module_get_function(mut handle, m.handle, c_name.view_of()),
+    )?
+    CudaFunction { handle: handle }
+}
+
+pub fn module_unload(mut m: CudaModule)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (m.handle != 0) {
+        let h = m.handle
+        m.handle = 0
+        bloodspark_cuda.error.check_cuda(
+            "cuModuleUnload",
+            bloodspark_cuda.ffi.CudaDriver.cu_module_unload(h),
+        )?
+    }
+}
+
+pub fn launch_grid(
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    smem: u32,
+    args: KernelArgs
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.error.check_cuda(
+        "cuLaunchKernel",
+        bloodspark_cuda.ffi.CudaLaunch.launch_kernel(
+            func.handle,
+            gx,
+            gy,
+            gz,
+            bx,
+            by,
+            bz,
+            smem,
+            0,
+            args.buf,
+            args.buf.len(),
+        ),
+    )?
+}
+
+pub fn launch_1d(func: CudaFunction, n: u64, block: u32, smem: u32, args: KernelArgs)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (n == 0) {
+        return
+    }
+    if (block == 0) {
+        fail bloodspark_cuda.error.CudaError { op: "launch_1d", code: 1 }
+    }
+    let b = block.to_u64()
+    let gx = ((n + b - 1) / b).to_u32()
+    launch_grid(func, gx, 1, 1, block, 1, 1, smem, args)?
+}

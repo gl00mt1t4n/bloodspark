@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2027-01-01 — Standalone CUDA Package (`packages/bloodspark-cuda/`) — Arc 1 (`G1.1` + `G1.2`)
+- Added standalone `packages/bloodspark-cuda/` package with zero `std.Unsafe`, affine GPU resource tracking in `blood-lint.json`, and a 22-line `src/c/launch.c` `cuLaunchKernel` helper.
+- Verified on A100 #0: GEMM `19.02 / 135.16 / 266.83` TFLOPS, `RMSNorm` `1,277 GB/s`, `GELU` `1,320 GB/s`, and 5-op seam `93.70 µs` vs PyTorch `204.80 µs`.
+- Core `bloodspark` (`lib.blood`, `src/`, `package.blood`, `tests/`) is untouched; formal `Device`/`Storage` ADR is scoped for Arc 4 Plan B.
+
 ### 2026-12-31 — In-Place Bias Epilogue for Linear Forward and Eval (`linear_forward` / `linear_eval`)
 - `linear_forward` and `linear_eval` (`src/nn/linear.blood`) no longer allocate a second output slab for the bias add. When `bias_epilogue_ok` holds (contiguous rank-1 `[cols]` bias, same dtype as `mm`, length equal to the last axis of a contiguous `mm`), `add_bias_epilogue` adds the bias into the matmul slab in place (`f32x8` / `f64x4` SIMD, element-wise `out + bias`, no FMA, no reassociation). Any other case falls back to the previous `var_add` / `tensor_add` path, unchanged.
 - The autograd path still records one `Add` tape node on `mm`, so graph shape is unchanged. Backward stays correct because the `Add` VJP reads only layouts, and the `MatMul` VJP reads `x`, `W` and `dout`, never its `out` (the slab that now holds the biased values). The reasoning is in the source header comment.

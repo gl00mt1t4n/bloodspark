@@ -217,6 +217,28 @@ pub fn gpu_pool_zero_buf(pool: GpuPool, buf: GpuBuf)
     }
 }
 
+pub fn gpu_pool_fill_sentinel_f32(pool: GpuPool, buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_f32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_fill_sentinel_f32",
+        }
+    }
+    if (buf.bytes > 0) {
+        bloodspark_cuda.error.check_cuda(
+            "cuMemsetD8_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(buf.ptr, 127, buf.bytes),
+        )?
+    }
+}
+
 pub fn gpu_pool_mark(mut pool: GpuPool) -> GpuMark {
     if (pool.generation == 0) {
         pool.generation = 1
