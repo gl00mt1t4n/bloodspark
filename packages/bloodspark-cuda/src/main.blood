@@ -1,0 +1,88 @@
+namespace bloodspark_cuda.smoke
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas } {
+        let ok = run_smoke() catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("cuBLAS error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Invalid GPU copy: $reason")
+                false
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("Malformed UTF-8 in CUDA device name")
+                false
+            }
+            std.sys.IoError { .. } => {
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}
+
+priv fn run_smoke() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        std.Malformed,
+        std.sys.IoError,
+    }
+{
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer destroy error in $op: $code")
+            }
+        }
+    }
+
+    let count = bloodspark_cuda.device.device_count()?
+    let name = bloodspark_cuda.device.device_name(ctx.device)?
+    let (free_bytes, total_bytes) = bloodspark_cuda.device.mem_info(ctx)?
+    let free_mib = free_bytes / (1024 * 1024)
+    let total_mib = total_bytes / (1024 * 1024)
+    write_line("devices=$count name=$name free_mib=$free_mib total_mib=$total_mib")?
+
+    let src: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let dst: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let dptr = bloodspark_cuda.device.alloc_raw(ctx, 16)?
+    defer {
+        bloodspark_cuda.device.free_raw(ctx, dptr) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer free error in $op: $code")
+            }
+        }
+    }
+
+    bloodspark_cuda.device.copy_h2d_f32(ctx, dptr, src)?
+    bloodspark_cuda.device.copy_d2h_f32(ctx, mut dst, dptr)?
+    bloodspark_cuda.device.sync(ctx)?
+
+    for i in 0..4 {
+        if (src[i].to_bits() != dst[i].to_bits()) {
+            write_line("MISMATCH at index $i")?
+            return false
+        }
+    }
+
+    let handle: u64 = 0
+    bloodspark_cuda.error.check_cublas("cublasCreate_v2", bloodspark_cuda.ffi.Cublas.cublas_create(mut handle))?
+    bloodspark_cuda.error.check_cublas("cublasDestroy_v2", bloodspark_cuda.ffi.Cublas.cublas_destroy(handle))?
+
+    write_line("H2D->D2H round-trip exact match (16 bytes) + cuBLAS create/destroy OK")?
+    true
+}

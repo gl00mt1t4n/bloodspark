@@ -1,0 +1,51 @@
+namespace bloodspark_cuda.error
+
+pub struct CudaError {
+    pub op: str
+    pub code: i32
+}
+
+pub struct CublasError {
+    pub op: str
+    pub code: i32
+}
+
+pub struct InvalidGpuCopy {
+    pub reason: str
+}
+
+@derive(Copy)
+pub struct GpuOutOfMemory {
+    pub requested: u64
+    pub available: u64
+}
+
+@derive(Copy)
+pub struct StaleGpuTensor {
+    pub expected_gen: u64
+    pub actual_gen: u64
+}
+
+pub struct InvalidGpuDtype {
+    pub op: str
+}
+
+pub struct InvalidGpuMark {
+    pub reason: str
+}
+
+pub struct InvalidGpuShape {
+    pub reason: str
+}
+
+pub fn check_cuda(op: str, code: i32) fails { CudaError } {
+    if (code != 0) {
+        fail CudaError { op: op.clone(), code: code }
+    }
+}
+
+pub fn check_cublas(op: str, code: i32) fails { CublasError } {
+    if (code != 0) {
+        fail CublasError { op: op.clone(), code: code }
+    }
+}

@@ -1,0 +1,296 @@
+namespace bloodspark_cuda.pool_smoke
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { bloodspark_cuda.ffi.CudaDriver } {
+        let ok = run_pool_smoke() catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuMark { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuMark: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}
+
+priv fn run_pool_smoke() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        std.sys.IoError,
+    }
+{
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+
+    let capacity: u64 = 64 * 1024 * 1024
+    let pool = bloodspark_cuda.pool.gpu_pool_new(capacity, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    // Check 1: Create 64 MiB GpuPool (alloc_calls == 1), allocate persistent weight (gen == 0), copy H2D, mark()
+    if (pool.alloc_calls != 1) {
+        write_line("FAIL check 1: expected alloc_calls=1, got ${pool.alloc_calls}")?
+        return false
+    }
+    if (pool.generation != 0) {
+        write_line("FAIL check 1: expected initial generation=0, got ${pool.generation}")?
+        return false
+    }
+
+    let weight_src: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let weight_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 4, bloodspark_cuda.pool.GpuDtype.F32)?
+    if (weight_buf.gen != 0) {
+        write_line("FAIL check 1: expected weight gen=0, got ${weight_buf.gen}")?
+        return false
+    }
+    if (weight_buf.ptr % 256 != 0) {
+        write_line("FAIL check 1: weight ptr not 256-aligned")?
+        return false
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, weight_buf, weight_src)?
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    if (pool.generation != 1) {
+        write_line("FAIL check 1: expected generation=1 after mark, got ${pool.generation}")?
+        return false
+    }
+    write_line("CHECK1_OK capacity_mib=64 alloc_calls=${pool.alloc_calls} weight_gen=${weight_buf.gen} mark_used=${mark.used}")?
+
+    // Check 2: 100 steps allocating F32(1024), Bf16(513), I32(257), verify alignment, data, reset, 0 allocs/step
+    let step_src: Vec<f32> = Vec.with_capacity(1024)
+    let step_dst: Vec<f32> = Vec.with_capacity(1024)
+    for _ in 0..1024 {
+        step_src.push(0.0)
+        step_dst.push(0.0)
+    }
+
+    let saved_step1_buf = bloodspark_cuda.pool.GpuBuf {
+        ptr: 0
+        numel: 0
+        bytes: 0
+        dtype: bloodspark_cuda.pool.GpuDtype.F32
+        gen: 0
+        pool_id: 0
+    }
+    let have_saved: bool = false
+
+    for step in 0..100 {
+        let f32_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 1024, bloodspark_cuda.pool.GpuDtype.F32)?
+        let bf16_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 513, bloodspark_cuda.pool.GpuDtype.Bf16)?
+        let i32_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 257, bloodspark_cuda.pool.GpuDtype.I32)?
+
+        if (f32_buf.ptr % 256 != 0 || bf16_buf.ptr % 256 != 0 || i32_buf.ptr % 256 != 0) {
+            write_line("FAIL check 2: unaligned ptr at step $step")?
+            return false
+        }
+        if (bf16_buf.bytes != 1026 || i32_buf.bytes != 1028) {
+            write_line("FAIL check 2: unexpected byte size at step $step")?
+            return false
+        }
+
+        let tag: f32 = (step + 1).to_f32()
+        step_src[0] = tag
+        step_src[511] = tag * 2.0
+        step_src[1023] = tag * 3.0
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, f32_buf, step_src)?
+        bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut step_dst, f32_buf)?
+        bloodspark_cuda.device.sync(ctx)?
+
+        if (step_dst[0].to_bits() != step_src[0].to_bits()
+            || step_dst[511].to_bits() != step_src[511].to_bits()
+            || step_dst[1023].to_bits() != step_src[1023].to_bits())
+        {
+            write_line("FAIL check 2: round-trip mismatch at step $step")?
+            return false
+        }
+
+        if (step == 0) {
+            saved_step1_buf = f32_buf
+            have_saved = true
+        }
+
+        bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+        if (pool.used != mark.used) {
+            write_line("FAIL check 2: pool.used=${pool.used} != mark.used=${mark.used} at step $step")?
+            return false
+        }
+        if (pool.alloc_calls != 1) {
+            write_line("FAIL check 2: alloc_calls=${pool.alloc_calls} != 1 at step $step")?
+            return false
+        }
+    }
+    write_line("CHECK2_OK steps=100 aligned=256B used=${pool.used} mark_used=${mark.used} alloc_calls=${pool.alloc_calls} gen=${pool.generation}")?
+
+    // Check 3: Saved Step-1 ephemeral GpuBuf fails cleanly with StaleGpuTensor after reset()
+    if (!have_saved) {
+        write_line("FAIL check 3: missing saved step-1 buffer")?
+        return false
+    }
+    let stale_caught = false
+    let stale_expected: u64 = 0
+    let stale_actual: u64 = 0
+    let stale_copy_ok = {
+        bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut step_dst, saved_step1_buf)?
+        true
+    } catch {
+        bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+            stale_caught = true
+            stale_expected = expected_gen
+            stale_actual = actual_gen
+            false
+        }
+        bloodspark_cuda.error.InvalidGpuDtype { .. } => {
+            false
+        }
+        bloodspark_cuda.error.InvalidGpuCopy { .. } => {
+            false
+        }
+        bloodspark_cuda.error.CudaError { .. } => {
+            false
+        }
+    }
+    if (stale_copy_ok || !stale_caught) {
+        write_line("FAIL check 3: expected StaleGpuTensor on saved step-1 buffer")?
+        return false
+    }
+    write_line("CHECK3_OK stale_rejected expected_gen=$stale_expected actual_gen=$stale_actual")?
+
+    // Check 4: Persistent weight (gen == 0) reads back bit-exact after all 100 resets
+    let weight_dst: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut weight_dst, weight_buf)?
+    bloodspark_cuda.device.sync(ctx)?
+    for i in 0..4 {
+        if (weight_src[i].to_bits() != weight_dst[i].to_bits()) {
+            write_line("FAIL check 4: weight mismatch at index $i")?
+            return false
+        }
+    }
+    write_line("CHECK4_OK persistent_weight_exact=[1.0,2.0,3.0,4.0] gen=${weight_buf.gen}")?
+
+    // Check 5a: Over-allocation fails with GpuOutOfMemory without mutating pool.used
+    let used_before_oom = pool.used
+    let oom_caught = false
+    let oom_req: u64 = 0
+    let oom_avail: u64 = 0
+    let oom_ok = {
+        let _huge = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 32 * 1024 * 1024, bloodspark_cuda.pool.GpuDtype.F32)?
+        true
+    } catch {
+        bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+            oom_caught = true
+            oom_req = requested
+            oom_avail = available
+            false
+        }
+        bloodspark_cuda.error.CudaError { .. } => {
+            false
+        }
+    }
+    if (oom_ok || !oom_caught || pool.used != used_before_oom) {
+        write_line("FAIL check 5a: OOM check failed caught=$oom_caught used=${pool.used} before=$used_before_oom")?
+        return false
+    }
+
+    // Check 5b: Wrong-dtype copy ([f32] into Bf16 buf) fails with InvalidGpuDtype
+    let bf16_test = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 8, bloodspark_cuda.pool.GpuDtype.Bf16)?
+    let dtype_caught = false
+    let dtype_ok = {
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, bf16_test, weight_src)?
+        true
+    } catch {
+        bloodspark_cuda.error.InvalidGpuDtype { .. } => {
+            dtype_caught = true
+            false
+        }
+        bloodspark_cuda.error.StaleGpuTensor { .. } => {
+            false
+        }
+        bloodspark_cuda.error.InvalidGpuCopy { .. } => {
+            false
+        }
+        bloodspark_cuda.error.CudaError { .. } => {
+            false
+        }
+    }
+    if (dtype_ok || !dtype_caught) {
+        write_line("FAIL check 5b: expected InvalidGpuDtype")?
+        return false
+    }
+
+    // Check 5c: zero_on_alloc = true zeroes a dirty-filled (0xAA) region cleanly
+    let dirty_mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let dirty_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 16, bloodspark_cuda.pool.GpuDtype.F32)?
+    bloodspark_cuda.error.check_cuda(
+        "cuMemsetD8_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(dirty_buf.ptr, 170, dirty_buf.bytes),
+    )?
+    let dirty_dst: Vec<f32> = Vec.with_capacity(16)
+    for _ in 0..16 {
+        dirty_dst.push(0.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut dirty_dst, dirty_buf)?
+    bloodspark_cuda.device.sync(ctx)?
+    if (dirty_dst[0].to_bits() != 2863311530) {
+        write_line("FAIL check 5c: dirty pattern 0xAA not observed before reset")?
+        return false
+    }
+
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, dirty_mark)?
+    bloodspark_cuda.pool.gpu_pool_set_zero_on_alloc(mut pool, true)
+    let clean_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 16, bloodspark_cuda.pool.GpuDtype.F32)?
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut dirty_dst, clean_buf)?
+    bloodspark_cuda.device.sync(ctx)?
+    for i in 0..16 {
+        if (dirty_dst[i].to_bits() != 0) {
+            write_line("FAIL check 5c: non-zero byte at index $i after zero_on_alloc")?
+            return false
+        }
+    }
+    bloodspark_cuda.pool.gpu_pool_set_zero_on_alloc(mut pool, false)
+
+    write_line("CHECK5_OK oom_req=$oom_req oom_avail=$oom_avail dtype_rejected=true zero_on_alloc_cleaned=true")?
+    write_line("POOL_SMOKE_PASS")?
+    true
+}
