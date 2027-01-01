@@ -1,0 +1,433 @@
+namespace bloodspark_cuda.pool
+
+@derive(Copy)
+pub enum GpuDtype {
+    F32,
+    Bf16,
+    I32,
+    U8,
+}
+
+pub fn dtype_bytes(dt: GpuDtype) -> u64 {
+    match dt {
+        GpuDtype.F32 => 4,
+        GpuDtype.Bf16 => 2,
+        GpuDtype.I32 => 4,
+        GpuDtype.U8 => 1,
+    }
+}
+
+pub fn is_f32(dt: GpuDtype) -> bool {
+    match dt {
+        GpuDtype.F32 => true,
+        GpuDtype.Bf16 => false,
+        GpuDtype.I32 => false,
+        GpuDtype.U8 => false,
+    }
+}
+
+pub fn is_bf16(dt: GpuDtype) -> bool {
+    match dt {
+        GpuDtype.F32 => false,
+        GpuDtype.Bf16 => true,
+        GpuDtype.I32 => false,
+        GpuDtype.U8 => false,
+    }
+}
+
+pub fn f32_to_bf16_rne(x: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(x)
+    let exp_mask: u32 = 2139095040
+    let mant_mask: u32 = 8388607
+    if ((bits & exp_mask) == exp_mask && (bits & mant_mask) != 0) {
+        return (((bits >> 16) | 64).to_u16())
+    }
+    let lsb: u32 = (bits >> 16) & 1
+    let rounding_bias: u32 = 32767 + lsb
+    let rounded: u32 = bits + rounding_bias
+    (rounded >> 16).to_u16()
+}
+
+pub fn bf16_to_f32(x: u16) -> f32 {
+    let bits: u32 = x.to_u32() << 16
+    std.f32.from_bits(bits)
+}
+
+@derive(Copy)
+pub struct GpuBuf {
+    pub ptr: u64
+    pub numel: u64
+    pub bytes: u64
+    pub dtype: GpuDtype
+    pub gen: u64
+    pub pool_id: u64
+}
+
+@derive(Copy)
+pub struct GpuMark {
+    pub used: u64
+    pub pool_id: u64
+}
+
+pub struct GpuPool {
+    pub base_ptr: u64
+    pub capacity: u64
+    pub used: u64
+    pub generation: u64
+    pub alloc_calls: u64
+    pub zero_on_alloc: bool
+    pub pool_id: u64
+}
+
+priv fn u64_max() -> u64 {
+    18446744073709551615
+}
+
+priv fn align_up_256(bytes: u64, available: u64) -> u64
+    fails { bloodspark_cuda.error.GpuOutOfMemory }
+{
+    let rem: u64 = bytes % 256
+    if (rem == 0) {
+        bytes
+    } else {
+        let pad: u64 = 256 - rem
+        if (bytes > u64_max() - pad) {
+            fail bloodspark_cuda.error.GpuOutOfMemory {
+                requested: bytes,
+                available: available,
+            }
+        }
+        bytes + pad
+    }
+}
+
+pub fn gpu_pool_new(capacity_bytes: u64, pool_id: u64) -> GpuPool
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (capacity_bytes == 0) {
+        fail bloodspark_cuda.error.CudaError {
+            op: "cuMemAlloc_v2",
+            code: 1,
+        }
+    }
+    let base_ptr: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuMemAlloc_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_mem_alloc(mut base_ptr, capacity_bytes),
+    )?
+    GpuPool {
+        base_ptr: base_ptr
+        capacity: capacity_bytes
+        used: 0
+        generation: 0
+        alloc_calls: 1
+        zero_on_alloc: false
+        pool_id: pool_id
+    }
+}
+
+pub fn gpu_pool_set_zero_on_alloc(mut pool: GpuPool, enabled: bool) {
+    pool.zero_on_alloc = enabled
+}
+
+pub fn gpu_pool_alloc(mut pool: GpuPool, numel: u64, dtype: GpuDtype) -> GpuBuf
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.GpuOutOfMemory, bloodspark_cuda.error.CudaError }
+{
+    let elem_bytes = dtype_bytes(dtype)
+    let avail = pool.capacity - pool.used
+    if (numel > 0 && numel > u64_max() / elem_bytes) {
+        fail bloodspark_cuda.error.GpuOutOfMemory {
+            requested: u64_max(),
+            available: avail,
+        }
+    }
+    let bytes: u64 = numel * elem_bytes
+    let aligned = align_up_256(bytes, avail)?
+    if (aligned > avail) {
+        fail bloodspark_cuda.error.GpuOutOfMemory {
+            requested: aligned,
+            available: avail,
+        }
+    }
+    let prev_used = pool.used
+    let ptr = pool.base_ptr + prev_used
+    pool.used = prev_used + aligned
+    if (pool.zero_on_alloc && bytes > 0) {
+        let rc = bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(ptr, 0, bytes)
+        if (rc != 0) {
+            pool.used = prev_used
+            bloodspark_cuda.error.check_cuda("cuMemsetD8_v2", rc)?
+        }
+    }
+    GpuBuf {
+        ptr: ptr
+        numel: numel
+        bytes: bytes
+        dtype: dtype
+        gen: pool.generation
+        pool_id: pool.pool_id
+    }
+}
+
+pub fn gpu_pool_alloc_zeroed(mut pool: GpuPool, numel: u64, dtype: GpuDtype) -> GpuBuf
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.GpuOutOfMemory, bloodspark_cuda.error.CudaError }
+{
+    let prev_used = pool.used
+    let buf = gpu_pool_alloc(mut pool, numel, dtype)?
+    if (!pool.zero_on_alloc && buf.bytes > 0) {
+        let rc = bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(buf.ptr, 0, buf.bytes)
+        if (rc != 0) {
+            pool.used = prev_used
+            bloodspark_cuda.error.check_cuda("cuMemsetD8_v2", rc)?
+        }
+    }
+    buf
+}
+
+pub fn gpu_pool_validate(pool: GpuPool, buf: GpuBuf)
+    fails { bloodspark_cuda.error.StaleGpuTensor }
+{
+    if (buf.pool_id != pool.pool_id) {
+        fail bloodspark_cuda.error.StaleGpuTensor {
+            expected_gen: pool.generation,
+            actual_gen: buf.gen,
+        }
+    }
+    if (buf.gen != 0 && buf.gen != pool.generation) {
+        fail bloodspark_cuda.error.StaleGpuTensor {
+            expected_gen: pool.generation,
+            actual_gen: buf.gen,
+        }
+    }
+}
+
+pub fn gpu_pool_zero_buf(pool: GpuPool, buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.StaleGpuTensor, bloodspark_cuda.error.CudaError }
+{
+    gpu_pool_validate(pool, buf)?
+    if (buf.bytes > 0) {
+        bloodspark_cuda.error.check_cuda(
+            "cuMemsetD8_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(buf.ptr, 0, buf.bytes),
+        )?
+    }
+}
+
+pub fn gpu_pool_mark(mut pool: GpuPool) -> GpuMark {
+    if (pool.generation == 0) {
+        pool.generation = 1
+    }
+    GpuMark {
+        used: pool.used
+        pool_id: pool.pool_id
+    }
+}
+
+pub fn gpu_pool_reset(mut pool: GpuPool, mark: GpuMark)
+    fails { bloodspark_cuda.error.InvalidGpuMark }
+{
+    if (mark.pool_id != pool.pool_id) {
+        fail bloodspark_cuda.error.InvalidGpuMark {
+            reason: "mark belongs to a different GpuPool",
+        }
+    }
+    if (mark.used > pool.used || mark.used > pool.capacity) {
+        fail bloodspark_cuda.error.InvalidGpuMark {
+            reason: "mark offset exceeds current pool usage",
+        }
+    }
+    pool.used = mark.used
+    if (pool.generation == u64_max()) {
+        pool.generation = 1
+    } else {
+        pool.generation += 1
+    }
+}
+
+pub fn gpu_pool_copy_h2d_f32(pool: GpuPool, buf: GpuBuf, src: [f32])
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_f32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_h2d_f32",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_f32 destination device pointer is null",
+        }
+    }
+    if (src.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_f32 source slice is empty",
+        }
+    }
+    if (src.len() > u64_max() / 4) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_f32 byte size overflow",
+        }
+    }
+    let bytes: u64 = src.len() * 4
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_f32 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyHtoD_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_htod_f32(buf.ptr, src, bytes),
+    )?
+}
+
+pub fn gpu_pool_copy_d2h_f32(pool: GpuPool, mut dst: [f32], buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_f32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_d2h_f32",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_f32 source device pointer is null",
+        }
+    }
+    if (dst.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_f32 destination slice is empty",
+        }
+    }
+    if (dst.len() > u64_max() / 4) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_f32 byte size overflow",
+        }
+    }
+    let bytes: u64 = dst.len() * 4
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_f32 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyDtoH_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_dtoh_f32(mut dst, buf.ptr, bytes),
+    )?
+}
+
+pub fn gpu_pool_copy_h2d_bf16(pool: GpuPool, buf: GpuBuf, src: [u16])
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_bf16(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_h2d_bf16",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_bf16 destination device pointer is null",
+        }
+    }
+    if (src.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_bf16 source slice is empty",
+        }
+    }
+    if (src.len() > u64_max() / 2) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_bf16 byte size overflow",
+        }
+    }
+    let bytes: u64 = src.len() * 2
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_bf16 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyHtoD_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_htod_u16(buf.ptr, src, bytes),
+    )?
+}
+
+pub fn gpu_pool_copy_d2h_bf16(pool: GpuPool, mut dst: [u16], buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_bf16(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_d2h_bf16",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_bf16 source device pointer is null",
+        }
+    }
+    if (dst.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_bf16 destination slice is empty",
+        }
+    }
+    if (dst.len() > u64_max() / 2) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_bf16 byte size overflow",
+        }
+    }
+    let bytes: u64 = dst.len() * 2
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_bf16 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyDtoH_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_dtoh_u16(mut dst, buf.ptr, bytes),
+    )?
+}
+
+pub fn gpu_pool_destroy(mut pool: GpuPool)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (pool.base_ptr != 0) {
+        let ptr = pool.base_ptr
+        pool.base_ptr = 0
+        pool.capacity = 0
+        pool.used = 0
+        bloodspark_cuda.error.check_cuda(
+            "cuMemFree_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_mem_free(ptr),
+        )?
+    }
+}

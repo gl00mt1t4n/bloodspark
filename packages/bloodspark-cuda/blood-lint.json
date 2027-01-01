@@ -1,0 +1,8 @@
+{
+    "affine": [
+        "bloodspark_cuda.device.GpuContext",
+        "bloodspark_cuda.pool.GpuPool",
+        "bloodspark_cuda.cublas.CublasHandle",
+        "bloodspark_cuda.cublas.CudaEvent"
+    ]
+}

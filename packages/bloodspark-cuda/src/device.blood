@@ -1,0 +1,173 @@
+namespace bloodspark_cuda.device
+
+pub struct GpuContext {
+    pub device_id: i32
+    pub device: i32
+    pub ctx: u64
+    pub active: bool
+}
+
+pub fn init(device_id: i32) -> GpuContext
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.error.check_cuda("cuInit", bloodspark_cuda.ffi.CudaDriver.cu_init(0))?
+    let dev: i32 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuDeviceGet",
+        bloodspark_cuda.ffi.CudaDriver.cu_device_get(mut dev, device_id),
+    )?
+    let ctx: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuCtxCreate_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_ctx_create(mut ctx, 0, dev),
+    )?
+    GpuContext {
+        device_id: device_id
+        device: dev
+        ctx: ctx
+        active: true
+    }
+}
+
+pub fn device_count() -> i32
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let count: i32 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuDeviceGetCount",
+        bloodspark_cuda.ffi.CudaDriver.cu_device_get_count(mut count),
+    )?
+    count
+}
+
+pub fn device_name(dev: i32) -> str
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError, std.Malformed }
+{
+    let buf: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        buf.push(0)
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuDeviceGetName",
+        bloodspark_cuda.ffi.CudaDriver.cu_device_get_name(mut buf, 256, dev),
+    )?
+    let end: u64 = 0
+    while (end < buf.len() && buf[end] != 0) {
+        end += 1
+    }
+    std.text.from_utf8_slice(buf[0..end])?
+}
+
+pub fn device_total_mem(dev: i32) -> u64
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let bytes: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuDeviceTotalMem_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_device_total_mem(mut bytes, dev),
+    )?
+    bytes
+}
+
+pub fn mem_info(_self: GpuContext) -> (u64, u64)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let free_bytes: u64 = 0
+    let total_bytes: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuMemGetInfo_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_mem_get_info(mut free_bytes, mut total_bytes),
+    )?
+    (free_bytes, total_bytes)
+}
+
+pub fn sync(_self: GpuContext)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.error.check_cuda(
+        "cuCtxSynchronize",
+        bloodspark_cuda.ffi.CudaDriver.cu_ctx_synchronize(),
+    )?
+}
+
+pub fn alloc_raw(_self: GpuContext, bytes: u64) -> u64
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError, bloodspark_cuda.error.InvalidGpuCopy }
+{
+    if (bytes == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy { reason: "alloc_raw requires bytes > 0" }
+    }
+    let dptr: u64 = 0
+    bloodspark_cuda.error.check_cuda(
+        "cuMemAlloc_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_mem_alloc(mut dptr, bytes),
+    )?
+    dptr
+}
+
+pub fn free_raw(_self: GpuContext, dptr: u64)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (dptr != 0) {
+        bloodspark_cuda.error.check_cuda(
+            "cuMemFree_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_mem_free(dptr),
+        )?
+    }
+}
+
+pub fn copy_h2d_f32(_self: GpuContext, dst: u64, src: [f32])
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError, bloodspark_cuda.error.InvalidGpuCopy }
+{
+    if (dst == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy { reason: "copy_h2d_f32 destination device pointer is null" }
+    }
+    if (src.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy { reason: "copy_h2d_f32 source slice is empty" }
+    }
+    let bytes: u64 = src.len() * 4
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyHtoD_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_htod_f32(dst, src, bytes),
+    )?
+}
+
+pub fn copy_d2h_f32(_self: GpuContext, mut dst: [f32], src: u64)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError, bloodspark_cuda.error.InvalidGpuCopy }
+{
+    if (src == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy { reason: "copy_d2h_f32 source device pointer is null" }
+    }
+    if (dst.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy { reason: "copy_d2h_f32 destination slice is empty" }
+    }
+    let bytes: u64 = dst.len() * 4
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyDtoH_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_dtoh_f32(mut dst, src, bytes),
+    )?
+}
+
+pub fn destroy(mut gpu: GpuContext)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (gpu.active) {
+        let ctx = gpu.ctx
+        gpu.active = false
+        gpu.ctx = 0
+        bloodspark_cuda.error.check_cuda(
+            "cuCtxDestroy_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_ctx_destroy(ctx),
+        )?
+    }
+}

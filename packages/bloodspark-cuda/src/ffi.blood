@@ -1,0 +1,53 @@
+namespace bloodspark_cuda.ffi
+
+pub extern service CudaDriver {
+    fn cu_init(flags: u32) -> i32 = "cuInit";
+    fn cu_device_get_count(mut count: i32) -> i32 = "cuDeviceGetCount";
+    fn cu_device_get(mut dev: i32, ordinal: i32) -> i32 = "cuDeviceGet";
+    fn cu_device_get_name(@ptr mut buf: [u8], len: i32, dev: i32) -> i32 = "cuDeviceGetName";
+    fn cu_device_total_mem(mut bytes: u64, dev: i32) -> i32 = "cuDeviceTotalMem_v2";
+    fn cu_ctx_create(mut ctx: u64, flags: u32, dev: i32) -> i32 = "cuCtxCreate_v2";
+    fn cu_ctx_destroy(ctx: u64) -> i32 = "cuCtxDestroy_v2";
+    fn cu_ctx_synchronize() -> i32 = "cuCtxSynchronize";
+    fn cu_mem_get_info(mut free_bytes: u64, mut total_bytes: u64) -> i32 = "cuMemGetInfo_v2";
+    fn cu_mem_alloc(mut dptr: u64, bytes: u64) -> i32 = "cuMemAlloc_v2";
+    fn cu_mem_free(dptr: u64) -> i32 = "cuMemFree_v2";
+    fn cu_memset_d8(dptr: u64, val: u8, count: u64) -> i32 = "cuMemsetD8_v2";
+    fn cu_memcpy_htod_f32(dst: u64, @ptr src: [f32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    fn cu_memcpy_dtoh_f32(@ptr mut dst: [f32], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn cu_memcpy_htod_u16(dst: u64, @ptr src: [u16], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    fn cu_memcpy_dtoh_u16(@ptr mut dst: [u16], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn cu_memcpy_dtod(dst: u64, src: u64, bytes: u64) -> i32 = "cuMemcpyDtoD_v2";
+    fn cu_event_create(mut ev: u64, flags: u32) -> i32 = "cuEventCreate";
+    fn cu_event_destroy(ev: u64) -> i32 = "cuEventDestroy_v2";
+    fn cu_event_record(ev: u64, stream: u64) -> i32 = "cuEventRecord";
+    fn cu_event_synchronize(ev: u64) -> i32 = "cuEventSynchronize";
+    fn cu_event_elapsed_time(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime";
+}
+
+pub extern service Cublas {
+    fn cublas_create(mut handle: u64) -> i32 = "cublasCreate_v2";
+    fn cublas_destroy(handle: u64) -> i32 = "cublasDestroy_v2";
+    fn cublas_set_math_mode(handle: u64, mode: i32) -> i32 = "cublasSetMathMode";
+    fn cublas_gemm_ex(
+        handle: u64,
+        transa: i32,
+        transb: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        @ptr alpha: [f32],
+        a: u64,
+        a_type: i32,
+        lda: i32,
+        b: u64,
+        b_type: i32,
+        ldb: i32,
+        @ptr beta: [f32],
+        c: u64,
+        c_type: i32,
+        ldc: i32,
+        compute_type: i32,
+        algo: i32
+    ) -> i32 = "cublasGemmEx";
+}
