@@ -1,0 +1,416 @@
+namespace bloodspark_cuda.gemm_bench
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if (x < 0.0) { 0.0 - x } else { x }
+}
+
+priv fn det_val_f32(idx: u64, seed: u64) -> f32 {
+    let x: u64 = ((idx * 1103515245) + seed * 12345 + 17) % 2001
+    let signed: i64 = x.to_i64() - 1000
+    (signed.to_f64() * 0.001).to_f32()
+}
+
+priv fn cpu_gemm_ref(
+    a: [f32],
+    b: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    trans_a: bool,
+    trans_b: bool
+) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            let acc: f64 = 0.0
+            for p in 0..k {
+                let a_idx: u64 = if (trans_a) { p * m + i } else { i * k + p }
+                let b_idx: u64 = if (trans_b) { j * k + p } else { p * n + j }
+                acc += a[a_idx].to_f64() * b[b_idx].to_f64()
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+priv fn sort_f32(mut xs: [f32]) {
+    let len = xs.len()
+    for i in 0..len {
+        for j in (i + 1)..len {
+            if (xs[j] < xs[i]) {
+                let tmp = xs[i]
+                xs[i] = xs[j]
+                xs[j] = tmp
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas } {
+        let ok = run_gemm_bench() catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("cuBLAS error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuMark { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuMark: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuShape { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuShape: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}
+
+priv fn check_fp32_case(
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    m: u64,
+    n: u64,
+    k: u64,
+    layout: bloodspark_cuda.cublas.GemmLayout,
+    label: str
+) -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let a_len = m * k
+    let b_len = k * n
+    let c_len = m * n
+
+    let a_host: Vec<f32> = Vec.with_capacity(a_len)
+    let b_host: Vec<f32> = Vec.with_capacity(b_len)
+    let c_host: Vec<f32> = Vec.with_capacity(c_len)
+    for i in 0..a_len {
+        a_host.push(det_val_f32(i, 11))
+    }
+    for i in 0..b_len {
+        b_host.push(det_val_f32(i, 29))
+    }
+    for _ in 0..c_len {
+        c_host.push(0.0)
+    }
+
+    let a_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, a_len, bloodspark_cuda.pool.GpuDtype.F32)?
+    let b_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, b_len, bloodspark_cuda.pool.GpuDtype.F32)?
+    let c_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, c_len, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, a_gpu, a_host)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, b_gpu, b_host)?
+
+    bloodspark_cuda.cublas.gemm_row_major(
+        cublas,
+        pool,
+        a_gpu,
+        b_gpu,
+        c_gpu,
+        m,
+        n,
+        k,
+        layout,
+        bloodspark_cuda.cublas.GemmPrecision.Fp32Strict,
+    )?
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut c_host, c_gpu)?
+
+    let trans_a: bool = match layout {
+        bloodspark_cuda.cublas.GemmLayout.Nn => false,
+        bloodspark_cuda.cublas.GemmLayout.Nt => false,
+        bloodspark_cuda.cublas.GemmLayout.Tn => true,
+        bloodspark_cuda.cublas.GemmLayout.Tt => true,
+    }
+    let trans_b: bool = match layout {
+        bloodspark_cuda.cublas.GemmLayout.Nn => false,
+        bloodspark_cuda.cublas.GemmLayout.Nt => true,
+        bloodspark_cuda.cublas.GemmLayout.Tn => false,
+        bloodspark_cuda.cublas.GemmLayout.Tt => true,
+    }
+    let ref_c = cpu_gemm_ref(a_host, b_host, m, n, k, trans_a, trans_b)
+    let max_diff: f64 = 0.0
+    for i in 0..c_len {
+        let d = abs_f64(c_host[i].to_f64() - ref_c[i])
+        if (d > max_diff) {
+            max_diff = d
+        }
+    }
+
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+
+    if (max_diff > 0.00001) {
+        write_line("FAIL PARITY FP32_$label max_abs_diff=$max_diff (> 1e-5)")?
+        return false
+    }
+    write_line("PARITY_OK mode=FP32_strict layout=$label shape=${m}x${k}@${k}x${n} max_abs_diff=$max_diff")?
+    true
+}
+
+priv fn bench_4096(
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    precision: bloodspark_cuda.cublas.GemmPrecision,
+    dtype: bloodspark_cuda.pool.GpuDtype,
+    label: str
+) -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let n: u64 = 4096
+    let numel: u64 = n * n
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+
+    let a_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, numel, dtype)?
+    let b_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, numel, dtype)?
+    let c_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, numel, dtype)?
+
+    let start = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut start) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer start event destroy error in $op: $code")
+            }
+        }
+    }
+    let end = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut end) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer end event destroy error in $op: $code")
+            }
+        }
+    }
+
+    // 10 warmup iterations
+    for _ in 0..10 {
+        bloodspark_cuda.cublas.gemm_row_major(
+            cublas, pool, a_gpu, b_gpu, c_gpu, n, n, n, bloodspark_cuda.cublas.GemmLayout.Nn, precision,
+        )?
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuCtxSynchronize",
+        bloodspark_cuda.ffi.CudaDriver.cu_ctx_synchronize(),
+    )?
+
+    // 50 timed iterations via CUDA events
+    let times_ms: Vec<f32> = Vec.with_capacity(50)
+    let sum_ms: f64 = 0.0
+    for _ in 0..50 {
+        bloodspark_cuda.cublas.event_record(start, 0)?
+        bloodspark_cuda.cublas.gemm_row_major(
+            cublas, pool, a_gpu, b_gpu, c_gpu, n, n, n, bloodspark_cuda.cublas.GemmLayout.Nn, precision,
+        )?
+        bloodspark_cuda.cublas.event_record(end, 0)?
+        bloodspark_cuda.cublas.event_sync(end)?
+        let ms = bloodspark_cuda.cublas.event_elapsed_ms(start, end)?
+        times_ms.push(ms)
+        sum_ms += ms.to_f64()
+    }
+
+    sort_f32(mut times_ms)
+    let median_ms: f64 = (times_ms[24].to_f64() + times_ms[25].to_f64()) * 0.5
+    let avg_ms: f64 = sum_ms / 50.0
+    let flops: f64 = 2.0 * n.to_f64() * n.to_f64() * n.to_f64()
+    let median_tflops: f64 = flops / (median_ms * 0.001) / 1000000000000.0
+    let avg_tflops: f64 = flops / (avg_ms * 0.001) / 1000000000000.0
+
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+
+    write_line("BENCH_OK mode=$label n=4096 warmup=10 iters=50 median_ms=$median_ms avg_ms=$avg_ms median_tflops=$median_tflops avg_tflops=$avg_tflops alloc_calls=${pool.alloc_calls}")?
+    true
+}
+
+priv fn run_gemm_bench() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.Cublas, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+
+    let cublas = bloodspark_cuda.cublas.cublas_new()?
+    defer {
+        bloodspark_cuda.cublas.cublas_destroy(mut cublas) catch {
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("defer cublas destroy error in $op: $code")
+            }
+        }
+    }
+
+    // 256 MiB holds 3x 4096x4096 F32 matrices (192 MiB) comfortably with 1 driver alloc
+    let capacity: u64 = 256 * 1024 * 1024
+    let pool = bloodspark_cuda.pool.gpu_pool_new(capacity, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    if (pool.alloc_calls != 1) {
+        write_line("FAIL: expected alloc_calls=1, got ${pool.alloc_calls}")?
+        return false
+    }
+
+    // Parity test 1: FP32 strict 64x48 @ 48x32 (NN, NT, TN, TT)
+    let m: u64 = 64
+    let n: u64 = 32
+    let k: u64 = 48
+    if (!check_fp32_case(cublas, mut pool, m, n, k, bloodspark_cuda.cublas.GemmLayout.Nn, "NN")?) { return false }
+    if (!check_fp32_case(cublas, mut pool, m, n, k, bloodspark_cuda.cublas.GemmLayout.Nt, "NT")?) { return false }
+    if (!check_fp32_case(cublas, mut pool, m, n, k, bloodspark_cuda.cublas.GemmLayout.Tn, "TN")?) { return false }
+    if (!check_fp32_case(cublas, mut pool, m, n, k, bloodspark_cuda.cublas.GemmLayout.Tt, "TT")?) { return false }
+
+    // Parity test 2a: TF32 64x48 @ 48x32 NN
+    let a_len = m * k
+    let b_len = k * n
+    let c_len = m * n
+    let a_f32: Vec<f32> = Vec.with_capacity(a_len)
+    let b_f32: Vec<f32> = Vec.with_capacity(b_len)
+    let c_f32: Vec<f32> = Vec.with_capacity(c_len)
+    let a_bf16: Vec<u16> = Vec.with_capacity(a_len)
+    let b_bf16: Vec<u16> = Vec.with_capacity(b_len)
+    let c_bf16: Vec<u16> = Vec.with_capacity(c_len)
+    for i in 0..a_len {
+        let v = det_val_f32(i, 11)
+        a_f32.push(v)
+        a_bf16.push(bloodspark_cuda.pool.f32_to_bf16_rne(v))
+    }
+    for i in 0..b_len {
+        let v = det_val_f32(i, 29)
+        b_f32.push(v)
+        b_bf16.push(bloodspark_cuda.pool.f32_to_bf16_rne(v))
+    }
+    for _ in 0..c_len {
+        c_f32.push(0.0)
+        c_bf16.push(0)
+    }
+    let ref_nn = cpu_gemm_ref(a_f32, b_f32, m, n, k, false, false)
+
+    let mark_tf32 = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let a_tf32_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, a_len, bloodspark_cuda.pool.GpuDtype.F32)?
+    let b_tf32_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, b_len, bloodspark_cuda.pool.GpuDtype.F32)?
+    let c_tf32_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, c_len, bloodspark_cuda.pool.GpuDtype.F32)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, a_tf32_gpu, a_f32)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, b_tf32_gpu, b_f32)?
+    bloodspark_cuda.cublas.gemm_row_major(
+        cublas, pool, a_tf32_gpu, b_tf32_gpu, c_tf32_gpu, m, n, k, bloodspark_cuda.cublas.GemmLayout.Nn, bloodspark_cuda.cublas.GemmPrecision.Tf32,
+    )?
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut c_f32, c_tf32_gpu)?
+    let tf32_max_diff: f64 = 0.0
+    for i in 0..c_len {
+        let d = abs_f64(c_f32[i].to_f64() - ref_nn[i])
+        if (d > tf32_max_diff) {
+            tf32_max_diff = d
+        }
+    }
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark_tf32)?
+    if (tf32_max_diff > 0.005) {
+        write_line("FAIL PARITY TF32_NN max_abs_diff=$tf32_max_diff (> 5e-3)")?
+        return false
+    }
+    write_line("PARITY_OK mode=TF32 layout=NN shape=${m}x${k}@${k}x${n} max_abs_diff=$tf32_max_diff")?
+
+    // Parity test 2b: BF16 64x48 @ 48x32 NN
+    let mark_bf16 = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let a_bf16_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, a_len, bloodspark_cuda.pool.GpuDtype.Bf16)?
+    let b_bf16_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, b_len, bloodspark_cuda.pool.GpuDtype.Bf16)?
+    let c_bf16_gpu = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, c_len, bloodspark_cuda.pool.GpuDtype.Bf16)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_bf16(pool, a_bf16_gpu, a_bf16)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_bf16(pool, b_bf16_gpu, b_bf16)?
+    bloodspark_cuda.cublas.gemm_row_major(
+        cublas, pool, a_bf16_gpu, b_bf16_gpu, c_bf16_gpu, m, n, k, bloodspark_cuda.cublas.GemmLayout.Nn, bloodspark_cuda.cublas.GemmPrecision.Bf16,
+    )?
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_bf16(pool, mut c_bf16, c_bf16_gpu)?
+    let bf16_max_diff: f64 = 0.0
+    for i in 0..c_len {
+        let val = bloodspark_cuda.pool.bf16_to_f32(c_bf16[i]).to_f64()
+        let d = abs_f64(val - ref_nn[i])
+        if (d > bf16_max_diff) {
+            bf16_max_diff = d
+        }
+    }
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark_bf16)?
+    if (bf16_max_diff > 0.05) {
+        write_line("FAIL PARITY BF16_NN max_abs_diff=$bf16_max_diff (> 5e-2)")?
+        return false
+    }
+    write_line("PARITY_OK mode=BF16 layout=NN shape=${m}x${k}@${k}x${n} max_abs_diff=$bf16_max_diff")?
+
+    // A100 4096x4096 TFLOPS Benchmark
+    if (!bench_4096(cublas, mut pool, bloodspark_cuda.cublas.GemmPrecision.Fp32Strict, bloodspark_cuda.pool.GpuDtype.F32, "FP32_strict")?) { return false }
+    if (!bench_4096(cublas, mut pool, bloodspark_cuda.cublas.GemmPrecision.Tf32, bloodspark_cuda.pool.GpuDtype.F32, "TF32")?) { return false }
+    if (!bench_4096(cublas, mut pool, bloodspark_cuda.cublas.GemmPrecision.Bf16, bloodspark_cuda.pool.GpuDtype.Bf16, "BF16")?) { return false }
+
+    if (pool.alloc_calls != 1) {
+        write_line("FAIL: expected final alloc_calls=1, got ${pool.alloc_calls}")?
+        return false
+    }
+    write_line("GEMM_BENCH_PASS alloc_calls=${pool.alloc_calls}")?
+    true
+}
