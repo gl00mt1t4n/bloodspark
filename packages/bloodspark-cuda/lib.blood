@@ -348,6 +348,7 @@ pub fn gpu_gelu_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -371,6 +372,7 @@ pub fn gpu_rmsnorm_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -396,6 +398,7 @@ pub fn gpu_rmsnorm_f32_save_inv(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -418,6 +421,7 @@ pub fn gpu_softmax_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {

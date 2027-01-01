@@ -33,6 +33,20 @@ pub fn ops_unload(mut ops: OpsKernels)
     bloodspark_cuda.ptx.module_unload(mut ops.module)?
 }
 
+priv fn check_no_alias(
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    op: str
+) fails { bloodspark_cuda.error.InvalidGpuCopy } {
+    if (a.bytes == 0 || b.bytes == 0) {
+        return
+    }
+    if (a.ptr + a.bytes <= b.ptr || b.ptr + b.bytes <= a.ptr) {
+        return
+    }
+    fail bloodspark_cuda.error.InvalidGpuCopy { reason: op.clone() }
+}
+
 pub fn gpu_gelu_f32(
     ops: OpsKernels,
     pool: bloodspark_cuda.pool.GpuPool,
@@ -45,6 +59,7 @@ pub fn gpu_gelu_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -59,6 +74,7 @@ pub fn gpu_gelu_f32(
     if (x.numel == 0) {
         return
     }
+    check_no_alias(x, out, "gelu_f32 buffers must not alias")?
     bloodspark_cuda.ptx.args_reset(mut args)
     bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
     bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
@@ -89,6 +105,7 @@ pub fn gpu_rmsnorm_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -106,6 +123,8 @@ pub fn gpu_rmsnorm_f32(
     if (rows == 0 || cols == 0) {
         return
     }
+    check_no_alias(x, out, "rmsnorm_f32 x/out must not alias")?
+    check_no_alias(w, out, "rmsnorm_f32 w/out must not alias")?
     bloodspark_cuda.ptx.args_reset(mut args)
     bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
     bloodspark_cuda.ptx.args_push_u64(mut args, w.ptr)
@@ -134,6 +153,7 @@ pub fn gpu_rmsnorm_f32_save_inv(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -144,6 +164,9 @@ pub fn gpu_rmsnorm_f32_save_inv(
     if (inv_rms.numel != rows.to_u64()) {
         fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_f32_save_inv inv_rms numel mismatch" }
     }
+    check_no_alias(inv_rms, out, "rmsnorm_f32 inv_rms/out must not alias")?
+    check_no_alias(inv_rms, x, "rmsnorm_f32 inv_rms/x must not alias")?
+    check_no_alias(inv_rms, w, "rmsnorm_f32 inv_rms/w must not alias")?
     gpu_rmsnorm_f32(ops, pool, mut args, x, w, out, inv_rms.ptr, rows, cols, eps)?
 }
 
@@ -161,6 +184,7 @@ pub fn gpu_softmax_f32(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         bloodspark_cuda.error.CudaError,
     }
 {
@@ -177,6 +201,7 @@ pub fn gpu_softmax_f32(
     if (rows == 0 || cols == 0) {
         return
     }
+    check_no_alias(x, out, "softmax_f32 buffers must not alias")?
     bloodspark_cuda.ptx.args_reset(mut args)
     bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
     bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)

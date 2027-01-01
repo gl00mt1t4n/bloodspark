@@ -33,6 +33,8 @@ elif command -v clang++ >/dev/null 2>&1; then
     done
 fi
 
+CUDA_ARCH="${CUDA_ARCH:-sm_80}"
+
 mkdir -p "${OUT_DIR}"
 
 found=0
@@ -41,8 +43,8 @@ for cu in "${SCRIPT_DIR}"/*.cu; do
     found=1
     stem="$(basename "${cu}" .cu)"
     out="${OUT_DIR}/${stem}.ptx"
-    echo "Compiling ${cu} -> ${out} (sm_80)"
-    "${NVCC}" "${CCBIN_ARGS[@]}" -ptx -arch=sm_80 -O3 "${cu}" -o "${out}"
+    echo "Compiling ${cu} -> ${out} (${CUDA_ARCH})"
+    "${NVCC}" "${CCBIN_ARGS[@]}" -ptx -arch="${CUDA_ARCH}" -O3 "${cu}" -o "${out}"
 done
 
 if [ "${found}" -eq 0 ]; then

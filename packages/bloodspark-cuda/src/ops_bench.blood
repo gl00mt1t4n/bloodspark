@@ -380,6 +380,7 @@ priv fn bench_op(
         bloodspark_cuda.error.StaleGpuTensor,
         bloodspark_cuda.error.InvalidGpuDtype,
         bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
         std.sys.IoError,
     }
 {

@@ -134,7 +134,7 @@ extern "C" __global__ void rmsnorm_f32(
     }
 
     float sq = 0.0f;
-    for (unsigned int c = tid; c < cols; c += 256u) {
+    for (unsigned long long c = tid; c < (unsigned long long)cols; c += 256ull) {
         float v = x_row[c];
         sq += v * v;
     }
@@ -158,7 +158,7 @@ extern "C" __global__ void rmsnorm_f32(
     __syncthreads();
 
     const float inv_rms = smem[0];
-    for (unsigned int c = tid; c < cols; c += 256u) {
+    for (unsigned long long c = tid; c < (unsigned long long)cols; c += 256ull) {
         out_row[c] = x_row[c] * inv_rms * w[c];
     }
 }
@@ -249,7 +249,7 @@ extern "C" __global__ void softmax_f32(
     }
 
     float tmax = -INFINITY;
-    for (unsigned int c = tid; c < cols; c += 256u) {
+    for (unsigned long long c = tid; c < (unsigned long long)cols; c += 256ull) {
         tmax = max_nan(tmax, x_row[c]);
     }
     tmax = warp_reduce_max(tmax);
@@ -269,7 +269,7 @@ extern "C" __global__ void softmax_f32(
 
     const float row_max = smem[0];
     float tsum = 0.0f;
-    for (unsigned int c = tid; c < cols; c += 256u) {
+    for (unsigned long long c = tid; c < (unsigned long long)cols; c += 256ull) {
         tsum += expf(x_row[c] - row_max);
     }
     tsum = warp_reduce_sum(tsum);
@@ -288,7 +288,7 @@ extern "C" __global__ void softmax_f32(
     __syncthreads();
 
     const float inv_sum = smem[0];
-    for (unsigned int c = tid; c < cols; c += 256u) {
+    for (unsigned long long c = tid; c < (unsigned long long)cols; c += 256ull) {
         out_row[c] = expf(x_row[c] - row_max) * inv_sum;
     }
 }
