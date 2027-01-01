@@ -23,6 +23,25 @@ pub extern service CudaDriver {
     fn cu_event_record(ev: u64, stream: u64) -> i32 = "cuEventRecord";
     fn cu_event_synchronize(ev: u64) -> i32 = "cuEventSynchronize";
     fn cu_event_elapsed_time(mut ms: f32, start: u64, end: u64) -> i32 = "cuEventElapsedTime";
+    fn cu_module_load_data(mut module: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData";
+    fn cu_module_unload(module: u64) -> i32 = "cuModuleUnload";
+    fn cu_module_get_function(mut hfunc: u64, module: u64, @ptr name: [u8]) -> i32 = "cuModuleGetFunction";
+}
+
+pub extern service CudaLaunch {
+    fn launch_kernel(
+        f: u64,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        smem: u32,
+        stream: u64,
+        @ptr args_buf: [u8],
+        args_size: u64
+    ) -> i32 = "bspk_launch_kernel";
 }
 
 pub extern service Cublas {

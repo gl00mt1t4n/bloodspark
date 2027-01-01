@@ -1,7 +1,7 @@
 Package {
     name: "bloodspark_cuda"
     version: "0.1.0"
-    caps: [.Stdio]
+    caps: [.Stdio, .Fs]
     ffi: Ffi {
         symbols: [
             "cuInit"
@@ -28,8 +28,13 @@ Package {
             "cublasDestroy_v2"
             "cublasSetMathMode"
             "cublasGemmEx"
+            "cuModuleLoadData"
+            "cuModuleUnload"
+            "cuModuleGetFunction"
+            "bspk_launch_kernel"
         ]
         linux: Link {
+            c_sources: ["src/c/launch.c"]
             libs: ["cuda", "cublas"]
             ld_flags: [
                 "-L/usr/lib/x86_64-linux-gnu"

@@ -1,0 +1,186 @@
+namespace bloodspark_cuda.ops
+
+pub struct OpsKernels {
+    pub module: bloodspark_cuda.ptx.CudaModule
+    pub gelu_fn: bloodspark_cuda.ptx.CudaFunction
+    pub gelu_vec4_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_fn: bloodspark_cuda.ptx.CudaFunction
+    pub softmax_fn: bloodspark_cuda.ptx.CudaFunction
+}
+
+pub fn ops_load(ptx_path: str) -> OpsKernels
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    let mod_ptx = bloodspark_cuda.ptx.module_load_ptx_file(ptx_path)?
+    let gelu_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "gelu_f32")?
+    let gelu_vec4_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "gelu_f32_vec4")?
+    let rmsnorm_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_f32")?
+    let softmax_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "softmax_f32")?
+    OpsKernels {
+        module: mod_ptx
+        gelu_fn: gelu_fn
+        gelu_vec4_fn: gelu_vec4_fn
+        rmsnorm_fn: rmsnorm_fn
+        softmax_fn: softmax_fn
+    }
+}
+
+pub fn ops_unload(mut ops: OpsKernels)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.ptx.module_unload(mut ops.module)?
+}
+
+pub fn gpu_gelu_f32(
+    ops: OpsKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_gelu_f32" }
+    }
+    if (x.numel != out.numel) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_gelu_f32 x/out numel mismatch" }
+    }
+    if (x.numel == 0) {
+        return
+    }
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    if ((x.numel % 4) == 0) {
+        let n4: u64 = x.numel / 4
+        bloodspark_cuda.ptx.args_push_u64(mut args, n4)
+        bloodspark_cuda.ptx.launch_1d(ops.gelu_vec4_fn, n4, 256, 0, args)?
+    } else {
+        bloodspark_cuda.ptx.args_push_u64(mut args, x.numel)
+        bloodspark_cuda.ptx.launch_1d(ops.gelu_fn, x.numel, 256, 0, args)?
+    }
+}
+
+pub fn gpu_rmsnorm_f32(
+    ops: OpsKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    inv_rms_out_ptr: u64,
+    rows: u32,
+    cols: u32,
+    eps: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, w)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(w.dtype) || !bloodspark_cuda.pool.is_f32(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_f32" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    if (rows_u64 * cols_u64 != x.numel || out.numel != x.numel || w.numel != cols_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_f32 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, w.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms_out_ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.args_push_f32(mut args, eps)
+    bloodspark_cuda.ptx.launch_grid(ops.rmsnorm_fn, rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_rmsnorm_f32_save_inv(
+    ops: OpsKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32,
+    eps: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, inv_rms)?
+    if (!bloodspark_cuda.pool.is_f32(inv_rms.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_f32_save_inv" }
+    }
+    if (inv_rms.numel != rows.to_u64()) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_f32_save_inv inv_rms numel mismatch" }
+    }
+    gpu_rmsnorm_f32(ops, pool, mut args, x, w, out, inv_rms.ptr, rows, cols, eps)?
+}
+
+pub fn gpu_softmax_f32(
+    ops: OpsKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_softmax_f32" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    if (rows_u64 * cols_u64 != x.numel || out.numel != x.numel) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_softmax_f32 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.launch_grid(ops.softmax_fn, rows, 1, 1, 256, 1, 1, 0, args)?
+}
