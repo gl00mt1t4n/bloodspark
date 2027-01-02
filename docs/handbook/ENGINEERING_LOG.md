@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2027-01-02 — README Trim, Arena Lifecycle Diagram, Example Proofs Moved
+- Docs-only: the README training loop drops its `git clone` / `blood run` block (the setup moved into `examples/README.md`). A colored Mermaid diagram at the top of `## How it works` shows the arena lifecycle: `pool_mark` for weights and optimizer state, forward and loss above the mark, backward onto the tape, in-place optimizer step, then `pool_reset(mark)` in `O(1)`.
+- The `## Transformers (v0.2)` section is removed from the README. Its ViT MNIST (`97.31%`, `119.49 s`, `50.52 MB`, `284 KB` `BSPK`) and Tiny Char GPT (`train_loss 4.17 -> 1.888`, `val_loss=2.022`, `27.45 s`, `97.59 MB`, `312 KB` `BSPK`) proof rows and run commands already lived in `examples/README.md`; that file now carries the clone setup block for all four examples.
+- No code, test, or benchmark changes.
+
 ### 2027-01-02 — README Opening Leads with Library Capabilities
 - Docs-only: the README lead paragraph and top bullets now describe what the library provides (tensors, autograd, neural networks, Blood-specific guarantees) instead of leading with the zero-allocation claim. The `> [!WARNING]` pre-`1.0` box is unchanged.
 - The training loop gains a `git clone` line so the regression example runs from a fresh checkout. A new `## How it works` section sits between the training loop and `## Benchmark` and holds the four original technical bullets verbatim.

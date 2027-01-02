@@ -31,11 +31,6 @@ blood pkg add github:gl00mt1t4n/bloodspark@v0.2.0 --caps Fs,Random # x-release-p
 
 ## The training loop
 
-```sh
-git clone https://github.com/gl00mt1t4n/bloodspark && cd bloodspark
-blood run bloodspark_examples.regression.main --release
-```
-
 ```rust
 let mark = bloodspark.pool_mark(pool) // weights & optimizer state persist below this mark
 
@@ -54,14 +49,22 @@ for _ in 0..300 {
 }
 ```
 
-See [Getting Started](./docs/getting-started.md) for the complete runnable program, or run the standalone regression and MNIST classifiers in [`examples/`](./examples/README.md):
-
-```sh
-blood run bloodspark_examples.regression.main --release
-./examples/fetch_mnist.sh data/mnist && blood run bloodspark_examples.mnist.main --release
-```
+See [Getting Started](./docs/getting-started.md) for the complete runnable program, or browse the standalone programs in [examples/](./examples/README.md).
 
 ## How it works
+
+```mermaid
+flowchart LR
+    P["StoragePool (weights + opt below mark)"] -->|"pool_mark()"| F["Forward + Loss (activations above mark)"]
+    F --> B["Backward (grads on tape)"]
+    B --> O["Optimizer Step (in-place update)"]
+    O -->|"pool_reset(mark) in O(1)"| P
+
+    style P fill:#1b4332,stroke:#52b788,color:#d8f3dc,stroke-width:2px
+    style F fill:#5c1a24,stroke:#e05263,color:#ffe3e6,stroke-width:2px
+    style B fill:#4a2c00,stroke:#f59e0b,color:#fef3c7,stroke-width:2px
+    style O fill:#1e293b,stroke:#38bdf8,color:#e0f2fe,stroke-width:2px
+```
 
 - **Arena memory:** tensors allocate from a flat `StoragePool`; weights persist below a mark while per-step activations and gradients reset in `O(1)` (`@budget(max_heap_allocs: 0)`).
 - **Strided N-D tensors:** unified `shape` / `strides` / `offset` layout (`f32` and `f64`) with broadcasting and zero-copy views (`transpose`, `permute`, `slice`, `view`, `unsqueeze`, `squeeze`).
@@ -82,30 +85,6 @@ Single-threaded (`1T`) 5-epoch MNIST training (`60,000` train / `10,000` test):
 <sub>`784 -> 128 -> 10` ReLU MLP, cross-entropy, AdamW, `batch_size = 64`, strict IEEE-754 on `x86_64` Linux. NumPy uses OpenBLAS (handwritten backward); PyTorch uses MKL; `candle` uses `gemm`.</sub>
 
 This is one workload, and BloodSpark is not fastest everywhere — see [`benchmarks/`](./benchmarks/README.md) for operator micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`) and [`docs/roadmap.md`](./docs/roadmap.md) for remaining kernel gaps.
-
-## Transformers (`v0.2`)
-
-Attention and transformer building blocks, pure Blood, built on the same tape and arena as the MLP path:
-
-| Area | Primitives |
-| :--- | :--- |
-| Normalization & activations | `RMSNorm`, `LayerNorm`, `GELU` |
-| Embeddings & masking | `Embedding`, `causal_mask_f32` / `causal_mask_f64`, `masked_fill` |
-| Attention | `sdpa`, `MultiHeadAttention` |
-| Blocks & training | Pre-Norm `TransformerBlock`, `clip_grad_norm`, `cat2` / `var_cat2` |
-| Decoding | `sample_logits`, `sample_greedy` |
-
-End-to-end proofs, each run natively with `--release` on 1 CPU thread, with every training step under `@budget(max_heap_allocs: 0)`:
-
-| Example | Task | Result | Time | Auto-warmed arena | Checkpoint |
-| :--- | :--- | :--- | ---: | ---: | :--- |
-| [`vit_mnist.blood`](./examples/vit_mnist.blood) | Vision Transformer on MNIST, 6 epochs, `60,000` train / `10,000` test | **`97.31%`** held-out accuracy (`9731/10000`) | `119.49 s` | `50.52 MB` | `284 KB` SHA-256 `BSPK`, bit-exact reload |
-| [`tiny_gpt.blood`](./examples/tiny_gpt.blood) | Tiny character GPT on Tiny Shakespeare, `600` steps | `train_loss 4.17 -> 1.888`, `val_loss=2.022` | `27.45 s` | `97.59 MB` | `312 KB` SHA-256 `BSPK`, bit-exact reload, identical generation |
-
-```sh
-./examples/fetch_mnist.sh data/mnist && blood run bloodspark_examples.vit_mnist.main --release
-./examples/fetch_shakespeare.sh data/shakespeare && blood run bloodspark_examples.tiny_gpt.main --release
-```
 
 ## Status
 
