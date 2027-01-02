@@ -4,7 +4,12 @@
         "bloodspark_cuda.pool.GpuPool",
         "bloodspark_cuda.cublas.CublasHandle",
         "bloodspark_cuda.cublas.CudaEvent",
+        "bloodspark_cuda.cublas.CudaStream",
         "bloodspark_cuda.ptx.CudaModule",
-        "bloodspark_cuda.ops.OpsKernels"
+        "bloodspark_cuda.ops.OpsKernels",
+        "bloodspark_cuda.transformer.TransformerKernels",
+        "bloodspark_cuda.flash_attn.FlashAttnKernels",
+        "bloodspark_cuda.optim_util.OptimUtilKernels",
+        "bloodspark_cuda.nccl.NcclComm"
     ]
 }

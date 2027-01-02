@@ -24,6 +24,10 @@ Package {
             "cuEventRecord"
             "cuEventSynchronize"
             "cuEventElapsedTime"
+            "cuStreamCreate"
+            "cuStreamDestroy_v2"
+            "cuStreamWaitEvent"
+            "cuStreamSynchronize"
             "cublasCreate_v2"
             "cublasDestroy_v2"
             "cublasSetMathMode"
@@ -32,9 +36,20 @@ Package {
             "cuModuleUnload"
             "cuModuleGetFunction"
             "bspk_launch_kernel"
+            "bspk_nccl_get_version"
+            "bspk_nccl_get_unique_id"
+            "bspk_nccl_comm_init_rank"
+            "bspk_nccl_comm_destroy"
+            "bspk_nccl_all_reduce"
+            "bspk_nccl_group_start"
+            "bspk_nccl_group_end"
+            "bspk_getenv_i32"
+            "bspk_getenv_str"
+            "bspk_sleep_ms"
+            "bspk_rename_file"
         ]
         linux: Link {
-            c_sources: ["src/c/launch.c"]
+            c_sources: ["src/c/launch.c", "src/c/nccl_shim.c"]
             libs: ["cuda", "cublas"]
             ld_flags: [
                 "-L/usr/lib/x86_64-linux-gnu"

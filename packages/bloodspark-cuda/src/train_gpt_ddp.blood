@@ -1,0 +1,927 @@
+namespace bloodspark_cuda.train_gpt_ddp
+
+// Multi-GPU NCCL DDP GPT training driver (1 process per GPU).
+// Coordinates via RANK, WORLD_SIZE, and TRAIN_CFG env vars.
+// Uses atomic unique-ID rendezvous, lockstep shard skipping across ranks,
+// grouped ncclAllReduce(AVG) on gradients, and global mean loss logging.
+
+struct TrainCfg {
+    pub data_dir: str
+    pub out_dir: str
+    pub resume_ckpt: str
+    pub nccl_id_path: str
+    pub vocab_size: u32
+    pub max_seq_len: u32
+    pub d_model: u32
+    pub n_heads: u32
+    pub n_layers: u32
+    pub mlp_hidden: u32
+    pub batch_size: u32
+    pub seq_len: u32
+    pub grad_accum: u32
+    pub max_shard_idx: u32
+    pub total_steps: u64
+    pub warmup_steps: u64
+    pub lr_max: f32
+    pub lr_min: f32
+    pub weight_decay: f32
+    pub max_norm: f32
+    pub eval_every: u64
+    pub eval_batches: u64
+    pub ckpt_every: u64
+    pub log_every: u64
+    pub seed: u64
+    pub pool_mb: u64
+    pub is_bf16: bool
+}
+
+struct ShardReader {
+    pub data_dir: str
+    pub prefix: str
+    pub shard_idx: u32
+    pub max_shard_idx: u32
+    pub tokens: Vec<u16>
+    pub pos: u64
+}
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+priv fn sync_gpu() needs { bloodspark_cuda.ffi.CudaDriver } fails { bloodspark_cuda.error.CudaError } {
+    bloodspark_cuda.error.check_cuda("cuCtxSynchronize", bloodspark_cuda.ffi.CudaDriver.cu_ctx_synchronize())?
+}
+
+priv fn to_cstr(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    b
+}
+
+priv fn getenv_i32(name: str, default_val: i32) -> i32 needs { bloodspark_cuda.ffi.HostEnv } {
+    let nb = to_cstr(name)
+    bloodspark_cuda.ffi.HostEnv.getenv_i32(nb.view_of(), default_val)
+}
+
+priv fn getenv_str(name: str, default_val: str) -> str needs { bloodspark_cuda.ffi.HostEnv } {
+    let nb = to_cstr(name)
+    let buf: Vec<u8> = Vec.with_capacity(1024)
+    for _ in 0..1024 {
+        buf.push(0)
+    }
+    let n = bloodspark_cuda.ffi.HostEnv.getenv_str(nb.view_of(), mut buf, 1024)
+    if (n <= 0) {
+        return default_val.clone()
+    }
+    let slice_len = n.to_u64()
+    std.text.from_utf8_slice(buf[0..slice_len]) catch {
+        std.Malformed { .. } => default_val.clone()
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+priv fn pow10_f64(exp: i64) -> f64 {
+    let res: f64 = 1.0
+    if (exp >= 0) {
+        for _ in 0..exp.to_u64() {
+            res = res * 10.0
+        }
+    } else {
+        for _ in 0..(0 - exp).to_u64() {
+            res = res * 0.1
+        }
+    }
+    res
+}
+
+priv fn parse_u64_val(s: str, fallback: u64) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let v = b.view_of()
+    if (v.len() == 0) {
+        return fallback
+    }
+    let acc: u64 = 0
+    for i in 0..v.len() {
+        let ch = v[i]
+        if (ch < 48 || ch > 57) {
+            return fallback
+        }
+        acc = acc * 10 + (ch - 48).to_u64()
+    }
+    acc
+}
+
+priv fn parse_f32_val(s: str, fallback: f32) -> f32 {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let v = b.view_of()
+    if (v.len() == 0) {
+        return fallback
+    }
+    let idx: u64 = 0
+    let neg: bool = false
+    if (v[0] == 45) {
+        neg = true
+        idx = 1
+    } else if (v[0] == 43) {
+        idx = 1
+    }
+    let int_part: f64 = 0.0
+    while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+        int_part = int_part * 10.0 + (v[idx] - 48).to_f64()
+        idx = idx + 1
+    }
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    if (idx < v.len() && v[idx] == 46) {
+        idx = idx + 1
+        while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+            frac_part = frac_part * 10.0 + (v[idx] - 48).to_f64()
+            frac_scale = frac_scale * 10.0
+            idx = idx + 1
+        }
+    }
+    let exp_val: i64 = 0
+    if (idx < v.len() && (v[idx] == 101 || v[idx] == 69)) {
+        idx = idx + 1
+        let eneg: bool = false
+        if (idx < v.len() && v[idx] == 45) {
+            eneg = true
+            idx = idx + 1
+        } else if (idx < v.len() && v[idx] == 43) {
+            idx = idx + 1
+        }
+        while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+            exp_val = exp_val * 10 + (v[idx] - 48).to_i64()
+            idx = idx + 1
+        }
+        if (eneg) {
+            exp_val = 0 - exp_val
+        }
+    }
+    let val = (int_part + frac_part / frac_scale) * pow10_f64(exp_val)
+    if (neg) { (0.0 - val).to_f32() } else { val.to_f32() }
+}
+
+priv fn default_cfg() -> TrainCfg {
+    TrainCfg {
+        data_dir: "data/fineweb10B"
+        out_dir: "/tmp/ddp_124m"
+        resume_ckpt: ""
+        nccl_id_path: ""
+        vocab_size: 50304
+        max_seq_len: 512
+        d_model: 768
+        n_heads: 12
+        n_layers: 12
+        mlp_hidden: 3072
+        batch_size: 16
+        seq_len: 512
+        grad_accum: 4
+        max_shard_idx: 90
+        total_steps: 10
+        warmup_steps: 2
+        lr_max: 0.0006
+        lr_min: 0.00006
+        weight_decay: 0.1
+        max_norm: 1.0
+        eval_every: 5
+        eval_batches: 4
+        ckpt_every: 10
+        log_every: 1
+        seed: 1337
+        pool_mb: 12288
+        is_bf16: true
+    }
+}
+
+priv fn split_lines_kv(text: str, mut cfg: TrainCfg) needs { std.sys.Stdio } {
+    let raw = std.bytes.Bytes.with_capacity(text.len())
+    raw.push_str(text)
+    let v = raw.view_of()
+    let start: u64 = 0
+    let len = v.len()
+    while (start < len) {
+        let end = start
+        while (end < len && v[end] != 10) {
+            end = end + 1
+        }
+        let line_end = end
+        if (line_end > start && v[line_end - 1] == 13) {
+            line_end = line_end - 1
+        }
+        let line = std.text.from_utf8_slice(v[start..line_end]) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config line")
+                ""
+            }
+        }
+        let trimmed = line.trim()
+        if (trimmed.len() > 0) {
+            let lb = std.bytes.Bytes.with_capacity(trimmed.len())
+            lb.push_str(trimmed)
+            let lv = lb.view_of()
+            if (lv[0] != 35) {
+                let eq: u64 = lv.len()
+                for i in 0..lv.len() {
+                    if (lv[i] == 61) {
+                        eq = i
+                        break
+                    }
+                }
+                if (eq < lv.len()) {
+                    let key_s = std.text.from_utf8_slice(lv[0..eq]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config key")
+                            ""
+                        }
+                    }
+                    let val_s = std.text.from_utf8_slice(lv[(eq + 1)..lv.len()]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config value")
+                            ""
+                        }
+                    }
+                    let k = key_s.trim()
+                    let val = val_s.trim()
+                    if (k == "data_dir") { cfg.data_dir = val }
+                    else if (k == "out_dir") { cfg.out_dir = val }
+                    else if (k == "resume_ckpt") { cfg.resume_ckpt = val }
+                    else if (k == "nccl_id_path") { cfg.nccl_id_path = val }
+                    else if (k == "vocab_size") { cfg.vocab_size = parse_u64_val(val, cfg.vocab_size.to_u64()).to_u32() }
+                    else if (k == "max_seq_len") { cfg.max_seq_len = parse_u64_val(val, cfg.max_seq_len.to_u64()).to_u32() }
+                    else if (k == "d_model") { cfg.d_model = parse_u64_val(val, cfg.d_model.to_u64()).to_u32() }
+                    else if (k == "n_heads") { cfg.n_heads = parse_u64_val(val, cfg.n_heads.to_u64()).to_u32() }
+                    else if (k == "n_layers") { cfg.n_layers = parse_u64_val(val, cfg.n_layers.to_u64()).to_u32() }
+                    else if (k == "mlp_hidden") { cfg.mlp_hidden = parse_u64_val(val, cfg.mlp_hidden.to_u64()).to_u32() }
+                    else if (k == "batch_size") { cfg.batch_size = parse_u64_val(val, cfg.batch_size.to_u64()).to_u32() }
+                    else if (k == "seq_len") { cfg.seq_len = parse_u64_val(val, cfg.seq_len.to_u64()).to_u32() }
+                    else if (k == "grad_accum") { cfg.grad_accum = parse_u64_val(val, cfg.grad_accum.to_u64()).to_u32() }
+                    else if (k == "max_shard_idx") { cfg.max_shard_idx = parse_u64_val(val, cfg.max_shard_idx.to_u64()).to_u32() }
+                    else if (k == "total_steps") { cfg.total_steps = parse_u64_val(val, cfg.total_steps) }
+                    else if (k == "warmup_steps") { cfg.warmup_steps = parse_u64_val(val, cfg.warmup_steps) }
+                    else if (k == "lr_max") { cfg.lr_max = parse_f32_val(val, cfg.lr_max) }
+                    else if (k == "lr_min") { cfg.lr_min = parse_f32_val(val, cfg.lr_min) }
+                    else if (k == "weight_decay") { cfg.weight_decay = parse_f32_val(val, cfg.weight_decay) }
+                    else if (k == "max_norm") { cfg.max_norm = parse_f32_val(val, cfg.max_norm) }
+                    else if (k == "eval_every") { cfg.eval_every = parse_u64_val(val, cfg.eval_every) }
+                    else if (k == "eval_batches") { cfg.eval_batches = parse_u64_val(val, cfg.eval_batches) }
+                    else if (k == "ckpt_every") { cfg.ckpt_every = parse_u64_val(val, cfg.ckpt_every) }
+                    else if (k == "log_every") { cfg.log_every = parse_u64_val(val, cfg.log_every) }
+                    else if (k == "seed") { cfg.seed = parse_u64_val(val, cfg.seed) }
+                    else if (k == "pool_mb") { cfg.pool_mb = parse_u64_val(val, cfg.pool_mb) }
+                    else if (k == "precision") {
+                        cfg.is_bf16 = (val != "fp32" && val != "fp32_strict")
+                    }
+                }
+            }
+        }
+        start = end + 1
+    }
+}
+
+priv fn load_cfg(cfg_path: str) -> TrainCfg needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = default_cfg()
+    let raw = std.sys.Fs.read(cfg_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("INFO: ${cfg_path} not found, using built-in defaults")
+            if (cfg.nccl_id_path.len() == 0) {
+                cfg.nccl_id_path = "${cfg.out_dir}/nccl_id.bin"
+            }
+            return cfg
+        }
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("WARN: invalid UTF-8 in ${cfg_path}, using defaults")
+            if (cfg.nccl_id_path.len() == 0) {
+                cfg.nccl_id_path = "${cfg.out_dir}/nccl_id.bin"
+            }
+            return cfg
+        }
+    }
+    split_lines_kv(text, mut cfg)
+    if (cfg.nccl_id_path.len() == 0) {
+        cfg.nccl_id_path = "${cfg.out_dir}/nccl_id.bin"
+    }
+    cfg
+}
+
+priv fn format_shard_idx(idx: u32) -> str {
+    let s = "${idx}"
+    if (idx < 10) { "00000${s}" }
+    else if (idx < 100) { "0000${s}" }
+    else if (idx < 1000) { "000${s}" }
+    else if (idx < 10000) { "00${s}" }
+    else if (idx < 100000) { "0${s}" }
+    else { s }
+}
+
+priv fn load_shard_tokens(path: str) -> Vec<u16>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    let raw = std.sys.Fs.read(path)?
+    if (raw.len() < 1024) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "FineWeb shard smaller than 1024-byte header" }
+    }
+    let view = raw.view_of()
+    let magic = read_u32_le(view, 0)
+    let version = read_u32_le(view, 4)
+    let n_tokens = read_u32_le(view, 8).to_u64()
+    if (magic != 20240520 || version != 1) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "FineWeb shard bad magic/version (expected 20240520 / 1)" }
+    }
+    if (raw.len() < 1024 + n_tokens * 2) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "FineWeb shard truncated payload" }
+    }
+    let out: Vec<u16> = Vec.with_capacity(n_tokens)
+    for i in 0..n_tokens {
+        out.push(read_u16_le(view, 1024 + i * 2))
+    }
+    out
+}
+
+priv fn shard_roll_next(mut sr: ShardReader, rank: i32)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    if (sr.max_shard_idx > 0) {
+        sr.shard_idx = sr.shard_idx + 1
+        if (sr.shard_idx > sr.max_shard_idx) {
+            sr.shard_idx = 1
+        }
+        let path = "${sr.data_dir}/${sr.prefix}_${format_shard_idx(sr.shard_idx)}.bin"
+        let next_tokens = load_shard_tokens(path) catch {
+            std.sys.IoError { .. } => {
+                sr.shard_idx = 1
+                let wrap_path = "${sr.data_dir}/${sr.prefix}_${format_shard_idx(1)}.bin"
+                if (rank == 0) {
+                    write_line("SHARD_WRAP path=${wrap_path}")?
+                }
+                load_shard_tokens(wrap_path)?
+            }
+            bloodspark_cuda.error.InvalidGpuShape { reason } => {
+                fail bloodspark_cuda.error.InvalidGpuShape { reason: reason }
+            }
+        }
+        sr.tokens = next_tokens
+        if (rank == 0) {
+            write_line("SHARD_LOADED path=${path} n_tokens=${sr.tokens.len()}")?
+        }
+    }
+    sr.pos = 0
+}
+
+priv fn shard_next_batch(
+    mut sr: ShardReader,
+    mut tok_buf: Vec<u32>,
+    mut tgt_buf: Vec<u32>,
+    bt: u64,
+    rank: i32
+)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    if (sr.pos + bt + 1 > sr.tokens.len()) {
+        shard_roll_next(mut sr, rank)?
+    }
+    for i in 0..bt {
+        tok_buf[i] = sr.tokens[sr.pos + i].to_u32()
+        tgt_buf[i] = sr.tokens[sr.pos + i + 1].to_u32()
+    }
+    sr.pos = sr.pos + bt
+}
+
+priv fn shard_skip(mut sr: ShardReader, n_tokens: u64, bt: u64, rank: i32)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    let remaining = n_tokens
+    while (remaining > 0) {
+        let step = if (remaining > bt) { bt } else { remaining }
+        if (sr.pos + bt + 1 > sr.tokens.len()) {
+            shard_roll_next(mut sr, rank)?
+        }
+        sr.pos = sr.pos + step
+        remaining = remaining - step
+    }
+}
+
+priv fn cos_pi_unit(r: f64) -> f64 {
+    let sign: f64 = 1.0
+    let u = r
+    if (u > 0.5) {
+        u = 1.0 - u
+        sign = -1.0
+    }
+    let x = u * 3.141592653589793
+    let x2 = x * x
+    let poly = 1.0 - x2 * (0.5 - x2 * (0.041666666666666664 - x2 * (0.001388888888888889 - x2 * (0.0000248015873015873 - x2 * 0.0000002755731922398589))))
+    sign * poly
+}
+
+priv fn get_lr(step: u64, cfg: TrainCfg) -> f32 {
+    if (step < cfg.warmup_steps && cfg.warmup_steps > 0) {
+        return (cfg.lr_max.to_f64() * ((step + 1).to_f64() / cfg.warmup_steps.to_f64())).to_f32()
+    }
+    if (step >= cfg.total_steps || cfg.total_steps <= cfg.warmup_steps) {
+        return cfg.lr_min
+    }
+    let progress = (step - cfg.warmup_steps).to_f64() / (cfg.total_steps - cfg.warmup_steps).to_f64()
+    let coeff = 0.5 * (1.0 + cos_pi_unit(progress))
+    (cfg.lr_min.to_f64() + coeff * (cfg.lr_max.to_f64() - cfg.lr_min.to_f64())).to_f32()
+}
+
+priv fn eval_val_loss(
+    model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    mut val_sr: ShardReader,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    mut tok_buf: Vec<u32>,
+    mut tgt_buf: Vec<u32>,
+    b: u32,
+    t: u32,
+    eval_batches: u64
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, std.sys.Fs, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    val_sr.pos = 0
+    let bt: u64 = b.to_u64() * t.to_u64()
+    let sum: f64 = 0.0
+    for _ in 0..eval_batches {
+        shard_next_batch(mut val_sr, mut tok_buf, mut tgt_buf, bt, 0)?
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, tokens_gpu, tok_buf)?
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, targets_gpu, tgt_buf)?
+        let l = bloodspark_cuda.gpt.gpt_eval_loss(
+            model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            tokens_gpu, targets_gpu, b, t,
+        )?
+        sum = sum + l.to_f64()
+    }
+    (sum / eval_batches.to_f64()).to_f32()
+}
+
+priv fn rendezvous_nccl_uid(nccl_id_path: str, rank: i32) -> Vec<u8>
+    needs { bloodspark_cuda.ffi.Nccl, bloodspark_cuda.ffi.HostEnv, std.sys.Fs }
+    fails { bloodspark_cuda.error.NcclError, std.sys.IoError }
+{
+    if (rank == 0) {
+        let uid = bloodspark_cuda.nccl.nccl_get_unique_id()?
+        let tmp_path = "${nccl_id_path}.tmp"
+        std.sys.Fs.write(tmp_path, uid)?
+        let old_z = to_cstr(tmp_path)
+        let new_z = to_cstr(nccl_id_path)
+        let rc = bloodspark_cuda.ffi.HostEnv.rename_file(old_z.view_of(), new_z.view_of())
+        if (rc != 0) {
+            fail bloodspark_cuda.error.NcclError {
+                op: "rename_file(${tmp_path} -> ${nccl_id_path})"
+                code: rc
+            }
+        }
+        return uid
+    }
+
+    for _ in 0..3000 {
+        let found = std.sys.Fs.read(nccl_id_path) catch {
+            std.sys.IoError { .. } => {
+                bloodspark_cuda.ffi.HostEnv.sleep_ms(10)
+                Vec.with_capacity(0)
+            }
+        }
+        if (found.len() == 128) {
+            let out: Vec<u8> = Vec.with_capacity(128)
+            let fv = found.view_of()
+            for i in 0..128 {
+                out.push(fv[i])
+            }
+            return out
+        }
+        bloodspark_cuda.ffi.HostEnv.sleep_ms(10)
+    }
+
+    fail bloodspark_cuda.error.NcclError {
+        op: "rendezvous_nccl_uid timeout waiting for ${nccl_id_path}"
+        code: -2
+    }
+}
+
+priv fn run_train_ddp() -> bool
+    needs {
+        bloodspark_cuda.ffi.CudaDriver,
+        bloodspark_cuda.ffi.CudaLaunch,
+        bloodspark_cuda.ffi.Cublas,
+        bloodspark_cuda.ffi.Nccl,
+        bloodspark_cuda.ffi.HostEnv,
+        std.sys.Stdio,
+        std.sys.Fs,
+    }
+    fails {
+        bloodspark_cuda.bspk_io.BspkError,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.NcclError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let rank = getenv_i32("RANK", 0)
+    let world_size = getenv_i32("WORLD_SIZE", 1)
+    let cfg_path = getenv_str("TRAIN_CFG", "/tmp/train_gpt_ddp.cfg")
+    if (world_size < 1 || rank < 0 || rank >= world_size) {
+        fail bloodspark_cuda.error.NcclError {
+            op: "invalid RANK=${rank} WORLD_SIZE=${world_size}"
+            code: -1
+        }
+    }
+
+    let tcfg = load_cfg(cfg_path)
+    let prec = if (tcfg.is_bf16) {
+        bloodspark_cuda.cublas.GemmPrecision.Bf16
+    } else {
+        bloodspark_cuda.cublas.GemmPrecision.Fp32Strict
+    }
+    let mcfg = bloodspark_cuda.gpt.GptConfig {
+        vocab_size: tcfg.vocab_size
+        max_seq_len: tcfg.max_seq_len
+        d_model: tcfg.d_model
+        n_heads: tcfg.n_heads
+        n_layers: tcfg.n_layers
+        mlp_hidden: tcfg.mlp_hidden
+        eps: 0.00001
+        tie_weights: true
+        precision: prec
+    }
+
+    let ctx = bloodspark_cuda.device.init(rank)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+
+    let comm = bloodspark_cuda.nccl.NcclComm {
+        handle: 0
+        rank: rank
+        world_size: world_size
+        active: false
+    }
+    if (world_size > 1) {
+        let uid = rendezvous_nccl_uid(tcfg.nccl_id_path, rank)?
+        comm = bloodspark_cuda.nccl.nccl_comm_init_rank(world_size, uid.view_of(), rank)?
+    }
+    defer {
+        bloodspark_cuda.nccl.nccl_comm_destroy(mut comm) catch {
+            bloodspark_cuda.error.NcclError { op, code } => {
+                std.sys.Stdio.eprintln("defer nccl comm destroy error in $op: $code")
+            }
+        }
+    }
+
+    let cublas = bloodspark_cuda.cublas.cublas_new()?
+    defer {
+        bloodspark_cuda.cublas.cublas_destroy(mut cublas) catch {
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("defer cublas destroy error in $op: $code")
+            }
+        }
+    }
+    let ops = bloodspark_cuda.ops.ops_load("kernels/ptx/ops.ptx")?
+    defer {
+        bloodspark_cuda.ops.ops_unload(mut ops) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ops unload error in $op: $code")
+            }
+        }
+    }
+    let fa = bloodspark_cuda.flash_attn.flash_attn_load("kernels/ptx/flash_attn.ptx")?
+    defer {
+        bloodspark_cuda.flash_attn.flash_attn_unload(mut fa) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer flash_attn unload error in $op: $code")
+            }
+        }
+    }
+    let tf = bloodspark_cuda.transformer.transformer_load("kernels/ptx/transformer.ptx")?
+    defer {
+        bloodspark_cuda.transformer.transformer_unload(mut tf) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer transformer unload error in $op: $code")
+            }
+        }
+    }
+    let ou = bloodspark_cuda.optim_util.optim_util_load("kernels/ptx/optim_util.ptx")?
+    defer {
+        bloodspark_cuda.optim_util.optim_util_unload(mut ou) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer optim_util unload error in $op: $code")
+            }
+        }
+    }
+
+    let pool_bytes: u64 = tcfg.pool_mb * 1024 * 1024
+    let pool = bloodspark_cuda.pool.gpu_pool_new(pool_bytes, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    let args = bloodspark_cuda.ptx.args_new()
+    let model = bloodspark_cuda.gpt.gpt_alloc(mut pool, mcfg)?
+    if (tcfg.resume_ckpt.len() > 0) {
+        bloodspark_cuda.bspk_io.gpt_load_bspk(tcfg.resume_ckpt, mut model, pool, ou, mut args)?
+        if (rank == 0) {
+            write_line("RESUME_OK path=${tcfg.resume_ckpt} step=${model.step_count}")?
+        }
+    } else {
+        bloodspark_cuda.gpt.gpt_init_gpt2_random(mut model, pool, ou, mut args, tcfg.seed)?
+        if (rank == 0) {
+            write_line("INIT_OK seed=${tcfg.seed} params=${bloodspark_cuda.gpt.gpt_param_count(mcfg)}")?
+        }
+    }
+
+    let bt: u64 = tcfg.batch_size.to_u64() * tcfg.seq_len.to_u64()
+    let tok_per_step: u64 = bt * tcfg.grad_accum.to_u64() * world_size.to_u64()
+    let tokens_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+    let targets_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+    let loss_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, 1, bloodspark_cuda.pool.GpuDtype.F32)?
+    let tok_buf: Vec<u32> = Vec.with_capacity(bt)
+    let tgt_buf: Vec<u32> = Vec.with_capacity(bt)
+    for _ in 0..bt {
+        tok_buf.push(0)
+        tgt_buf.push(0)
+    }
+    let loss_host: Vec<f32> = Vec.with_capacity(1)
+    loss_host.push(0.0)
+
+    let val_path = "${tcfg.data_dir}/fineweb_val_000000.bin"
+    let val_tokens = load_shard_tokens(val_path)?
+    let val_sr = ShardReader {
+        data_dir: tcfg.data_dir.clone()
+        prefix: "fineweb_val"
+        shard_idx: 0
+        max_shard_idx: 0
+        tokens: val_tokens
+        pos: 0
+    }
+    if (rank == 0) {
+        write_line("VAL_SHARD_LOADED path=${val_path} n_tokens=${val_sr.tokens.len()}")?
+    }
+
+    let train_path = "${tcfg.data_dir}/fineweb_train_000001.bin"
+    let train_tokens = load_shard_tokens(train_path)?
+    let train_sr = ShardReader {
+        data_dir: tcfg.data_dir.clone()
+        prefix: "fineweb_train"
+        shard_idx: 1
+        max_shard_idx: tcfg.max_shard_idx
+        tokens: train_tokens
+        pos: 0
+    }
+    if (rank == 0) {
+        write_line("TRAIN_SHARD_LOADED path=${train_path} n_tokens=${train_sr.tokens.len()}")?
+    }
+
+    let ev_start = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut ev_start) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ev_start destroy error in $op: $code")
+            }
+        }
+    }
+    let ev_end = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut ev_end) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ev_end destroy error in $op: $code")
+            }
+        }
+    }
+    let comm_stream = bloodspark_cuda.cublas.stream_new()?
+    defer {
+        bloodspark_cuda.cublas.stream_destroy(mut comm_stream) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer comm_stream destroy error in $op: $code")
+            }
+        }
+    }
+    let sync_ev = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut sync_ev) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer sync_ev destroy error in $op: $code")
+            }
+        }
+    }
+    let comm_done_ev = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut comm_done_ev) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer comm_done_ev destroy error in $op: $code")
+            }
+        }
+    }
+
+    let baseline_alloc_calls = pool.alloc_calls
+    if (rank == 0) {
+        write_line("TRAIN_BEGIN params=${bloodspark_cuda.gpt.gpt_param_count(mcfg)} bf16=${tcfg.is_bf16} world_size=${world_size} B=${tcfg.batch_size} T=${tcfg.seq_len} grad_accum=${tcfg.grad_accum} tok_per_step=${tok_per_step} total_steps=${tcfg.total_steps} alloc_calls=${baseline_alloc_calls}")?
+    }
+
+    if (rank == 0 && tcfg.eval_batches > 0 && tcfg.resume_ckpt.len() > 0) {
+        let vl0 = eval_val_loss(
+            model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            mut val_sr, tokens_gpu, targets_gpu, mut tok_buf, mut tgt_buf,
+            tcfg.batch_size, tcfg.seq_len, tcfg.eval_batches,
+        )?
+        write_line("EVAL step=0 val_loss=${vl0} alloc_calls=${pool.alloc_calls}")?
+    }
+
+    let rank_u64 = rank.to_u64()
+    let world_u64 = world_size.to_u64()
+    let cum_tokens: u64 = 0
+    for step in 0..tcfg.total_steps {
+        let lr = get_lr(step, tcfg)
+        let should_log = (tcfg.log_every > 0) && (((step + 1) % tcfg.log_every) == 0 || step == 0 || (step + 1) == tcfg.total_steps)
+        let loss_sum: f64 = 0.0
+
+        bloodspark_cuda.cublas.event_record(ev_start, 0)?
+        for ms in 0..tcfg.grad_accum {
+            if (world_size > 1) {
+                shard_skip(mut train_sr, rank_u64 * bt, bt, rank)?
+            }
+            shard_next_batch(mut train_sr, mut tok_buf, mut tgt_buf, bt, rank)?
+            if (world_size > 1) {
+                let tail_ranks = world_u64 - 1 - rank_u64
+                if (tail_ranks > 0) {
+                    shard_skip(mut train_sr, tail_ranks * bt, bt, rank)?
+                }
+            }
+            bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, tokens_gpu, tok_buf)?
+            bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, targets_gpu, tgt_buf)?
+            let ml = bloodspark_cuda.gpt.gpt_forward_backward_accum_ddp(
+                model, mut pool, cublas, ops, fa, tf, ou, mut args,
+                tokens_gpu, targets_gpu, tcfg.batch_size, tcfg.seq_len,
+                ms, tcfg.grad_accum, should_log,
+                comm, comm_stream.handle, sync_ev, comm_done_ev,
+            )?
+            if (should_log) {
+                loss_sum = loss_sum + ml.to_f64()
+            }
+        }
+        let avg_loss: f32 = (loss_sum / tcfg.grad_accum.to_f64()).to_f32()
+        if (should_log && world_size > 1) {
+            loss_host[0] = avg_loss
+            bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, loss_gpu, loss_host)?
+            bloodspark_cuda.nccl.nccl_allreduce_avg_f32(comm, pool, loss_gpu, 0)?
+            bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut loss_host, loss_gpu)?
+            avg_loss = loss_host[0]
+        }
+        bloodspark_cuda.gpt.gpt_optim_step(
+            mut model, pool, ou, mut args,
+            lr, 0.9, 0.95, 0.00000001, tcfg.weight_decay, tcfg.max_norm,
+        )?
+        bloodspark_cuda.cublas.event_record(ev_end, 0)?
+        bloodspark_cuda.cublas.event_sync(ev_end)?
+        let ms_step = bloodspark_cuda.cublas.event_elapsed_ms(ev_start, ev_end)?
+        cum_tokens = cum_tokens + tok_per_step
+
+        if (pool.alloc_calls != baseline_alloc_calls) {
+            fail bloodspark_cuda.error.InvalidGpuShape {
+                reason: "hot-loop allocation detected: alloc_calls=${pool.alloc_calls} baseline=${baseline_alloc_calls}"
+            }
+        }
+
+        let step_num: u64 = step + 1
+        if (rank == 0 && should_log) {
+            let ms_micro: f32 = ms_step / tcfg.grad_accum.to_f32()
+            let tok_s: f64 = tok_per_step.to_f64() / (ms_step.to_f64() * 0.001)
+            write_line("STEP step=${step_num}/${tcfg.total_steps} loss=${avg_loss} lr=${lr} ms_step=${ms_step} ms_micro=${ms_micro} tok_s=${tok_s} tokens=${cum_tokens} alloc_calls=${pool.alloc_calls}")?
+        }
+
+        if (rank == 0 && tcfg.eval_every > 0 && tcfg.eval_batches > 0 && (step_num % tcfg.eval_every) == 0) {
+            let vl = eval_val_loss(
+                model, mut pool, cublas, ops, fa, tf, ou, mut args,
+                mut val_sr, tokens_gpu, targets_gpu, mut tok_buf, mut tgt_buf,
+                tcfg.batch_size, tcfg.seq_len, tcfg.eval_batches,
+            )?
+            write_line("EVAL step=${step_num} val_loss=${vl} alloc_calls=${pool.alloc_calls}")?
+        }
+
+        if (rank == 0 && tcfg.ckpt_every > 0 && ((step_num % tcfg.ckpt_every) == 0 || step_num == tcfg.total_steps)) {
+            sync_gpu()?
+            let ckpt_path = "${tcfg.out_dir}/ckpt_step_${step_num}.bspk"
+            let latest_path = "${tcfg.out_dir}/ckpt_latest.bspk"
+            bloodspark_cuda.bspk_io.gpt_save_bspk(ckpt_path, model, pool)?
+            bloodspark_cuda.bspk_io.gpt_save_bspk(latest_path, model, pool)?
+            write_line("CKPT_SAVED step=${step_num} path=${ckpt_path} latest=${latest_path}")?
+        }
+    }
+
+    sync_gpu()?
+    if (rank == 0) {
+        write_line("TRAIN_DONE steps=${tcfg.total_steps} tokens=${cum_tokens} alloc_calls=${pool.alloc_calls}")?
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    provide {
+        bloodspark_cuda.ffi.CudaDriver,
+        bloodspark_cuda.ffi.CudaLaunch,
+        bloodspark_cuda.ffi.Cublas,
+        bloodspark_cuda.ffi.Nccl,
+        bloodspark_cuda.ffi.HostEnv,
+    } {
+        let ok = run_train_ddp() catch {
+            bloodspark_cuda.bspk_io.BspkError { reason } => {
+                std.sys.Stdio.eprintln("BSPK error: $reason")
+                false
+            }
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("cuBLAS error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.NcclError { op, code } => {
+                std.sys.Stdio.eprintln("NCCL error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuMark { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuMark: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuShape { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuShape: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("IO error in train_gpt_ddp")
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}

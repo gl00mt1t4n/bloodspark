@@ -10,6 +10,11 @@ pub struct CublasError {
     pub code: i32
 }
 
+pub struct NcclError {
+    pub op: str
+    pub code: i32
+}
+
 pub struct InvalidGpuCopy {
     pub reason: str
 }
@@ -47,5 +52,11 @@ pub fn check_cuda(op: str, code: i32) fails { CudaError } {
 pub fn check_cublas(op: str, code: i32) fails { CublasError } {
     if (code != 0) {
         fail CublasError { op: op.clone(), code: code }
+    }
+}
+
+pub fn check_nccl(op: str, code: i32) fails { NcclError } {
+    if (code != 0) {
+        fail NcclError { op: op.clone(), code: code }
     }
 }

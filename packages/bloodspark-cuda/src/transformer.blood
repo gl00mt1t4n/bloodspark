@@ -1,0 +1,794 @@
+namespace bloodspark_cuda.transformer
+
+pub struct TransformerKernels {
+    pub module: bloodspark_cuda.ptx.CudaModule
+    pub embedding_fwd_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub embedding_fwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub embedding_bwd_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub embedding_bwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub cross_entropy_fwd_bwd_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub cross_entropy_fwd_bwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_fwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_bwd_dx_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_bwd_dw_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_bwd_dx_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub rmsnorm_bwd_dw_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub gelu_fwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+    pub gelu_bwd_f32_fn: bloodspark_cuda.ptx.CudaFunction
+    pub gelu_bwd_bf16_fn: bloodspark_cuda.ptx.CudaFunction
+}
+
+pub fn transformer_load(ptx_path: str) -> TransformerKernels
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    let mod_ptx = bloodspark_cuda.ptx.module_load_ptx_file(ptx_path)?
+    let embedding_fwd_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "embedding_fwd_f32")?
+    let embedding_fwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "embedding_fwd_bf16")?
+    let embedding_bwd_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "embedding_bwd_f32")?
+    let embedding_bwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "embedding_bwd_bf16")?
+    let cross_entropy_fwd_bwd_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "cross_entropy_fwd_bwd_f32")?
+    let cross_entropy_fwd_bwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "cross_entropy_fwd_bwd_bf16")?
+    let rmsnorm_fwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_fwd_bf16")?
+    let rmsnorm_bwd_dx_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_bwd_dx_f32")?
+    let rmsnorm_bwd_dw_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_bwd_dw_f32")?
+    let rmsnorm_bwd_dx_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_bwd_dx_bf16")?
+    let rmsnorm_bwd_dw_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "rmsnorm_bwd_dw_bf16")?
+    let gelu_fwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "gelu_fwd_bf16")?
+    let gelu_bwd_f32_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "gelu_bwd_f32")?
+    let gelu_bwd_bf16_fn = bloodspark_cuda.ptx.module_get_function(mod_ptx, "gelu_bwd_bf16")?
+    TransformerKernels {
+        module: mod_ptx
+        embedding_fwd_f32_fn: embedding_fwd_f32_fn
+        embedding_fwd_bf16_fn: embedding_fwd_bf16_fn
+        embedding_bwd_f32_fn: embedding_bwd_f32_fn
+        embedding_bwd_bf16_fn: embedding_bwd_bf16_fn
+        cross_entropy_fwd_bwd_f32_fn: cross_entropy_fwd_bwd_f32_fn
+        cross_entropy_fwd_bwd_bf16_fn: cross_entropy_fwd_bwd_bf16_fn
+        rmsnorm_fwd_bf16_fn: rmsnorm_fwd_bf16_fn
+        rmsnorm_bwd_dx_f32_fn: rmsnorm_bwd_dx_f32_fn
+        rmsnorm_bwd_dw_f32_fn: rmsnorm_bwd_dw_f32_fn
+        rmsnorm_bwd_dx_bf16_fn: rmsnorm_bwd_dx_bf16_fn
+        rmsnorm_bwd_dw_bf16_fn: rmsnorm_bwd_dw_bf16_fn
+        gelu_fwd_bf16_fn: gelu_fwd_bf16_fn
+        gelu_bwd_f32_fn: gelu_bwd_f32_fn
+        gelu_bwd_bf16_fn: gelu_bwd_bf16_fn
+    }
+}
+
+pub fn transformer_unload(mut tk: TransformerKernels)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.ptx.module_unload(mut tk.module)?
+}
+
+priv fn check_no_alias(
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    op: str
+) fails { bloodspark_cuda.error.InvalidGpuCopy } {
+    if (a.bytes == 0 || b.bytes == 0) {
+        return
+    }
+    if (a.ptr + a.bytes <= b.ptr || b.ptr + b.bytes <= a.ptr) {
+        return
+    }
+    fail bloodspark_cuda.error.InvalidGpuCopy { reason: op.clone() }
+}
+
+priv fn check_same_or_no_alias(
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    op: str
+) fails { bloodspark_cuda.error.InvalidGpuCopy } {
+    if (a.bytes == 0 || b.bytes == 0) {
+        return
+    }
+    if (a.ptr == b.ptr && a.bytes == b.bytes) {
+        return
+    }
+    if (a.ptr + a.bytes <= b.ptr || b.ptr + b.bytes <= a.ptr) {
+        return
+    }
+    fail bloodspark_cuda.error.InvalidGpuCopy { reason: op.clone() }
+}
+
+// ============================================================================
+// 1. Embedding Forward / Backward
+// ============================================================================
+
+pub fn gpu_embedding_fwd_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    wte: bloodspark_cuda.pool.GpuBuf,
+    wpe_ptr: u64,
+    out: bloodspark_cuda.pool.GpuBuf,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, tokens)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, wte)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_u32(tokens.dtype) || !bloodspark_cuda.pool.is_f32(wte.dtype) || !bloodspark_cuda.pool.is_f32(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_embedding_fwd_f32" }
+    }
+    let bt: u64 = batch.to_u64() * seq_len.to_u64()
+    let d_u64: u64 = dim.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    if (tokens.numel != bt || wte.numel != v_u64 * d_u64 || out.numel != bt * d_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_embedding_fwd_f32 shape mismatch" }
+    }
+    if (batch == 0 || seq_len == 0 || dim == 0) {
+        return
+    }
+    check_no_alias(tokens, out, "embedding_fwd_f32 tokens/out must not alias")?
+    check_no_alias(wte, out, "embedding_fwd_f32 wte/out must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, tokens.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, wte.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, wpe_ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, batch)
+    bloodspark_cuda.ptx.args_push_u32(mut args, seq_len)
+    bloodspark_cuda.ptx.args_push_u32(mut args, dim)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.launch_grid(tk.embedding_fwd_f32_fn, bt.to_u32(), 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_embedding_fwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    wte: bloodspark_cuda.pool.GpuBuf,
+    wpe_ptr: u64,
+    out: bloodspark_cuda.pool.GpuBuf,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, tokens)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, wte)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_u32(tokens.dtype) || !bloodspark_cuda.pool.is_bf16(wte.dtype) || !bloodspark_cuda.pool.is_bf16(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_embedding_fwd_bf16" }
+    }
+    let bt: u64 = batch.to_u64() * seq_len.to_u64()
+    let d_u64: u64 = dim.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    if (tokens.numel != bt || wte.numel != v_u64 * d_u64 || out.numel != bt * d_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_embedding_fwd_bf16 shape mismatch" }
+    }
+    if (batch == 0 || seq_len == 0 || dim == 0) {
+        return
+    }
+    check_no_alias(tokens, out, "embedding_fwd_bf16 tokens/out must not alias")?
+    check_no_alias(wte, out, "embedding_fwd_bf16 wte/out must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, tokens.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, wte.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, wpe_ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, batch)
+    bloodspark_cuda.ptx.args_push_u32(mut args, seq_len)
+    bloodspark_cuda.ptx.args_push_u32(mut args, dim)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.launch_grid(tk.embedding_fwd_bf16_fn, bt.to_u32(), 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_embedding_bwd_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    dwte: bloodspark_cuda.pool.GpuBuf,
+    dwpe_ptr: u64,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, tokens)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dout)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dwte)?
+    if (!bloodspark_cuda.pool.is_u32(tokens.dtype) || !bloodspark_cuda.pool.is_f32(dout.dtype) || !bloodspark_cuda.pool.is_f32(dwte.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_embedding_bwd_f32" }
+    }
+    let bt: u64 = batch.to_u64() * seq_len.to_u64()
+    let d_u64: u64 = dim.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    if (tokens.numel != bt || dout.numel != bt * d_u64 || dwte.numel != v_u64 * d_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_embedding_bwd_f32 shape mismatch" }
+    }
+    if (batch == 0 || seq_len == 0 || dim == 0) {
+        return
+    }
+    check_no_alias(tokens, dwte, "embedding_bwd_f32 tokens/dwte must not alias")?
+    check_no_alias(dout, dwte, "embedding_bwd_f32 dout/dwte must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, tokens.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dout.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dwte.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dwpe_ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, batch)
+    bloodspark_cuda.ptx.args_push_u32(mut args, seq_len)
+    bloodspark_cuda.ptx.args_push_u32(mut args, dim)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.launch_grid(tk.embedding_bwd_f32_fn, bt.to_u32(), 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_embedding_bwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    dwte: bloodspark_cuda.pool.GpuBuf,
+    dwpe_ptr: u64,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, tokens)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dout)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dwte)?
+    if (!bloodspark_cuda.pool.is_u32(tokens.dtype) || !bloodspark_cuda.pool.is_bf16(dout.dtype) || !bloodspark_cuda.pool.is_f32(dwte.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_embedding_bwd_bf16" }
+    }
+    let bt: u64 = batch.to_u64() * seq_len.to_u64()
+    let d_u64: u64 = dim.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    if (tokens.numel != bt || dout.numel != bt * d_u64 || dwte.numel != v_u64 * d_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_embedding_bwd_bf16 shape mismatch" }
+    }
+    if (batch == 0 || seq_len == 0 || dim == 0) {
+        return
+    }
+    check_no_alias(tokens, dwte, "embedding_bwd_bf16 tokens/dwte must not alias")?
+    check_no_alias(dout, dwte, "embedding_bwd_bf16 dout/dwte must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, tokens.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dout.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dwte.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dwpe_ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, batch)
+    bloodspark_cuda.ptx.args_push_u32(mut args, seq_len)
+    bloodspark_cuda.ptx.args_push_u32(mut args, dim)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.launch_grid(tk.embedding_bwd_bf16_fn, bt.to_u32(), 1, 1, 256, 1, 1, 0, args)?
+}
+
+// ============================================================================
+// 2. Cross-Entropy Forward + Backward (in-place logits == dlogits allowed)
+// ============================================================================
+
+pub fn gpu_cross_entropy_fwd_bwd_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    logits: bloodspark_cuda.pool.GpuBuf,
+    targets: bloodspark_cuda.pool.GpuBuf,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    dlogits: bloodspark_cuda.pool.GpuBuf,
+    n_rows: u32,
+    vocab: u32,
+    inv_n: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, logits)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, targets)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, losses)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dlogits)?
+    if (!bloodspark_cuda.pool.is_f32(logits.dtype) || !bloodspark_cuda.pool.is_u32(targets.dtype) || !bloodspark_cuda.pool.is_f32(losses.dtype) || !bloodspark_cuda.pool.is_f32(dlogits.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_cross_entropy_fwd_bwd_f32" }
+    }
+    let n_u64: u64 = n_rows.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    let total: u64 = n_u64 * v_u64
+    if (logits.numel != total || dlogits.numel != total || targets.numel != n_u64 || losses.numel != n_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_cross_entropy_fwd_bwd_f32 shape mismatch" }
+    }
+    if (n_rows == 0 || vocab == 0) {
+        return
+    }
+    check_same_or_no_alias(logits, dlogits, "cross_entropy_fwd_bwd_f32 logits/dlogits must be disjoint or identical")?
+    check_no_alias(targets, losses, "cross_entropy_fwd_bwd_f32 targets/losses must not alias")?
+    check_no_alias(targets, dlogits, "cross_entropy_fwd_bwd_f32 targets/dlogits must not alias")?
+    check_no_alias(losses, dlogits, "cross_entropy_fwd_bwd_f32 losses/dlogits must not alias")?
+    check_no_alias(logits, losses, "cross_entropy_fwd_bwd_f32 logits/losses must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, logits.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, targets.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, losses.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dlogits.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, n_rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.args_push_f32(mut args, inv_n)
+    bloodspark_cuda.ptx.launch_grid(tk.cross_entropy_fwd_bwd_f32_fn, n_rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_cross_entropy_fwd_bwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    logits: bloodspark_cuda.pool.GpuBuf,
+    targets: bloodspark_cuda.pool.GpuBuf,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    dlogits: bloodspark_cuda.pool.GpuBuf,
+    n_rows: u32,
+    vocab: u32,
+    inv_n: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, logits)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, targets)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, losses)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dlogits)?
+    if (!bloodspark_cuda.pool.is_bf16(logits.dtype) || !bloodspark_cuda.pool.is_u32(targets.dtype) || !bloodspark_cuda.pool.is_f32(losses.dtype) || !bloodspark_cuda.pool.is_bf16(dlogits.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_cross_entropy_fwd_bwd_bf16" }
+    }
+    let n_u64: u64 = n_rows.to_u64()
+    let v_u64: u64 = vocab.to_u64()
+    let total: u64 = n_u64 * v_u64
+    if (logits.numel != total || dlogits.numel != total || targets.numel != n_u64 || losses.numel != n_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_cross_entropy_fwd_bwd_bf16 shape mismatch" }
+    }
+    if (n_rows == 0 || vocab == 0) {
+        return
+    }
+    check_same_or_no_alias(logits, dlogits, "cross_entropy_fwd_bwd_bf16 logits/dlogits must be disjoint or identical")?
+    check_no_alias(targets, losses, "cross_entropy_fwd_bwd_bf16 targets/losses must not alias")?
+    check_no_alias(targets, dlogits, "cross_entropy_fwd_bwd_bf16 targets/dlogits must not alias")?
+    check_no_alias(losses, dlogits, "cross_entropy_fwd_bwd_bf16 losses/dlogits must not alias")?
+    check_no_alias(logits, losses, "cross_entropy_fwd_bwd_bf16 logits/losses must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, logits.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, targets.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, losses.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dlogits.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, n_rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, vocab)
+    bloodspark_cuda.ptx.args_push_f32(mut args, inv_n)
+    bloodspark_cuda.ptx.launch_grid(tk.cross_entropy_fwd_bwd_bf16_fn, n_rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+// ============================================================================
+// 3. RMSNorm BF16 Forward + F32/BF16 Backward
+// ============================================================================
+
+pub fn gpu_rmsnorm_fwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    inv_rms_out_ptr: u64,
+    rows: u32,
+    cols: u32,
+    eps: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, w)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_bf16(x.dtype) || !bloodspark_cuda.pool.is_bf16(w.dtype) || !bloodspark_cuda.pool.is_bf16(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_fwd_bf16" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    if (rows_u64 * cols_u64 != x.numel || out.numel != x.numel || w.numel != cols_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_fwd_bf16 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    check_no_alias(x, out, "rmsnorm_fwd_bf16 x/out must not alias")?
+    check_no_alias(w, out, "rmsnorm_fwd_bf16 w/out must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, w.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms_out_ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.args_push_f32(mut args, eps)
+    bloodspark_cuda.ptx.launch_grid(tk.rmsnorm_fwd_bf16_fn, rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_rmsnorm_bwd_dx_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, w)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, inv_rms)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dx)?
+    if (!bloodspark_cuda.pool.is_f32(dy.dtype) || !bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(w.dtype) || !bloodspark_cuda.pool.is_f32(inv_rms.dtype) || !bloodspark_cuda.pool.is_f32(dx.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_bwd_dx_f32" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    let total = rows_u64 * cols_u64
+    if (dy.numel != total || x.numel != total || dx.numel != total || w.numel != cols_u64 || inv_rms.numel != rows_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_bwd_dx_f32 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    check_no_alias(dy, dx, "rmsnorm_bwd_dx_f32 dy/dx must not alias")?
+    check_no_alias(x, dx, "rmsnorm_bwd_dx_f32 x/dx must not alias")?
+    check_no_alias(w, dx, "rmsnorm_bwd_dx_f32 w/dx must not alias")?
+    check_no_alias(inv_rms, dx, "rmsnorm_bwd_dx_f32 inv_rms/dx must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, w.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dx.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.launch_grid(tk.rmsnorm_bwd_dx_f32_fn, rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_rmsnorm_bwd_dw_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dw: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32,
+    accumulate: bool
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, inv_rms)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dw)?
+    if (!bloodspark_cuda.pool.is_f32(dy.dtype) || !bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(inv_rms.dtype) || !bloodspark_cuda.pool.is_f32(dw.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_bwd_dw_f32" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    let total = rows_u64 * cols_u64
+    if (dy.numel != total || x.numel != total || inv_rms.numel != rows_u64 || dw.numel != cols_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_bwd_dw_f32 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    check_no_alias(dy, dw, "rmsnorm_bwd_dw_f32 dy/dw must not alias")?
+    check_no_alias(x, dw, "rmsnorm_bwd_dw_f32 x/dw must not alias")?
+    check_no_alias(inv_rms, dw, "rmsnorm_bwd_dw_f32 inv_rms/dw must not alias")?
+    let acc_u32: u32 = if (accumulate) { 1 } else { 0 }
+    let gx: u32 = (cols + 31) / 32
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dw.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.args_push_u32(mut args, acc_u32)
+    bloodspark_cuda.ptx.launch_grid(tk.rmsnorm_bwd_dw_f32_fn, gx, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_rmsnorm_bwd_dx_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, w)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, inv_rms)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dx)?
+    if (!bloodspark_cuda.pool.is_bf16(dy.dtype) || !bloodspark_cuda.pool.is_bf16(x.dtype) || !bloodspark_cuda.pool.is_bf16(w.dtype) || !bloodspark_cuda.pool.is_f32(inv_rms.dtype) || !bloodspark_cuda.pool.is_bf16(dx.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_bwd_dx_bf16" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    let total = rows_u64 * cols_u64
+    if (dy.numel != total || x.numel != total || dx.numel != total || w.numel != cols_u64 || inv_rms.numel != rows_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_bwd_dx_bf16 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    check_no_alias(dy, dx, "rmsnorm_bwd_dx_bf16 dy/dx must not alias")?
+    check_no_alias(x, dx, "rmsnorm_bwd_dx_bf16 x/dx must not alias")?
+    check_no_alias(w, dx, "rmsnorm_bwd_dx_bf16 w/dx must not alias")?
+    check_no_alias(inv_rms, dx, "rmsnorm_bwd_dx_bf16 inv_rms/dx must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, w.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dx.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.launch_grid(tk.rmsnorm_bwd_dx_bf16_fn, rows, 1, 1, 256, 1, 1, 0, args)?
+}
+
+pub fn gpu_rmsnorm_bwd_dw_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dw: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32,
+    accumulate: bool
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, inv_rms)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dw)?
+    if (!bloodspark_cuda.pool.is_bf16(dy.dtype) || !bloodspark_cuda.pool.is_bf16(x.dtype) || !bloodspark_cuda.pool.is_f32(inv_rms.dtype) || !bloodspark_cuda.pool.is_f32(dw.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_rmsnorm_bwd_dw_bf16" }
+    }
+    let rows_u64 = rows.to_u64()
+    let cols_u64 = cols.to_u64()
+    let total = rows_u64 * cols_u64
+    if (dy.numel != total || x.numel != total || inv_rms.numel != rows_u64 || dw.numel != cols_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_rmsnorm_bwd_dw_bf16 shape mismatch" }
+    }
+    if (rows == 0 || cols == 0) {
+        return
+    }
+    check_no_alias(dy, dw, "rmsnorm_bwd_dw_bf16 dy/dw must not alias")?
+    check_no_alias(x, dw, "rmsnorm_bwd_dw_bf16 x/dw must not alias")?
+    check_no_alias(inv_rms, dw, "rmsnorm_bwd_dw_bf16 inv_rms/dw must not alias")?
+    let acc_u32: u32 = if (accumulate) { 1 } else { 0 }
+    let gx: u32 = (cols + 31) / 32
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, inv_rms.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dw.ptr)
+    bloodspark_cuda.ptx.args_push_u32(mut args, rows)
+    bloodspark_cuda.ptx.args_push_u32(mut args, cols)
+    bloodspark_cuda.ptx.args_push_u32(mut args, acc_u32)
+    bloodspark_cuda.ptx.launch_grid(tk.rmsnorm_bwd_dw_bf16_fn, gx, 1, 1, 256, 1, 1, 0, args)?
+}
+
+// ============================================================================
+// 4. GELU BF16 Forward + F32/BF16 Exact Backward
+// ============================================================================
+
+pub fn gpu_gelu_fwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, out)?
+    if (!bloodspark_cuda.pool.is_bf16(x.dtype) || !bloodspark_cuda.pool.is_bf16(out.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_gelu_fwd_bf16" }
+    }
+    if (x.numel != out.numel) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_gelu_fwd_bf16 x/out numel mismatch" }
+    }
+    if (x.numel == 0) {
+        return
+    }
+    check_no_alias(x, out, "gelu_fwd_bf16 x/out must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, out.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.numel)
+    bloodspark_cuda.ptx.launch_1d(tk.gelu_fwd_bf16_fn, x.numel, 256, 0, args)?
+}
+
+pub fn gpu_gelu_bwd_f32(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dx)?
+    if (!bloodspark_cuda.pool.is_f32(dy.dtype) || !bloodspark_cuda.pool.is_f32(x.dtype) || !bloodspark_cuda.pool.is_f32(dx.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_gelu_bwd_f32" }
+    }
+    if (dy.numel != x.numel || dx.numel != x.numel) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_gelu_bwd_f32 numel mismatch" }
+    }
+    if (x.numel == 0) {
+        return
+    }
+    check_no_alias(dy, dx, "gelu_bwd_f32 dy/dx must not alias")?
+    check_no_alias(x, dx, "gelu_bwd_f32 x/dx must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dx.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.numel)
+    bloodspark_cuda.ptx.launch_1d(tk.gelu_bwd_f32_fn, x.numel, 256, 0, args)?
+}
+
+pub fn gpu_gelu_bwd_bf16(
+    tk: TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dy)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, x)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, dx)?
+    if (!bloodspark_cuda.pool.is_bf16(dy.dtype) || !bloodspark_cuda.pool.is_bf16(x.dtype) || !bloodspark_cuda.pool.is_bf16(dx.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: "gpu_gelu_bwd_bf16" }
+    }
+    if (dy.numel != x.numel || dx.numel != x.numel) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpu_gelu_bwd_bf16 numel mismatch" }
+    }
+    if (x.numel == 0) {
+        return
+    }
+    check_no_alias(dy, dx, "gelu_bwd_bf16 dy/dx must not alias")?
+    check_no_alias(x, dx, "gelu_bwd_bf16 x/dx must not alias")?
+    bloodspark_cuda.ptx.args_reset(mut args)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dy.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, dx.ptr)
+    bloodspark_cuda.ptx.args_push_u64(mut args, x.numel)
+    bloodspark_cuda.ptx.launch_1d(tk.gelu_bwd_bf16_fn, x.numel, 256, 0, args)?
+}

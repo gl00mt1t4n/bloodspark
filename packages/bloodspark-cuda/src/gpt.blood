@@ -1,0 +1,1766 @@
+namespace bloodspark_cuda.gpt
+
+// Reusable zero-allocation GPU GPT model (Pre-Norm RMSNorm, exact GELU,
+// bias-free Linears, causal FlashAttention, AdamW with global grad-norm clip).
+//
+// Weight layout convention matches PyTorch nn.Linear and BloodSpark CPU Linear:
+//   - Linear weights are stored row-major as [out_features, in_features].
+//   - Forward:     Y(M, N)  = X(M, K) @ W(N, K)^T   (GemmLayout.Nt)
+//   - Backward dX: dX(M, K) = dY(M, N) @ W(N, K)    (GemmLayout.Nn)
+//   - Backward dW: dW(N, K) = dY(M, N)^T @ X(M, K)  (GemmLayout.Tn)
+//
+// Weight serialization order (flat little-endian f32):
+//   1. wte [V, D]
+//   2. wpe [max_seq_len, D]
+//   3. For each layer l in 0..n_layers:
+//        ln1_w [D], qkv_w [3D, D], proj_w [D, D],
+//        ln2_w [D], fc1_w [M, D], fc2_w [D, M]
+//   4. lnf_w [D]
+//   5. lm_head_w [V, D]  (omitted when tie_weights == true)
+
+@derive(Copy)
+pub struct GptConfig {
+    pub vocab_size: u32
+    pub max_seq_len: u32
+    pub d_model: u32
+    pub n_heads: u32
+    pub n_layers: u32
+    pub mlp_hidden: u32
+    pub eps: f32
+    pub tie_weights: bool
+    pub precision: bloodspark_cuda.cublas.GemmPrecision
+}
+
+pub struct GptLayerBufs {
+    pub ln1_w: bloodspark_cuda.pool.GpuBuf
+    pub qkv_w: bloodspark_cuda.pool.GpuBuf
+    pub proj_w: bloodspark_cuda.pool.GpuBuf
+    pub ln2_w: bloodspark_cuda.pool.GpuBuf
+    pub fc1_w: bloodspark_cuda.pool.GpuBuf
+    pub fc2_w: bloodspark_cuda.pool.GpuBuf
+
+    pub ln1_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub qkv_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub proj_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub ln2_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub fc1_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub fc2_w_bf16: bloodspark_cuda.pool.GpuBuf
+
+    pub ln1_g: bloodspark_cuda.pool.GpuBuf
+    pub qkv_g: bloodspark_cuda.pool.GpuBuf
+    pub proj_g: bloodspark_cuda.pool.GpuBuf
+    pub ln2_g: bloodspark_cuda.pool.GpuBuf
+    pub fc1_g: bloodspark_cuda.pool.GpuBuf
+    pub fc2_g: bloodspark_cuda.pool.GpuBuf
+
+    pub ln1_m: bloodspark_cuda.pool.GpuBuf
+    pub qkv_m: bloodspark_cuda.pool.GpuBuf
+    pub proj_m: bloodspark_cuda.pool.GpuBuf
+    pub ln2_m: bloodspark_cuda.pool.GpuBuf
+    pub fc1_m: bloodspark_cuda.pool.GpuBuf
+    pub fc2_m: bloodspark_cuda.pool.GpuBuf
+
+    pub ln1_v: bloodspark_cuda.pool.GpuBuf
+    pub qkv_v: bloodspark_cuda.pool.GpuBuf
+    pub proj_v: bloodspark_cuda.pool.GpuBuf
+    pub ln2_v: bloodspark_cuda.pool.GpuBuf
+    pub fc1_v: bloodspark_cuda.pool.GpuBuf
+    pub fc2_v: bloodspark_cuda.pool.GpuBuf
+}
+
+priv struct GptLayerActs {
+    pub res_in: bloodspark_cuda.pool.GpuBuf
+    pub x1: bloodspark_cuda.pool.GpuBuf
+    pub inv1: bloodspark_cuda.pool.GpuBuf
+    pub qkv: bloodspark_cuda.pool.GpuBuf
+    pub q: bloodspark_cuda.pool.GpuBuf
+    pub k: bloodspark_cuda.pool.GpuBuf
+    pub v: bloodspark_cuda.pool.GpuBuf
+    pub attn_out: bloodspark_cuda.pool.GpuBuf
+    pub lse: bloodspark_cuda.pool.GpuBuf
+    pub attn_pack: bloodspark_cuda.pool.GpuBuf
+    pub res_mid: bloodspark_cuda.pool.GpuBuf
+    pub x2: bloodspark_cuda.pool.GpuBuf
+    pub inv2: bloodspark_cuda.pool.GpuBuf
+    pub fc1_out: bloodspark_cuda.pool.GpuBuf
+    pub gelu_out: bloodspark_cuda.pool.GpuBuf
+}
+
+pub struct GptModel {
+    pub cfg: GptConfig
+    pub is_bf16: bool
+
+    pub wte: bloodspark_cuda.pool.GpuBuf
+    pub wpe: bloodspark_cuda.pool.GpuBuf
+    pub lnf_w: bloodspark_cuda.pool.GpuBuf
+    pub lm_head_w: bloodspark_cuda.pool.GpuBuf
+
+    pub wte_bf16: bloodspark_cuda.pool.GpuBuf
+    pub wpe_bf16: bloodspark_cuda.pool.GpuBuf
+    pub lnf_w_bf16: bloodspark_cuda.pool.GpuBuf
+    pub lm_head_w_bf16: bloodspark_cuda.pool.GpuBuf
+
+    pub wte_g: bloodspark_cuda.pool.GpuBuf
+    pub wpe_g: bloodspark_cuda.pool.GpuBuf
+    pub lnf_g: bloodspark_cuda.pool.GpuBuf
+    pub lm_head_g: bloodspark_cuda.pool.GpuBuf
+
+    pub wte_m: bloodspark_cuda.pool.GpuBuf
+    pub wpe_m: bloodspark_cuda.pool.GpuBuf
+    pub lnf_m: bloodspark_cuda.pool.GpuBuf
+    pub lm_head_m: bloodspark_cuda.pool.GpuBuf
+
+    pub wte_v: bloodspark_cuda.pool.GpuBuf
+    pub wpe_v: bloodspark_cuda.pool.GpuBuf
+    pub lnf_v: bloodspark_cuda.pool.GpuBuf
+    pub lm_head_v: bloodspark_cuda.pool.GpuBuf
+
+    pub layers: Vec<GptLayerBufs>
+    pub norm_sq: bloodspark_cuda.pool.GpuBuf
+    pub step_count: u64
+}
+
+priv fn empty_bf16_buf() -> bloodspark_cuda.pool.GpuBuf {
+    bloodspark_cuda.pool.GpuBuf {
+        ptr: 0
+        numel: 0
+        bytes: 0
+        dtype: bloodspark_cuda.pool.GpuDtype.Bf16
+        gen: 0
+        pool_id: 0
+    }
+}
+
+priv fn precision_is_bf16(precision: bloodspark_cuda.cublas.GemmPrecision) -> bool {
+    match precision {
+        bloodspark_cuda.cublas.GemmPrecision.Fp32Strict => false,
+        bloodspark_cuda.cublas.GemmPrecision.Tf32 => false,
+        bloodspark_cuda.cublas.GemmPrecision.Bf16 => true,
+    }
+}
+
+priv fn pow_f64_u64(base: f64, exp: u64) -> f64 {
+    let acc: f64 = 1.0
+    for _ in 0..exp {
+        acc = acc * base
+    }
+    acc
+}
+
+pub fn gpt_param_count(cfg: GptConfig) -> u64 {
+    let v = cfg.vocab_size.to_u64()
+    let tmax = cfg.max_seq_len.to_u64()
+    let d = cfg.d_model.to_u64()
+    let m = cfg.mlp_hidden.to_u64()
+    let per_layer: u64 = d + (3 * d * d) + (d * d) + d + (m * d) + (d * m)
+    let total: u64 = (v * d) + (tmax * d) + (cfg.n_layers.to_u64() * per_layer) + d
+    if (cfg.tie_weights) {
+        total
+    } else {
+        total + (v * d)
+    }
+}
+
+priv fn alloc_shadow(
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    is_bf16: bool,
+    numel: u64
+) -> bloodspark_cuda.pool.GpuBuf
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.GpuOutOfMemory, bloodspark_cuda.error.CudaError }
+{
+    if (is_bf16) {
+        bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, numel, bloodspark_cuda.pool.GpuDtype.Bf16)?
+    } else {
+        empty_bf16_buf()
+    }
+}
+
+pub fn gpt_alloc(
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cfg: GptConfig
+) -> GptModel
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    if (cfg.vocab_size == 0 || cfg.max_seq_len == 0 || cfg.d_model == 0 || cfg.n_heads == 0 || cfg.n_layers == 0 || cfg.mlp_hidden == 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "GptConfig dimensions must be > 0" }
+    }
+    if ((cfg.d_model % cfg.n_heads) != 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "GptConfig d_model must be divisible by n_heads" }
+    }
+    let dh: u32 = cfg.d_model / cfg.n_heads
+    let is_bf16 = precision_is_bf16(cfg.precision)
+    if (is_bf16 && (dh < 16 || dh > 128 || (dh % 16) != 0)) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "BF16 FlashAttention requires 16 <= head_dim <= 128 and head_dim % 16 == 0" }
+    }
+    if (!is_bf16 && dh > 128) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "F32 FlashAttention requires head_dim <= 128" }
+    }
+
+    let v = cfg.vocab_size.to_u64()
+    let tmax = cfg.max_seq_len.to_u64()
+    let d = cfg.d_model.to_u64()
+    let m = cfg.mlp_hidden.to_u64()
+    let vd = v * d
+    let td = tmax * d
+    let qkv_n = 3 * d * d
+    let dd = d * d
+    let md = m * d
+
+    let wte = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    let wpe = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, td, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lnf_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lm_head_w = if (cfg.tie_weights) {
+        wte
+    } else {
+        bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    }
+
+    let wte_bf16 = alloc_shadow(mut pool, is_bf16, vd)?
+    let wpe_bf16 = alloc_shadow(mut pool, is_bf16, td)?
+    let lnf_w_bf16 = alloc_shadow(mut pool, is_bf16, d)?
+    let lm_head_w_bf16 = if (cfg.tie_weights) {
+        wte_bf16
+    } else {
+        alloc_shadow(mut pool, is_bf16, vd)?
+    }
+
+    let wte_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    let wpe_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, td, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lnf_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lm_head_g = if (cfg.tie_weights) {
+        wte_g
+    } else {
+        bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    }
+
+    let wte_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    let wpe_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, td, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lnf_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lm_head_m = if (cfg.tie_weights) {
+        wte_m
+    } else {
+        bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    }
+
+    let wte_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    let wpe_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, td, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lnf_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+    let lm_head_v = if (cfg.tie_weights) {
+        wte_v
+    } else {
+        bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, vd, bloodspark_cuda.pool.GpuDtype.F32)?
+    }
+
+    let layers: Vec<GptLayerBufs> = Vec.with_capacity(cfg.n_layers.to_u64())
+    for _ in 0..cfg.n_layers.to_u64() {
+        let ln1_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let qkv_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, qkv_n, bloodspark_cuda.pool.GpuDtype.F32)?
+        let proj_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, dd, bloodspark_cuda.pool.GpuDtype.F32)?
+        let ln2_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc1_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc2_w = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+
+        let ln1_w_bf16 = alloc_shadow(mut pool, is_bf16, d)?
+        let qkv_w_bf16 = alloc_shadow(mut pool, is_bf16, qkv_n)?
+        let proj_w_bf16 = alloc_shadow(mut pool, is_bf16, dd)?
+        let ln2_w_bf16 = alloc_shadow(mut pool, is_bf16, d)?
+        let fc1_w_bf16 = alloc_shadow(mut pool, is_bf16, md)?
+        let fc2_w_bf16 = alloc_shadow(mut pool, is_bf16, md)?
+
+        let ln1_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let qkv_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, qkv_n, bloodspark_cuda.pool.GpuDtype.F32)?
+        let proj_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, dd, bloodspark_cuda.pool.GpuDtype.F32)?
+        let ln2_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc1_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc2_g = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+
+        let ln1_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let qkv_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, qkv_n, bloodspark_cuda.pool.GpuDtype.F32)?
+        let proj_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, dd, bloodspark_cuda.pool.GpuDtype.F32)?
+        let ln2_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc1_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc2_m = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+
+        let ln1_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let qkv_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, qkv_n, bloodspark_cuda.pool.GpuDtype.F32)?
+        let proj_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, dd, bloodspark_cuda.pool.GpuDtype.F32)?
+        let ln2_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, d, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc1_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc2_v = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, md, bloodspark_cuda.pool.GpuDtype.F32)?
+
+        layers.push(GptLayerBufs {
+            ln1_w: ln1_w, qkv_w: qkv_w, proj_w: proj_w, ln2_w: ln2_w, fc1_w: fc1_w, fc2_w: fc2_w,
+            ln1_w_bf16: ln1_w_bf16, qkv_w_bf16: qkv_w_bf16, proj_w_bf16: proj_w_bf16,
+            ln2_w_bf16: ln2_w_bf16, fc1_w_bf16: fc1_w_bf16, fc2_w_bf16: fc2_w_bf16,
+            ln1_g: ln1_g, qkv_g: qkv_g, proj_g: proj_g, ln2_g: ln2_g, fc1_g: fc1_g, fc2_g: fc2_g,
+            ln1_m: ln1_m, qkv_m: qkv_m, proj_m: proj_m, ln2_m: ln2_m, fc1_m: fc1_m, fc2_m: fc2_m,
+            ln1_v: ln1_v, qkv_v: qkv_v, proj_v: proj_v, ln2_v: ln2_v, fc1_v: fc1_v, fc2_v: fc2_v,
+        })
+    }
+
+    let norm_sq = bloodspark_cuda.pool.gpu_pool_alloc_zeroed(mut pool, 1, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    GptModel {
+        cfg: cfg, is_bf16: is_bf16,
+        wte: wte, wpe: wpe, lnf_w: lnf_w, lm_head_w: lm_head_w,
+        wte_bf16: wte_bf16, wpe_bf16: wpe_bf16, lnf_w_bf16: lnf_w_bf16, lm_head_w_bf16: lm_head_w_bf16,
+        wte_g: wte_g, wpe_g: wpe_g, lnf_g: lnf_g, lm_head_g: lm_head_g,
+        wte_m: wte_m, wpe_m: wpe_m, lnf_m: lnf_m, lm_head_m: lm_head_m,
+        wte_v: wte_v, wpe_v: wpe_v, lnf_v: lnf_v, lm_head_v: lm_head_v,
+        layers: layers, norm_sq: norm_sq, step_count: 0,
+    }
+}
+
+pub fn gpt_sync_bf16_weights(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    if (!model.is_bf16) {
+        return
+    }
+    bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, model.wte, model.wte_bf16)?
+    bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, model.wpe, model.wpe_bf16)?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.ln1_w, ly.ln1_w_bf16)?
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.qkv_w, ly.qkv_w_bf16)?
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.proj_w, ly.proj_w_bf16)?
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.ln2_w, ly.ln2_w_bf16)?
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.fc1_w, ly.fc1_w_bf16)?
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, ly.fc2_w, ly.fc2_w_bf16)?
+    }
+    bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, model.lnf_w, model.lnf_w_bf16)?
+    if (!model.cfg.tie_weights) {
+        bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ou, pool, mut args, model.lm_head_w, model.lm_head_w_bf16)?
+    }
+}
+
+priv fn slice_copy_h2d_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    dst: bloodspark_cuda.pool.GpuBuf,
+    flat: [f32],
+    offset: u64
+) -> u64
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = dst.numel
+    if (offset + n > flat.len()) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_init_weights_from_host slice too short" }
+    }
+    let tmp: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        tmp.push(flat[offset + i])
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, dst, tmp)?
+    offset + n
+}
+
+priv fn slice_copy_d2h_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    src: bloodspark_cuda.pool.GpuBuf,
+    mut out: Vec<f32>
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = src.numel
+    let tmp: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        tmp.push(0.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut tmp, src)?
+    for i in 0..n {
+        out.push(tmp[i])
+    }
+}
+
+pub fn gpt_init_weights_from_host(
+    mut model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    weights: [f32]
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let expected = gpt_param_count(model.cfg)
+    if (weights.len() != expected) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_init_weights_from_host weight count mismatch" }
+    }
+    let off: u64 = 0
+    off = slice_copy_h2d_f32(pool, model.wte, weights, off)?
+    off = slice_copy_h2d_f32(pool, model.wpe, weights, off)?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        off = slice_copy_h2d_f32(pool, ly.ln1_w, weights, off)?
+        off = slice_copy_h2d_f32(pool, ly.qkv_w, weights, off)?
+        off = slice_copy_h2d_f32(pool, ly.proj_w, weights, off)?
+        off = slice_copy_h2d_f32(pool, ly.ln2_w, weights, off)?
+        off = slice_copy_h2d_f32(pool, ly.fc1_w, weights, off)?
+        off = slice_copy_h2d_f32(pool, ly.fc2_w, weights, off)?
+    }
+    off = slice_copy_h2d_f32(pool, model.lnf_w, weights, off)?
+    if (!model.cfg.tie_weights) {
+        off = slice_copy_h2d_f32(pool, model.lm_head_w, weights, off)?
+    }
+    model.step_count = 0
+    gpt_sync_bf16_weights(model, pool, ou, mut args)?
+}
+
+pub fn gpt_dump_weights_to_host(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+) -> Vec<f32>
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let out: Vec<f32> = Vec.with_capacity(gpt_param_count(model.cfg))
+    slice_copy_d2h_f32(pool, model.wte, mut out)?
+    slice_copy_d2h_f32(pool, model.wpe, mut out)?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        slice_copy_d2h_f32(pool, ly.ln1_w, mut out)?
+        slice_copy_d2h_f32(pool, ly.qkv_w, mut out)?
+        slice_copy_d2h_f32(pool, ly.proj_w, mut out)?
+        slice_copy_d2h_f32(pool, ly.ln2_w, mut out)?
+        slice_copy_d2h_f32(pool, ly.fc1_w, mut out)?
+        slice_copy_d2h_f32(pool, ly.fc2_w, mut out)?
+    }
+    slice_copy_d2h_f32(pool, model.lnf_w, mut out)?
+    if (!model.cfg.tie_weights) {
+        slice_copy_d2h_f32(pool, model.lm_head_w, mut out)?
+    }
+    out
+}
+
+priv fn step_adamw(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    param: bloodspark_cuda.pool.GpuBuf,
+    param_bf16: bloodspark_cuda.pool.GpuBuf,
+    grad: bloodspark_cuda.pool.GpuBuf,
+    m: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    wd: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    if (model.is_bf16) {
+        bloodspark_cuda.optim_util.gpu_adamw_step_f32_shadow(
+            ou, pool, mut args, param, param_bf16, grad, m, v, model.norm_sq,
+            lr, beta1, beta2, eps_opt, wd, inv_bc1, inv_bc2, max_norm,
+        )?
+    } else {
+        bloodspark_cuda.optim_util.gpu_adamw_step_f32(
+            ou, pool, mut args, param, 0, grad, m, v, model.norm_sq.ptr,
+            lr, beta1, beta2, eps_opt, wd, inv_bc1, inv_bc2, max_norm,
+        )?
+    }
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    if (x == 0) {
+        x = 0x9E3779B97F4A7C15
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn rng_uniform_m1_p1(mut state: u64) -> f64 {
+    let r = xorshift64(mut state) >> 11
+    let u = r.to_f64() * (1.0 / 9007199254740992.0)
+    u * 2.0 - 1.0
+}
+
+priv fn upload_normal_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    dst: bloodspark_cuda.pool.GpuBuf,
+    std_dev: f64,
+    mut rng_state: u64
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = dst.numel
+    let buf: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while (i < n) {
+        let u = rng_uniform_m1_p1(mut rng_state)
+        let v = rng_uniform_m1_p1(mut rng_state)
+        let s = u * u + v * v
+        while (s <= 0.0 || s >= 1.0) {
+            u = rng_uniform_m1_p1(mut rng_state)
+            v = rng_uniform_m1_p1(mut rng_state)
+            s = u * u + v * v
+        }
+        let mul = std.f64.sqrt(-2.0 * std.f64.ln(s) / s) * std_dev
+        buf.push((u * mul).to_f32())
+        i = i + 1
+        if (i < n) {
+            buf.push((v * mul).to_f32())
+            i = i + 1
+        }
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, dst, buf)?
+}
+
+priv fn upload_ones_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    dst: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = dst.numel
+    let buf: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        buf.push(1.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, dst, buf)?
+}
+
+pub fn gpt_init_gpt2_random(
+    mut model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    seed: u64
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let rng: u64 = if (seed == 0) { 0x9E3779B97F4A7C15 } else { seed }
+    let base_std: f64 = 0.02
+    let resid_std: f64 = base_std / std.f64.sqrt(2.0 * model.cfg.n_layers.to_f64())
+
+    upload_normal_f32(pool, model.wte, base_std, mut rng)?
+    upload_normal_f32(pool, model.wpe, base_std, mut rng)?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        upload_ones_f32(pool, ly.ln1_w)?
+        upload_normal_f32(pool, ly.qkv_w, base_std, mut rng)?
+        upload_normal_f32(pool, ly.proj_w, resid_std, mut rng)?
+        upload_ones_f32(pool, ly.ln2_w)?
+        upload_normal_f32(pool, ly.fc1_w, base_std, mut rng)?
+        upload_normal_f32(pool, ly.fc2_w, resid_std, mut rng)?
+    }
+    upload_ones_f32(pool, model.lnf_w)?
+    if (!model.cfg.tie_weights) {
+        upload_normal_f32(pool, model.lm_head_w, base_std, mut rng)?
+    }
+    model.step_count = 0
+    gpt_sync_bf16_weights(model, pool, ou, mut args)?
+}
+
+pub fn gpt_zero_grads(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.StaleGpuTensor, bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.wte_g)?
+    bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.wpe_g)?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.ln1_g)?
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.qkv_g)?
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.proj_g)?
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.ln2_g)?
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.fc1_g)?
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, ly.fc2_g)?
+    }
+    bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.lnf_g)?
+    if (!model.cfg.tie_weights) {
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.lm_head_g)?
+    }
+}
+
+pub fn gpt_eval_loss(
+    model: GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let cfg = model.cfg
+    if (b == 0 || t == 0 || t > cfg.max_seq_len) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_eval_loss invalid batch or seq_len" }
+    }
+    let bt_u32: u32 = b * t
+    let bt: u64 = bt_u32.to_u64()
+    let d: u32 = cfg.d_model
+    let d_u64: u64 = d.to_u64()
+    let h: u32 = cfg.n_heads
+    let dh: u32 = d / h
+    let bh: u32 = b * h
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+    let v: u32 = cfg.vocab_size
+    let v_u64: u64 = v.to_u64()
+    let n_layers: u64 = model.layers.len()
+
+    let btd: u64 = bt * d_u64
+    let bt3d: u64 = bt * (3 * d_u64)
+    let btm: u64 = bt * m_u64
+    let btv: u64 = bt * v_u64
+    let bht: u64 = bh.to_u64() * t.to_u64()
+    let scale: f32 = (1.0 / std.f64.sqrt(dh.to_f64())).to_f32()
+    let act_dt = if (model.is_bf16) {
+        bloodspark_cuda.pool.GpuDtype.Bf16
+    } else {
+        bloodspark_cuda.pool.GpuDtype.F32
+    }
+
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+
+    // Ping-pong activation buffers for zero-overhead forward-only eval.
+    let res_a = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let res_b = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let norm_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let qkv_scratch = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt3d, act_dt)?
+    let q = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let k = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let v_buf = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let attn_out = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let lse = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bht, bloodspark_cuda.pool.GpuDtype.F32)?
+    let attn_pack = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let tmp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let fc1_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let gelu_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let logits = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btv, act_dt)?
+    let losses = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_bf16(
+            tf, pool, mut args, tokens_gpu, model.wte_bf16, model.wpe_bf16.ptr, res_a, b, t, d, v,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_f32(
+            tf, pool, mut args, tokens_gpu, model.wte, model.wpe.ptr, res_a, b, t, d, v,
+        )?
+    }
+
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        let w_ln1 = if (model.is_bf16) { ly.ln1_w_bf16 } else { ly.ln1_w }
+        let w_qkv = if (model.is_bf16) { ly.qkv_w_bf16 } else { ly.qkv_w }
+        let w_proj = if (model.is_bf16) { ly.proj_w_bf16 } else { ly.proj_w }
+        let w_ln2 = if (model.is_bf16) { ly.ln2_w_bf16 } else { ly.ln2_w }
+        let w_fc1 = if (model.is_bf16) { ly.fc1_w_bf16 } else { ly.fc1_w }
+        let w_fc2 = if (model.is_bf16) { ly.fc2_w_bf16 } else { ly.fc2_w }
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_a, w_ln1, norm_buf, 0, bt_u32, d, cfg.eps)?
+        } else {
+            bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_a, w_ln1, norm_buf, 0, bt_u32, d, cfg.eps)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, norm_buf, w_qkv, qkv_scratch, bt, 3 * d_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_bf16_wmma_qkv(fa, pool, mut args, qkv_scratch, attn_pack, lse, b, h, t, dh, scale)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_qkv_unpack_f32(ou, pool, mut args, qkv_scratch, q, k, v_buf, b, t, h, dh)?
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_f32(fa, pool, mut args, q, k, v_buf, attn_out, lse, bh, t, dh, scale)?
+            bloodspark_cuda.optim_util.gpu_attn_pack_f32(ou, pool, mut args, attn_out, attn_pack, b, t, h, dh)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, attn_pack, w_proj, tmp, bt, d_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, res_a, tmp, res_b)?
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_b, w_ln2, norm_buf, 0, bt_u32, d, cfg.eps)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, res_a, tmp, res_b)?
+            bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_b, w_ln2, norm_buf, 0, bt_u32, d, cfg.eps)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, norm_buf, w_fc1, fc1_out, bt, m_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_gelu_fwd_bf16(tf, pool, mut args, fc1_out, gelu_out)?
+        } else {
+            bloodspark_cuda.ops.gpu_gelu_f32(ops, pool, mut args, fc1_out, gelu_out)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, gelu_out, w_fc2, tmp, bt, d_u64, m_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, res_b, tmp, res_a)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, res_b, tmp, res_a)?
+        }
+    }
+
+    let w_lnf = if (model.is_bf16) { model.lnf_w_bf16 } else { model.lnf_w }
+    let w_head = if (model.is_bf16) { model.lm_head_w_bf16 } else { model.lm_head_w }
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_a, w_lnf, norm_buf, 0, bt_u32, d, cfg.eps)?
+    } else {
+        bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_a, w_lnf, norm_buf, 0, bt_u32, d, cfg.eps)?
+    }
+
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, norm_buf, w_head, logits, bt, v_u64, d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+    )?
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_bf16(
+            tf, pool, mut args, logits, targets_gpu, losses, logits, bt_u32, v, 0.0,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_f32(
+            tf, pool, mut args, logits, targets_gpu, losses, logits, bt_u32, v, 0.0,
+        )?
+    }
+
+    let host_losses: Vec<f32> = Vec.with_capacity(bt)
+    for _ in 0..bt {
+        host_losses.push(0.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut host_losses, losses)?
+    let sum: f64 = 0.0
+    for i in 0..bt {
+        sum = sum + host_losses[i].to_f64()
+    }
+    let mean_loss: f32 = (sum / bt.to_f64()).to_f32()
+
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+    mean_loss
+}
+
+pub fn gpt_forward_last_logits(
+    model: GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    seq_len: u32,
+    mut logits_out: [f32]
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let cfg = model.cfg
+    if (seq_len == 0 || seq_len > cfg.max_seq_len) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_forward_last_logits invalid seq_len" }
+    }
+    let b: u32 = 1
+    let t: u32 = seq_len
+    let bt_u32: u32 = t
+    let bt: u64 = t.to_u64()
+    let d: u32 = cfg.d_model
+    let d_u64: u64 = d.to_u64()
+    let h: u32 = cfg.n_heads
+    let dh: u32 = d / h
+    let bh: u32 = h
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+    let v: u32 = cfg.vocab_size
+    let v_u64: u64 = v.to_u64()
+    let n_layers: u64 = model.layers.len()
+
+    if (logits_out.len() != v_u64) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_forward_last_logits logits_out length must equal vocab_size" }
+    }
+
+    let btd: u64 = bt * d_u64
+    let bt3d: u64 = bt * (3 * d_u64)
+    let btm: u64 = bt * m_u64
+    let bht: u64 = bh.to_u64() * bt
+    let scale: f32 = (1.0 / std.f64.sqrt(dh.to_f64())).to_f32()
+    let act_dt = if (model.is_bf16) {
+        bloodspark_cuda.pool.GpuDtype.Bf16
+    } else {
+        bloodspark_cuda.pool.GpuDtype.F32
+    }
+    let elem_bytes: u64 = bloodspark_cuda.pool.dtype_bytes(act_dt)
+
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+
+    let res_a = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let res_b = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let norm_buf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let qkv_scratch = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt3d, act_dt)?
+    let q = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let k = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let v_buf = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let attn_out = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let lse = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bht, bloodspark_cuda.pool.GpuDtype.F32)?
+    let attn_pack = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let tmp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let fc1_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let gelu_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let last_logits = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, v_u64, act_dt)?
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_bf16(
+            tf, pool, mut args, tokens_gpu, model.wte_bf16, model.wpe_bf16.ptr, res_a, b, t, d, v,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_f32(
+            tf, pool, mut args, tokens_gpu, model.wte, model.wpe.ptr, res_a, b, t, d, v,
+        )?
+    }
+
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        let w_ln1 = if (model.is_bf16) { ly.ln1_w_bf16 } else { ly.ln1_w }
+        let w_qkv = if (model.is_bf16) { ly.qkv_w_bf16 } else { ly.qkv_w }
+        let w_proj = if (model.is_bf16) { ly.proj_w_bf16 } else { ly.proj_w }
+        let w_ln2 = if (model.is_bf16) { ly.ln2_w_bf16 } else { ly.ln2_w }
+        let w_fc1 = if (model.is_bf16) { ly.fc1_w_bf16 } else { ly.fc1_w }
+        let w_fc2 = if (model.is_bf16) { ly.fc2_w_bf16 } else { ly.fc2_w }
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_a, w_ln1, norm_buf, 0, bt_u32, d, cfg.eps)?
+        } else {
+            bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_a, w_ln1, norm_buf, 0, bt_u32, d, cfg.eps)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, norm_buf, w_qkv, qkv_scratch, bt, 3 * d_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_bf16_wmma_qkv(fa, pool, mut args, qkv_scratch, attn_pack, lse, b, h, t, dh, scale)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_qkv_unpack_f32(ou, pool, mut args, qkv_scratch, q, k, v_buf, b, t, h, dh)?
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_f32(fa, pool, mut args, q, k, v_buf, attn_out, lse, bh, t, dh, scale)?
+            bloodspark_cuda.optim_util.gpu_attn_pack_f32(ou, pool, mut args, attn_out, attn_pack, b, t, h, dh)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, attn_pack, w_proj, tmp, bt, d_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, res_a, tmp, res_b)?
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_b, w_ln2, norm_buf, 0, bt_u32, d, cfg.eps)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, res_a, tmp, res_b)?
+            bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_b, w_ln2, norm_buf, 0, bt_u32, d, cfg.eps)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, norm_buf, w_fc1, fc1_out, bt, m_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_gelu_fwd_bf16(tf, pool, mut args, fc1_out, gelu_out)?
+        } else {
+            bloodspark_cuda.ops.gpu_gelu_f32(ops, pool, mut args, fc1_out, gelu_out)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, gelu_out, w_fc2, tmp, bt, d_u64, m_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, res_b, tmp, res_a)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, res_b, tmp, res_a)?
+        }
+    }
+
+    let w_lnf = if (model.is_bf16) { model.lnf_w_bf16 } else { model.lnf_w }
+    let w_head = if (model.is_bf16) { model.lm_head_w_bf16 } else { model.lm_head_w }
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, res_a, w_lnf, norm_buf, 0, bt_u32, d, cfg.eps)?
+    } else {
+        bloodspark_cuda.ops.gpu_rmsnorm_f32(ops, pool, mut args, res_a, w_lnf, norm_buf, 0, bt_u32, d, cfg.eps)?
+    }
+
+    let last_norm = bloodspark_cuda.pool.GpuBuf {
+        ptr: norm_buf.ptr + (bt - 1) * d_u64 * elem_bytes
+        numel: d_u64
+        bytes: d_u64 * elem_bytes
+        dtype: act_dt
+        gen: norm_buf.gen
+        pool_id: norm_buf.pool_id
+    }
+
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, last_norm, w_head, last_logits, 1, v_u64, d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+    )?
+
+    if (model.is_bf16) {
+        let host_bf16: Vec<u16> = Vec.with_capacity(v_u64)
+        for _ in 0..v_u64 {
+            host_bf16.push(0)
+        }
+        bloodspark_cuda.pool.gpu_pool_copy_d2h_bf16(pool, mut host_bf16, last_logits)?
+        for i in 0..v_u64 {
+            logits_out[i] = bloodspark_cuda.pool.bf16_to_f32(host_bf16[i])
+        }
+    } else {
+        bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut logits_out, last_logits)?
+    }
+
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+}
+
+priv fn gpt_alloc_layer_acts(
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    n_layers: u64,
+    is_bf16: bool,
+    btd: u64,
+    bt3d: u64,
+    btm: u64,
+    bt: u64,
+    bht: u64,
+    act_dt: bloodspark_cuda.pool.GpuDtype
+) -> Vec<GptLayerActs>
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.GpuOutOfMemory, bloodspark_cuda.error.CudaError }
+{
+    let acts: Vec<GptLayerActs> = Vec.with_capacity(n_layers)
+    for _ in 0..n_layers {
+        let res_in = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+        let x1 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+        let inv1 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+        let qkv = if (is_bf16) {
+            bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt3d, act_dt)?
+        } else {
+            empty_bf16_buf()
+        }
+        let q = if (is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+        let k = if (is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+        let v_buf = if (is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+        let attn_out = if (is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+        let lse = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bht, bloodspark_cuda.pool.GpuDtype.F32)?
+        let attn_pack = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+        let res_mid = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+        let x2 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+        let inv2 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+        let fc1_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+        let gelu_out = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+        acts.push(GptLayerActs {
+            res_in: res_in, x1: x1, inv1: inv1, qkv: qkv,
+            q: q, k: k, v: v_buf, attn_out: attn_out, lse: lse, attn_pack: attn_pack,
+            res_mid: res_mid, x2: x2, inv2: inv2, fc1_out: fc1_out, gelu_out: gelu_out,
+        })
+    }
+    acts
+}
+
+priv fn gpt_forward_and_head_bwd(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    acts: [GptLayerActs],
+    x_final_in: bloodspark_cuda.pool.GpuBuf,
+    xf: bloodspark_cuda.pool.GpuBuf,
+    invf: bloodspark_cuda.pool.GpuBuf,
+    logits: bloodspark_cuda.pool.GpuBuf,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    qkv_scratch: bloodspark_cuda.pool.GpuBuf,
+    d_res: bloodspark_cuda.pool.GpuBuf,
+    d_tmp: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    inv_n: f32,
+    beta_dw: f32,
+    acc_ln: bool,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let cfg = model.cfg
+    let bt_u32: u32 = b * t
+    let bt: u64 = bt_u32.to_u64()
+    let d: u32 = cfg.d_model
+    let d_u64: u64 = d.to_u64()
+    let h: u32 = cfg.n_heads
+    let dh: u32 = d / h
+    let bh: u32 = b * h
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+    let v: u32 = cfg.vocab_size
+    let v_u64: u64 = v.to_u64()
+    let n_layers: u64 = model.layers.len()
+
+    // --- Forward ---
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_bf16(
+            tf, pool, mut args, tokens_gpu, model.wte_bf16, model.wpe_bf16.ptr, acts[0].res_in, b, t, d, v,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_embedding_fwd_f32(
+            tf, pool, mut args, tokens_gpu, model.wte, model.wpe.ptr, acts[0].res_in, b, t, d, v,
+        )?
+    }
+
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        let ac = acts[l]
+        let res_out = if (l + 1 < n_layers) { acts[l + 1].res_in } else { x_final_in }
+
+        let w_ln1 = if (model.is_bf16) { ly.ln1_w_bf16 } else { ly.ln1_w }
+        let w_qkv = if (model.is_bf16) { ly.qkv_w_bf16 } else { ly.qkv_w }
+        let w_proj = if (model.is_bf16) { ly.proj_w_bf16 } else { ly.proj_w }
+        let w_ln2 = if (model.is_bf16) { ly.ln2_w_bf16 } else { ly.ln2_w }
+        let w_fc1 = if (model.is_bf16) { ly.fc1_w_bf16 } else { ly.fc1_w }
+        let w_fc2 = if (model.is_bf16) { ly.fc2_w_bf16 } else { ly.fc2_w }
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, ac.res_in, w_ln1, ac.x1, ac.inv1.ptr, bt_u32, d, cfg.eps)?
+            bloodspark_cuda.cublas.gemm_row_major_ex(
+                cublas, pool, ac.x1, w_qkv, ac.qkv, bt, 3 * d_u64, d_u64,
+                bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+            )?
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_bf16_wmma_qkv(fa, pool, mut args, ac.qkv, ac.attn_pack, ac.lse, b, h, t, dh, scale)?
+        } else {
+            bloodspark_cuda.ops.gpu_rmsnorm_f32_save_inv(ops, pool, mut args, ac.res_in, w_ln1, ac.x1, ac.inv1, bt_u32, d, cfg.eps)?
+            bloodspark_cuda.cublas.gemm_row_major_ex(
+                cublas, pool, ac.x1, w_qkv, qkv_scratch, bt, 3 * d_u64, d_u64,
+                bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+            )?
+            bloodspark_cuda.optim_util.gpu_qkv_unpack_f32(ou, pool, mut args, qkv_scratch, ac.q, ac.k, ac.v, b, t, h, dh)?
+            bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_f32(fa, pool, mut args, ac.q, ac.k, ac.v, ac.attn_out, ac.lse, bh, t, dh, scale)?
+            bloodspark_cuda.optim_util.gpu_attn_pack_f32(ou, pool, mut args, ac.attn_out, ac.attn_pack, b, t, h, dh)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, ac.attn_pack, w_proj, d_tmp, bt, d_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, ac.res_in, d_tmp, ac.res_mid)?
+            bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, ac.res_mid, w_ln2, ac.x2, ac.inv2.ptr, bt_u32, d, cfg.eps)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, ac.res_in, d_tmp, ac.res_mid)?
+            bloodspark_cuda.ops.gpu_rmsnorm_f32_save_inv(ops, pool, mut args, ac.res_mid, w_ln2, ac.x2, ac.inv2, bt_u32, d, cfg.eps)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, ac.x2, w_fc1, ac.fc1_out, bt, m_u64, d_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.transformer.gpu_gelu_fwd_bf16(tf, pool, mut args, ac.fc1_out, ac.gelu_out)?
+        } else {
+            bloodspark_cuda.ops.gpu_gelu_f32(ops, pool, mut args, ac.fc1_out, ac.gelu_out)?
+        }
+
+        bloodspark_cuda.cublas.gemm_row_major_ex(
+            cublas, pool, ac.gelu_out, w_fc2, d_tmp, bt, d_u64, m_u64,
+            bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+        )?
+
+        if (model.is_bf16) {
+            bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, ac.res_mid, d_tmp, res_out)?
+        } else {
+            bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, ac.res_mid, d_tmp, res_out)?
+        }
+    }
+
+    let w_lnf = if (model.is_bf16) { model.lnf_w_bf16 } else { model.lnf_w }
+    let w_head = if (model.is_bf16) { model.lm_head_w_bf16 } else { model.lm_head_w }
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(tf, pool, mut args, x_final_in, w_lnf, xf, invf.ptr, bt_u32, d, cfg.eps)?
+    } else {
+        bloodspark_cuda.ops.gpu_rmsnorm_f32_save_inv(ops, pool, mut args, x_final_in, w_lnf, xf, invf, bt_u32, d, cfg.eps)?
+    }
+
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, xf, w_head, logits, bt, v_u64, d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nt, cfg.precision, 0.0,
+    )?
+
+    // --- Fused In-Place Cross-Entropy Forward + Backward ---
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_bf16(
+            tf, pool, mut args, logits, targets_gpu, losses, logits, bt_u32, v, inv_n,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_f32(
+            tf, pool, mut args, logits, targets_gpu, losses, logits, bt_u32, v, inv_n,
+        )?
+    }
+
+    // --- Head Backward ---
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, logits, w_head, d_tmp, bt, d_u64, v_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nn, cfg.precision, 0.0,
+    )?
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, logits, xf, model.lm_head_g, v_u64, d_u64, bt,
+        bloodspark_cuda.cublas.GemmLayout.Tn, cfg.precision, beta_dw,
+    )?
+
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_bf16(tf, pool, mut args, d_tmp, x_final_in, w_lnf, invf, d_res, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_bf16(tf, pool, mut args, d_tmp, x_final_in, invf, model.lnf_g, bt_u32, d, acc_ln)?
+    } else {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_f32(tf, pool, mut args, d_tmp, x_final_in, w_lnf, invf, d_res, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_f32(tf, pool, mut args, d_tmp, x_final_in, invf, model.lnf_g, bt_u32, d, acc_ln)?
+    }
+}
+
+priv fn gpt_backward_layer(
+    model: GptModel,
+    ly: GptLayerBufs,
+    ac: GptLayerActs,
+    pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv_scratch: bloodspark_cuda.pool.GpuBuf,
+    d_res: bloodspark_cuda.pool.GpuBuf,
+    d_tmp: bloodspark_cuda.pool.GpuBuf,
+    d_norm: bloodspark_cuda.pool.GpuBuf,
+    d_mlp: bloodspark_cuda.pool.GpuBuf,
+    d_fc1: bloodspark_cuda.pool.GpuBuf,
+    d_attn: bloodspark_cuda.pool.GpuBuf,
+    d_lse: bloodspark_cuda.pool.GpuBuf,
+    dq: bloodspark_cuda.pool.GpuBuf,
+    dk: bloodspark_cuda.pool.GpuBuf,
+    dv: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    beta_dw: f32,
+    acc_ln: bool,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let cfg = model.cfg
+    let bt_u32: u32 = b * t
+    let bt: u64 = bt_u32.to_u64()
+    let d: u32 = cfg.d_model
+    let d_u64: u64 = d.to_u64()
+    let h: u32 = cfg.n_heads
+    let dh: u32 = d / h
+    let bh: u32 = b * h
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+
+    let w_ln1 = if (model.is_bf16) { ly.ln1_w_bf16 } else { ly.ln1_w }
+    let w_qkv = if (model.is_bf16) { ly.qkv_w_bf16 } else { ly.qkv_w }
+    let w_proj = if (model.is_bf16) { ly.proj_w_bf16 } else { ly.proj_w }
+    let w_ln2 = if (model.is_bf16) { ly.ln2_w_bf16 } else { ly.ln2_w }
+    let w_fc1 = if (model.is_bf16) { ly.fc1_w_bf16 } else { ly.fc1_w }
+    let w_fc2 = if (model.is_bf16) { ly.fc2_w_bf16 } else { ly.fc2_w }
+
+    // MLP backward
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_res, ac.gelu_out, ly.fc2_g, d_u64, m_u64, bt,
+        bloodspark_cuda.cublas.GemmLayout.Tn, cfg.precision, beta_dw,
+    )?
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_res, w_fc2, d_mlp, bt, m_u64, d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nn, cfg.precision, 0.0,
+    )?
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_gelu_bwd_bf16(tf, pool, mut args, d_mlp, ac.fc1_out, d_fc1)?
+    } else {
+        bloodspark_cuda.transformer.gpu_gelu_bwd_f32(tf, pool, mut args, d_mlp, ac.fc1_out, d_fc1)?
+    }
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_fc1, ac.x2, ly.fc1_g, m_u64, d_u64, bt,
+        bloodspark_cuda.cublas.GemmLayout.Tn, cfg.precision, beta_dw,
+    )?
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_fc1, w_fc1, d_tmp, bt, d_u64, m_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nn, cfg.precision, 0.0,
+    )?
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_bf16(tf, pool, mut args, d_tmp, ac.res_mid, w_ln2, ac.inv2, d_norm, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_bf16(tf, pool, mut args, d_tmp, ac.res_mid, ac.inv2, ly.ln2_g, bt_u32, d, acc_ln)?
+        bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, d_res, d_norm, d_res)?
+    } else {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_f32(tf, pool, mut args, d_tmp, ac.res_mid, w_ln2, ac.inv2, d_norm, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_f32(tf, pool, mut args, d_tmp, ac.res_mid, ac.inv2, ly.ln2_g, bt_u32, d, acc_ln)?
+        bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, d_res, d_norm, d_res)?
+    }
+
+    // Attention backward
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_res, ac.attn_pack, ly.proj_g, d_u64, d_u64, bt,
+        bloodspark_cuda.cublas.GemmLayout.Tn, cfg.precision, beta_dw,
+    )?
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, d_res, w_proj, d_tmp, bt, d_u64, d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nn, cfg.precision, 0.0,
+    )?
+    if (model.is_bf16) {
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_prep_bf16_packed(fa, pool, mut args, ac.attn_pack, d_tmp, d_lse, b, h, t, dh)?
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dkv_bf16_wmma_qkv(fa, pool, mut args, ac.qkv, d_tmp, ac.lse, d_lse, qkv_scratch, b, h, t, dh, scale)?
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dq_bf16_wmma_qkv(fa, pool, mut args, ac.qkv, d_tmp, ac.lse, d_lse, qkv_scratch, b, h, t, dh, scale)?
+    } else {
+        bloodspark_cuda.optim_util.gpu_attn_unpack_f32(ou, pool, mut args, d_tmp, d_attn, b, t, h, dh)?
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_prep_f32(fa, pool, mut args, ac.attn_out, d_attn, d_lse, bh, t, dh)?
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dkv_f32(fa, pool, mut args, ac.q, ac.k, ac.v, d_attn, ac.lse, d_lse, dk, dv, bh, t, dh, scale)?
+        bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dq_f32(fa, pool, mut args, ac.q, ac.k, ac.v, d_attn, ac.lse, d_lse, dq, bh, t, dh, scale)?
+        bloodspark_cuda.optim_util.gpu_qkv_pack_f32(ou, pool, mut args, dq, dk, dv, qkv_scratch, b, t, h, dh)?
+    }
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, qkv_scratch, ac.x1, ly.qkv_g, 3 * d_u64, d_u64, bt,
+        bloodspark_cuda.cublas.GemmLayout.Tn, cfg.precision, beta_dw,
+    )?
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, qkv_scratch, w_qkv, d_tmp, bt, d_u64, 3 * d_u64,
+        bloodspark_cuda.cublas.GemmLayout.Nn, cfg.precision, 0.0,
+    )?
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_bf16(tf, pool, mut args, d_tmp, ac.res_in, w_ln1, ac.inv1, d_norm, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_bf16(tf, pool, mut args, d_tmp, ac.res_in, ac.inv1, ly.ln1_g, bt_u32, d, acc_ln)?
+        bloodspark_cuda.optim_util.gpu_add_bf16(ou, pool, mut args, d_res, d_norm, d_res)?
+    } else {
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_f32(tf, pool, mut args, d_tmp, ac.res_in, w_ln1, ac.inv1, d_norm, bt_u32, d)?
+        bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_f32(tf, pool, mut args, d_tmp, ac.res_in, ac.inv1, ly.ln1_g, bt_u32, d, acc_ln)?
+        bloodspark_cuda.optim_util.gpu_add_f32(ou, pool, mut args, d_res, d_norm, d_res)?
+    }
+}
+
+priv fn gpt_backward_embed(
+    model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    d_res: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    micro_step: u32
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let cfg = model.cfg
+    let d: u32 = cfg.d_model
+    let v: u32 = cfg.vocab_size
+    if (micro_step == 0) {
+        if (!cfg.tie_weights) {
+            bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.wte_g)?
+        }
+        bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.wpe_g)?
+    }
+    if (model.is_bf16) {
+        bloodspark_cuda.transformer.gpu_embedding_bwd_bf16(
+            tf, pool, mut args, tokens_gpu, d_res, model.wte_g, model.wpe_g.ptr, b, t, d, v,
+        )?
+    } else {
+        bloodspark_cuda.transformer.gpu_embedding_bwd_f32(
+            tf, pool, mut args, tokens_gpu, d_res, model.wte_g, model.wpe_g.ptr, b, t, d, v,
+        )?
+    }
+}
+
+priv fn gpt_read_loss(
+    pool: bloodspark_cuda.pool.GpuPool,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    bt: u64,
+    return_loss: bool
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let mean_loss: f32 = 0.0
+    if (return_loss) {
+        let host_losses: Vec<f32> = Vec.with_capacity(bt)
+        for _ in 0..bt {
+            host_losses.push(0.0)
+        }
+        bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut host_losses, losses)?
+        let sum: f64 = 0.0
+        for i in 0..bt {
+            sum = sum + host_losses[i].to_f64()
+        }
+        mean_loss = (sum / bt.to_f64()).to_f32()
+    }
+    mean_loss
+}
+
+pub fn gpt_forward_backward_accum(
+    model: GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    micro_step: u32,
+    grad_accum: u32,
+    return_loss: bool
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let cfg = model.cfg
+    if (b == 0 || t == 0 || t > cfg.max_seq_len || grad_accum == 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_forward_backward_accum invalid batch, seq_len, or grad_accum" }
+    }
+    let bt: u64 = (b * t).to_u64()
+    let d_u64: u64 = cfg.d_model.to_u64()
+    let dh: u32 = cfg.d_model / cfg.n_heads
+    let bh: u32 = b * cfg.n_heads
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+    let v_u64: u64 = cfg.vocab_size.to_u64()
+    let n_layers: u64 = model.layers.len()
+
+    let btd: u64 = bt * d_u64
+    let bt3d: u64 = bt * (3 * d_u64)
+    let btm: u64 = bt * m_u64
+    let btv: u64 = bt * v_u64
+    let bht: u64 = bh.to_u64() * t.to_u64()
+    let scale: f32 = (1.0 / std.f64.sqrt(dh.to_f64())).to_f32()
+    let inv_n: f32 = (1.0 / (bt.to_f64() * grad_accum.to_f64())).to_f32()
+    let beta_dw: f32 = if (micro_step == 0) { 0.0 } else { 1.0 }
+    let acc_ln: bool = micro_step > 0
+    let act_dt = if (model.is_bf16) {
+        bloodspark_cuda.pool.GpuDtype.Bf16
+    } else {
+        bloodspark_cuda.pool.GpuDtype.F32
+    }
+
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let acts = gpt_alloc_layer_acts(mut pool, n_layers, model.is_bf16, btd, bt3d, btm, bt, bht, act_dt)?
+
+    let x_final_in = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let xf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let invf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+    let logits = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btv, act_dt)?
+    let losses = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    let qkv_scratch = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt3d, act_dt)?
+    let d_res = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_tmp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_norm = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_mlp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let d_fc1 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let d_attn = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let d_lse = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bht, bloodspark_cuda.pool.GpuDtype.F32)?
+    let dq = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let dk = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let dv = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+
+    gpt_forward_and_head_bwd(
+        model, pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, acts.view_of(),
+        x_final_in, xf, invf, logits, losses, qkv_scratch, d_res, d_tmp,
+        b, t, inv_n, beta_dw, acc_ln, scale,
+    )?
+
+    for rev in 0..n_layers {
+        let l: u64 = (n_layers - 1) - rev
+        gpt_backward_layer(
+            model, model.layers[l], acts[l], pool, cublas, fa, tf, ou, mut args,
+            qkv_scratch, d_res, d_tmp, d_norm, d_mlp, d_fc1, d_attn, d_lse, dq, dk, dv,
+            b, t, beta_dw, acc_ln, scale,
+        )?
+    }
+
+    gpt_backward_embed(model, pool, tf, mut args, tokens_gpu, d_res, b, t, micro_step)?
+    let mean_loss = gpt_read_loss(pool, losses, bt, return_loss)?
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+    mean_loss
+}
+
+pub fn gpt_forward_backward_accum_ddp(
+    model: GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    micro_step: u32,
+    grad_accum: u32,
+    return_loss: bool,
+    comm: bloodspark_cuda.nccl.NcclComm,
+    comm_stream: u64,
+    sync_ev: bloodspark_cuda.cublas.CudaEvent,
+    comm_done_ev: bloodspark_cuda.cublas.CudaEvent
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    let cfg = model.cfg
+    if (b == 0 || t == 0 || t > cfg.max_seq_len || grad_accum == 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "gpt_forward_backward_accum_ddp invalid batch, seq_len, or grad_accum" }
+    }
+    let bt: u64 = (b * t).to_u64()
+    let d_u64: u64 = cfg.d_model.to_u64()
+    let dh: u32 = cfg.d_model / cfg.n_heads
+    let bh: u32 = b * cfg.n_heads
+    let m_u64: u64 = cfg.mlp_hidden.to_u64()
+    let v_u64: u64 = cfg.vocab_size.to_u64()
+    let n_layers: u64 = model.layers.len()
+
+    let btd: u64 = bt * d_u64
+    let bt3d: u64 = bt * (3 * d_u64)
+    let btm: u64 = bt * m_u64
+    let btv: u64 = bt * v_u64
+    let bht: u64 = bh.to_u64() * t.to_u64()
+    let scale: f32 = (1.0 / std.f64.sqrt(dh.to_f64())).to_f32()
+    let inv_n: f32 = (1.0 / (bt.to_f64() * grad_accum.to_f64())).to_f32()
+    let beta_dw: f32 = if (micro_step == 0) { 0.0 } else { 1.0 }
+    let acc_ln: bool = micro_step > 0
+    let overlap_now: bool = comm.active && (micro_step + 1 == grad_accum)
+    let act_dt = if (model.is_bf16) {
+        bloodspark_cuda.pool.GpuDtype.Bf16
+    } else {
+        bloodspark_cuda.pool.GpuDtype.F32
+    }
+
+    let mark = bloodspark_cuda.pool.gpu_pool_mark(mut pool)
+    let acts = gpt_alloc_layer_acts(mut pool, n_layers, model.is_bf16, btd, bt3d, btm, bt, bht, act_dt)?
+
+    let x_final_in = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let xf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let invf = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+    let logits = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btv, act_dt)?
+    let losses = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.F32)?
+
+    let qkv_scratch = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt3d, act_dt)?
+    let d_res = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_tmp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_norm = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)?
+    let d_mlp = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let d_fc1 = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btm, act_dt)?
+    let d_attn = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let d_lse = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bht, bloodspark_cuda.pool.GpuDtype.F32)?
+    let dq = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let dk = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+    let dv = if (model.is_bf16) { empty_bf16_buf() } else { bloodspark_cuda.pool.gpu_pool_alloc(mut pool, btd, act_dt)? }
+
+    gpt_forward_and_head_bwd(
+        model, pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, acts.view_of(),
+        x_final_in, xf, invf, logits, losses, qkv_scratch, d_res, d_tmp,
+        b, t, inv_n, beta_dw, acc_ln, scale,
+    )?
+    if (overlap_now) {
+        bloodspark_cuda.cublas.event_record(sync_ev, 0)?
+        bloodspark_cuda.cublas.stream_wait_event(comm_stream, sync_ev)?
+        bloodspark_cuda.nccl.gpt_allreduce_head_grads(comm, model, pool, comm_stream)?
+    }
+
+    for rev in 0..n_layers {
+        let l: u64 = (n_layers - 1) - rev
+        let ly = model.layers[l]
+        gpt_backward_layer(
+            model, ly, acts[l], pool, cublas, fa, tf, ou, mut args,
+            qkv_scratch, d_res, d_tmp, d_norm, d_mlp, d_fc1, d_attn, d_lse, dq, dk, dv,
+            b, t, beta_dw, acc_ln, scale,
+        )?
+        if (overlap_now) {
+            bloodspark_cuda.cublas.event_record(sync_ev, 0)?
+            bloodspark_cuda.cublas.stream_wait_event(comm_stream, sync_ev)?
+            bloodspark_cuda.nccl.gpt_allreduce_layer_grads(comm, ly, pool, comm_stream)?
+        }
+    }
+
+    gpt_backward_embed(model, pool, tf, mut args, tokens_gpu, d_res, b, t, micro_step)?
+    if (overlap_now) {
+        bloodspark_cuda.cublas.event_record(sync_ev, 0)?
+        bloodspark_cuda.cublas.stream_wait_event(comm_stream, sync_ev)?
+        bloodspark_cuda.nccl.gpt_allreduce_embed_grads(comm, model, pool, comm_stream)?
+        bloodspark_cuda.cublas.event_record(comm_done_ev, comm_stream)?
+        bloodspark_cuda.cublas.stream_wait_event(0, comm_done_ev)?
+    }
+
+    let mean_loss = gpt_read_loss(pool, losses, bt, return_loss)?
+    bloodspark_cuda.pool.gpu_pool_reset(mut pool, mark)?
+    mean_loss
+}
+
+pub fn gpt_optim_step(
+    mut model: GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    weight_decay: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n_layers: u64 = model.layers.len()
+
+    // --- Global Grad Norm Squared (zero host sync) ---
+    bloodspark_cuda.pool.gpu_pool_zero_buf(pool, model.norm_sq)?
+    bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, model.wte_g, model.norm_sq)?
+    bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, model.wpe_g, model.norm_sq)?
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.ln1_g, model.norm_sq)?
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.qkv_g, model.norm_sq)?
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.proj_g, model.norm_sq)?
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.ln2_g, model.norm_sq)?
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.fc1_g, model.norm_sq)?
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, ly.fc2_g, model.norm_sq)?
+    }
+    bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, model.lnf_g, model.norm_sq)?
+    if (!model.cfg.tie_weights) {
+        bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ou, pool, mut args, model.lm_head_g, model.norm_sq)?
+    }
+
+    // --- Fused AdamW (no decay on norms or embeddings) ---
+    model.step_count = model.step_count + 1
+    let inv_bc1: f32 = (1.0 / (1.0 - pow_f64_u64(beta1.to_f64(), model.step_count))).to_f32()
+    let inv_bc2: f32 = (1.0 / (1.0 - pow_f64_u64(beta2.to_f64(), model.step_count))).to_f32()
+
+    step_adamw(model, pool, ou, mut args, model.wte, model.wte_bf16, model.wte_g, model.wte_m, model.wte_v, lr, beta1, beta2, eps_opt, 0.0, inv_bc1, inv_bc2, max_norm)?
+    step_adamw(model, pool, ou, mut args, model.wpe, model.wpe_bf16, model.wpe_g, model.wpe_m, model.wpe_v, lr, beta1, beta2, eps_opt, 0.0, inv_bc1, inv_bc2, max_norm)?
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        step_adamw(model, pool, ou, mut args, ly.ln1_w, ly.ln1_w_bf16, ly.ln1_g, ly.ln1_m, ly.ln1_v, lr, beta1, beta2, eps_opt, 0.0, inv_bc1, inv_bc2, max_norm)?
+        step_adamw(model, pool, ou, mut args, ly.qkv_w, ly.qkv_w_bf16, ly.qkv_g, ly.qkv_m, ly.qkv_v, lr, beta1, beta2, eps_opt, weight_decay, inv_bc1, inv_bc2, max_norm)?
+        step_adamw(model, pool, ou, mut args, ly.proj_w, ly.proj_w_bf16, ly.proj_g, ly.proj_m, ly.proj_v, lr, beta1, beta2, eps_opt, weight_decay, inv_bc1, inv_bc2, max_norm)?
+        step_adamw(model, pool, ou, mut args, ly.ln2_w, ly.ln2_w_bf16, ly.ln2_g, ly.ln2_m, ly.ln2_v, lr, beta1, beta2, eps_opt, 0.0, inv_bc1, inv_bc2, max_norm)?
+        step_adamw(model, pool, ou, mut args, ly.fc1_w, ly.fc1_w_bf16, ly.fc1_g, ly.fc1_m, ly.fc1_v, lr, beta1, beta2, eps_opt, weight_decay, inv_bc1, inv_bc2, max_norm)?
+        step_adamw(model, pool, ou, mut args, ly.fc2_w, ly.fc2_w_bf16, ly.fc2_g, ly.fc2_m, ly.fc2_v, lr, beta1, beta2, eps_opt, weight_decay, inv_bc1, inv_bc2, max_norm)?
+    }
+    step_adamw(model, pool, ou, mut args, model.lnf_w, model.lnf_w_bf16, model.lnf_g, model.lnf_m, model.lnf_v, lr, beta1, beta2, eps_opt, 0.0, inv_bc1, inv_bc2, max_norm)?
+    if (!model.cfg.tie_weights) {
+        step_adamw(model, pool, ou, mut args, model.lm_head_w, model.lm_head_w_bf16, model.lm_head_g, model.lm_head_m, model.lm_head_v, lr, beta1, beta2, eps_opt, weight_decay, inv_bc1, inv_bc2, max_norm)?
+    }
+}
+
+pub fn gpt_step(
+    mut model: GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    weight_decay: f32,
+    max_norm: f32,
+    return_loss: bool
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    let loss = gpt_forward_backward_accum(
+        model, mut pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, b, t, 0, 1, return_loss,
+    )?
+    gpt_optim_step(mut model, pool, ou, mut args, lr, beta1, beta2, eps_opt, weight_decay, max_norm)?
+    loss
+}

@@ -21,6 +21,11 @@ pub struct CudaEvent {
     pub handle: u64
 }
 
+pub struct CudaStream {
+    pub handle: u64
+    pub active: bool
+}
+
 @derive(Copy)
 pub enum GemmPrecision {
     Fp32Strict,
@@ -120,6 +125,57 @@ pub fn event_destroy(mut ev: CudaEvent)
     }
 }
 
+pub fn stream_new() -> CudaStream
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    let handle: u64 = 0
+    // CU_STREAM_NON_BLOCKING = 1
+    bloodspark_cuda.error.check_cuda(
+        "cuStreamCreate",
+        bloodspark_cuda.ffi.CudaDriver.cu_stream_create(mut handle, 1),
+    )?
+    CudaStream {
+        handle: handle
+        active: true
+    }
+}
+
+pub fn stream_destroy(mut s: CudaStream)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    if (s.active && s.handle != 0) {
+        let h = s.handle
+        s.handle = 0
+        s.active = false
+        bloodspark_cuda.error.check_cuda(
+            "cuStreamDestroy_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_stream_destroy(h),
+        )?
+    }
+}
+
+pub fn stream_wait_event(stream: u64, ev: CudaEvent)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.error.check_cuda(
+        "cuStreamWaitEvent",
+        bloodspark_cuda.ffi.CudaDriver.cu_stream_wait_event(stream, ev.handle, 0),
+    )?
+}
+
+pub fn stream_sync(stream: u64)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.error.check_cuda(
+        "cuStreamSynchronize",
+        bloodspark_cuda.ffi.CudaDriver.cu_stream_synchronize(stream),
+    )?
+}
+
 priv fn checked_mul_u64(a: u64, b: u64, reason: str) -> u64
     fails { bloodspark_cuda.error.InvalidGpuShape }
 {
@@ -153,6 +209,142 @@ priv fn precision_compute_type(precision: GemmPrecision) -> i32 {
     }
 }
 
+priv fn precision_matches_c_dtype(precision: GemmPrecision, dt: bloodspark_cuda.pool.GpuDtype) -> bool {
+    match precision {
+        GemmPrecision.Fp32Strict => bloodspark_cuda.pool.is_f32(dt),
+        GemmPrecision.Tf32 => bloodspark_cuda.pool.is_f32(dt),
+        GemmPrecision.Bf16 => bloodspark_cuda.pool.is_bf16(dt) || bloodspark_cuda.pool.is_f32(dt),
+    }
+}
+
+pub fn gemm_row_major_ex(
+    cublas: CublasHandle,
+    pool: bloodspark_cuda.pool.GpuPool,
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    c: bloodspark_cuda.pool.GpuBuf,
+    m: u64,
+    n: u64,
+    k: u64,
+    layout: GemmLayout,
+    precision: GemmPrecision,
+    beta_val: f32
+)
+    needs { bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    if (cublas.handle == 0) {
+        fail bloodspark_cuda.error.CublasError {
+            op: "gemm_row_major_ex",
+            code: 1,
+        }
+    }
+    bloodspark_cuda.pool.gpu_pool_validate(pool, a)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, b)?
+    bloodspark_cuda.pool.gpu_pool_validate(pool, c)?
+
+    if (!precision_matches_dtype(precision, a.dtype)
+        || !precision_matches_dtype(precision, b.dtype)
+        || !precision_matches_c_dtype(precision, c.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gemm_row_major_ex",
+        }
+    }
+
+    if (m == 0 || n == 0 || k == 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape {
+            reason: "gemm_row_major_ex requires m, n, k > 0",
+        }
+    }
+    if (m > i32_max_u64() || n > i32_max_u64() || k > i32_max_u64()) {
+        fail bloodspark_cuda.error.InvalidGpuShape {
+            reason: "gemm_row_major_ex dimensions exceed i32 max",
+        }
+    }
+
+    let mk = checked_mul_u64(m, k, "gemm_row_major_ex m*k overflow")?
+    let kn = checked_mul_u64(k, n, "gemm_row_major_ex k*n overflow")?
+    let mn = checked_mul_u64(m, n, "gemm_row_major_ex m*n overflow")?
+
+    if (a.numel < mk) {
+        fail bloodspark_cuda.error.InvalidGpuShape {
+            reason: "gemm_row_major_ex buffer A numel < m*k",
+        }
+    }
+    if (b.numel < kn) {
+        fail bloodspark_cuda.error.InvalidGpuShape {
+            reason: "gemm_row_major_ex buffer B numel < k*n",
+        }
+    }
+    if (c.numel < mn) {
+        fail bloodspark_cuda.error.InvalidGpuShape {
+            reason: "gemm_row_major_ex buffer C numel < m*n",
+        }
+    }
+
+    let trans_a: bool = match layout {
+        GemmLayout.Nn => false,
+        GemmLayout.Nt => false,
+        GemmLayout.Tn => true,
+        GemmLayout.Tt => true,
+    }
+    let trans_b: bool = match layout {
+        GemmLayout.Nn => false,
+        GemmLayout.Nt => true,
+        GemmLayout.Tn => false,
+        GemmLayout.Tt => true,
+    }
+
+    // Zero-copy row-major -> col-major swap:
+    // C(m x n) = op(A)(m x k) @ op(B)(k x n) + beta * C
+    // <=> C^T(n x m) = op(B)^T(n x k) @ op(A)^T(k x m) + beta * C^T
+    let transa_cm: i32 = if (trans_b) { cublas_op_t() } else { cublas_op_n() }
+    let transb_cm: i32 = if (trans_a) { cublas_op_t() } else { cublas_op_n() }
+    let lda_cm: i32 = if (trans_b) { k.to_i32() } else { n.to_i32() }
+    let ldb_cm: i32 = if (trans_a) { m.to_i32() } else { k.to_i32() }
+    let ldc_cm: i32 = n.to_i32()
+
+    let ab_type = precision_cuda_type(precision)
+    let c_type: i32 = if (bloodspark_cuda.pool.is_f32(c.dtype)) {
+        cuda_r_32f()
+    } else {
+        ab_type
+    }
+    let compute_type = precision_compute_type(precision)
+    let alpha: Vec<f32> = [1.0]
+    let beta: Vec<f32> = [beta_val]
+
+    bloodspark_cuda.error.check_cublas(
+        "cublasGemmEx",
+        bloodspark_cuda.ffi.Cublas.cublas_gemm_ex(
+            cublas.handle,
+            transa_cm,
+            transb_cm,
+            n.to_i32(),
+            m.to_i32(),
+            k.to_i32(),
+            alpha,
+            b.ptr,
+            ab_type,
+            lda_cm,
+            a.ptr,
+            ab_type,
+            ldb_cm,
+            beta,
+            c.ptr,
+            c_type,
+            ldc_cm,
+            compute_type,
+            cublas_gemm_default(),
+        ),
+    )?
+}
+
 pub fn gemm_row_major(
     cublas: CublasHandle,
     pool: bloodspark_cuda.pool.GpuPool,
@@ -173,104 +365,5 @@ pub fn gemm_row_major(
         bloodspark_cuda.error.CublasError,
     }
 {
-    if (cublas.handle == 0) {
-        fail bloodspark_cuda.error.CublasError {
-            op: "gemm_row_major",
-            code: 1,
-        }
-    }
-    bloodspark_cuda.pool.gpu_pool_validate(pool, a)?
-    bloodspark_cuda.pool.gpu_pool_validate(pool, b)?
-    bloodspark_cuda.pool.gpu_pool_validate(pool, c)?
-
-    if (!precision_matches_dtype(precision, a.dtype)
-        || !precision_matches_dtype(precision, b.dtype)
-        || !precision_matches_dtype(precision, c.dtype)) {
-        fail bloodspark_cuda.error.InvalidGpuDtype {
-            op: "gemm_row_major",
-        }
-    }
-
-    if (m == 0 || n == 0 || k == 0) {
-        fail bloodspark_cuda.error.InvalidGpuShape {
-            reason: "gemm_row_major requires m, n, k > 0",
-        }
-    }
-    if (m > i32_max_u64() || n > i32_max_u64() || k > i32_max_u64()) {
-        fail bloodspark_cuda.error.InvalidGpuShape {
-            reason: "gemm_row_major dimensions exceed i32 max",
-        }
-    }
-
-    let mk = checked_mul_u64(m, k, "gemm_row_major m*k overflow")?
-    let kn = checked_mul_u64(k, n, "gemm_row_major k*n overflow")?
-    let mn = checked_mul_u64(m, n, "gemm_row_major m*n overflow")?
-
-    if (a.numel < mk) {
-        fail bloodspark_cuda.error.InvalidGpuShape {
-            reason: "gemm_row_major buffer A numel < m*k",
-        }
-    }
-    if (b.numel < kn) {
-        fail bloodspark_cuda.error.InvalidGpuShape {
-            reason: "gemm_row_major buffer B numel < k*n",
-        }
-    }
-    if (c.numel < mn) {
-        fail bloodspark_cuda.error.InvalidGpuShape {
-            reason: "gemm_row_major buffer C numel < m*n",
-        }
-    }
-
-    let trans_a: bool = match layout {
-        GemmLayout.Nn => false,
-        GemmLayout.Nt => false,
-        GemmLayout.Tn => true,
-        GemmLayout.Tt => true,
-    }
-    let trans_b: bool = match layout {
-        GemmLayout.Nn => false,
-        GemmLayout.Nt => true,
-        GemmLayout.Tn => false,
-        GemmLayout.Tt => true,
-    }
-
-    // Zero-copy row-major -> col-major swap:
-    // C(m x n) = op(A)(m x k) @ op(B)(k x n)
-    // <=> C^T(n x m) = op(B)^T(n x k) @ op(A)^T(k x m)
-    let transa_cm: i32 = if (trans_b) { cublas_op_t() } else { cublas_op_n() }
-    let transb_cm: i32 = if (trans_a) { cublas_op_t() } else { cublas_op_n() }
-    let lda_cm: i32 = if (trans_b) { k.to_i32() } else { n.to_i32() }
-    let ldb_cm: i32 = if (trans_a) { m.to_i32() } else { k.to_i32() }
-    let ldc_cm: i32 = n.to_i32()
-
-    let data_type = precision_cuda_type(precision)
-    let compute_type = precision_compute_type(precision)
-    let alpha: Vec<f32> = [1.0]
-    let beta: Vec<f32> = [0.0]
-
-    bloodspark_cuda.error.check_cublas(
-        "cublasGemmEx",
-        bloodspark_cuda.ffi.Cublas.cublas_gemm_ex(
-            cublas.handle,
-            transa_cm,
-            transb_cm,
-            n.to_i32(),
-            m.to_i32(),
-            k.to_i32(),
-            alpha,
-            b.ptr,
-            data_type,
-            lda_cm,
-            a.ptr,
-            data_type,
-            ldb_cm,
-            beta,
-            c.ptr,
-            data_type,
-            ldc_cm,
-            compute_type,
-            cublas_gemm_default(),
-        ),
-    )?
+    gemm_row_major_ex(cublas, pool, a, b, c, m, n, k, layout, precision, 0.0)?
 }

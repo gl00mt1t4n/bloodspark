@@ -6,6 +6,13 @@
 
 ## Log
 
+### 2027-01-02 — feat(cuda): update standalone bloodspark-cuda 4x A100 package
+- Updates `packages/bloodspark-cuda/` (`bloodspark_cuda`), an isolated experimental 4x A100 engine. Public API grows from `50` to `137` functions with none removed. No changes to core `lib.blood` or `src/`.
+- Pipeline: `kernels/*.cu` built to `sm_80` `.ptx` (golden references checked in), driven by a pure-Blood host engine with `GpuPool` zero-alloc VRAM, cuBLAS Tensor Core GEMMs, WMMA `BF16` FlashAttention, fused `CrossEntropy`/`AdamW`, `BSPK` v1 I/O, and 4-process NCCL DDP with overlapped per-layer `AllReduce`.
+- Receipts on 4x A100: `124M` `607.2k tok/s` at `97.8%` NVLink scaling; `405M` `183.8k tok/s` with `0` VRAM allocations per step; `1x` vs `4x` `FP32_strict` lockstep `max_abs_diff = 1.02e-7`.
+- GPU hardware time donated by Zachary Yu (co-authored).
+- Next (Arc 4): replace `.cu` kernels with pure-Blood GPU kernels and fold into the `Device` / `Storage` / `Tape` core. Package README documents the build command.
+
 ### 2027-01-02 — AVX2 `f64x4` Sigmoid & SiLU Contiguous Kernels
 - `cpu_sigmoid_contig_f64` and `cpu_silu_contig_f64` (`src/ops/activation.blood`) now use 4x-unrolled `f64x4` SIMD plus a scalar tail. The shared branchless sigmoid kernel evaluates `exp(-abs(x))` with an in-register degree-13 Taylor/`expm1` squaring exp implementation, so finite inputs never overflow and `NaN` propagates; lanes below the `-40` saturation point return zero only where the exact result is already below `2e-16` (far inside the `1e-12` f64 parity contract).
 - `tests/unit/ops/activation_tests.blood` adds a dense signed sweep, every length `0..40` across the 16-lane/4-lane/scalar-tail boundaries, write-boundary checks, and `NaN`/`Inf` contiguous plus strided coverage. Observed dense-sweep max error vs the prior scalar reference is `3.33e-16` for sigmoid and `1.78e-15` for SiLU.

@@ -1,0 +1,486 @@
+namespace bloodspark_cuda.s213_parity
+
+// Arc 2 Slice S2.1.3: End-to-end GPU GPT parity oracle + GPT-44.8M benchmark.
+//
+// Modes (selected via /tmp/s213_mode.txt; runs all 3 sequentially if absent):
+//   - "parity_f32":  B=2, T=64, D=64, H=4, L=2, M=128, V=65, tie_weights=false
+//                    Reads /tmp/s213_f32/{weights,tokens,targets}.bin (5 steps),
+//                    prints per-step loss, dumps /tmp/s213_f32/bs_weights.bin.
+//   - "parity_bf16": B=4, T=64, D=128, H=4, L=2, M=256, V=256, tie_weights=true
+//                    Reads /tmp/s213_bf16/{weights,tokens,targets}.bin (5 steps),
+//                    prints per-step loss, dumps /tmp/s213_bf16/bs_weights.bin.
+//   - "bench_44m":   GPT-44.8M (B=16, T=256, D=512, L=6, H=8, M=2048, V=50304,
+//                    tie_weights=true) in BF16 (10 warmup / 50 timed) and
+//                    FP32_strict (5 warmup / 20 timed), CUDA Event timing.
+//   - "all":         Runs parity_f32, parity_bf16, and bench_44m sequentially.
+//
+// Binary format for /tmp/s213_{f32,bf16}/:
+//   - weights.bin / bs_weights.bin: flat little-endian f32 in order:
+//       wte [V, D], wpe [T_max, D],
+//       per layer l in 0..L: ln1_w [D], qkv_w [3D, D], proj_w [D, D],
+//                            ln2_w [D], fc1_w [M, D], fc2_w [D, M],
+//       lnf_w [D],
+//       lm_head_w [V, D] (only when tie_weights == false)
+//   - tokens.bin:  flat little-endian u32 of length [5 * B * T]
+//   - targets.bin: flat little-endian u32 of length [5 * B * T]
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+priv fn sync_gpu() needs { bloodspark_cuda.ffi.CudaDriver } fails { bloodspark_cuda.error.CudaError } {
+    bloodspark_cuda.error.check_cuda("cuCtxSynchronize", bloodspark_cuda.ffi.CudaDriver.cu_ctx_synchronize())?
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_f32_file(path: str) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    let raw = std.sys.Fs.read(path)?
+    if ((raw.len() % 4) != 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "f32 binary file length not multiple of 4" }
+    }
+    let count: u64 = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let view = raw.view_of()
+    for i in 0..count {
+        let bits = read_u32_le(view, i * 4)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+priv fn read_u32_file(path: str) -> Vec<u32>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    let raw = std.sys.Fs.read(path)?
+    if ((raw.len() % 4) != 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "u32 binary file length not multiple of 4" }
+    }
+    let count: u64 = raw.len() / 4
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let view = raw.view_of()
+    for i in 0..count {
+        out.push(read_u32_le(view, i * 4))
+    }
+    out
+}
+
+priv fn write_f32_file(path: str, data: [f32])
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.with_capacity(data.len() * 4)
+    for i in 0..data.len() {
+        buf.push_u32_le(std.f32.to_bits(data[i]))
+    }
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn sort_f32(mut xs: [f32]) {
+    let len = xs.len()
+    for i in 0..len {
+        for j in (i + 1)..len {
+            if (xs[j] < xs[i]) {
+                let tmp = xs[i]
+                xs[i] = xs[j]
+                xs[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn read_mode() -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read("/tmp/s213_mode.txt") catch {
+        std.sys.IoError { .. } => {
+            return "all"
+        }
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("WARN: invalid UTF-8 in /tmp/s213_mode.txt, running all")
+            return "all"
+        }
+    }
+    let trimmed = text.trim()
+    if (trimmed.len() == 0) { "all" } else { trimmed }
+}
+
+priv fn run_parity_case(
+    label: str,
+    dir: str,
+    cfg: bloodspark_cuda.gpt.GptConfig,
+    b: u32,
+    t: u32,
+    n_steps: u64,
+    pool_bytes: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    weight_decay: f32,
+    max_norm: f32,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+) -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, std.sys.Stdio, std.sys.Fs }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let pool = bloodspark_cuda.pool.gpu_pool_new(pool_bytes, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    let w_init = read_f32_file("${dir}/weights.bin")?
+    let all_tokens = read_u32_file("${dir}/tokens.bin")?
+    let all_targets = read_u32_file("${dir}/targets.bin")?
+    let bt: u64 = b.to_u64() * t.to_u64()
+    if (all_tokens.len() < n_steps * bt || all_targets.len() < n_steps * bt) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "tokens/targets file shorter than n_steps * B * T" }
+    }
+
+    let model = bloodspark_cuda.gpt.gpt_alloc(mut pool, cfg)?
+    bloodspark_cuda.gpt.gpt_init_weights_from_host(mut model, pool, ou, mut args, w_init.view_of())?
+
+    let tokens_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+    let targets_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+
+    let tok_step: Vec<u32> = Vec.with_capacity(bt)
+    let tgt_step: Vec<u32> = Vec.with_capacity(bt)
+    for _ in 0..bt {
+        tok_step.push(0)
+        tgt_step.push(0)
+    }
+
+    write_line("PARITY_BEGIN mode=${label} params=${bloodspark_cuda.gpt.gpt_param_count(cfg)} alloc_calls=${pool.alloc_calls}")?
+    for step in 0..n_steps {
+        let base: u64 = step * bt
+        for i in 0..bt {
+            tok_step[i] = all_tokens[base + i]
+            tgt_step[i] = all_targets[base + i]
+        }
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, tokens_gpu, tok_step)?
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, targets_gpu, tgt_step)?
+
+        let loss = bloodspark_cuda.gpt.gpt_step(
+            mut model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            tokens_gpu, targets_gpu, b, t,
+            lr, beta1, beta2, eps_opt, weight_decay, max_norm, true,
+        )?
+        write_line("PARITY_STEP mode=${label} step=${step} loss=${loss} alloc_calls=${pool.alloc_calls}")?
+    }
+    sync_gpu()?
+
+    let w_final = bloodspark_cuda.gpt.gpt_dump_weights_to_host(model, pool)?
+    write_f32_file("${dir}/bs_weights.bin", w_final.view_of())?
+    write_line("PARITY_DONE mode=${label} dumped=${dir}/bs_weights.bin count=${w_final.len()} alloc_calls=${pool.alloc_calls}")?
+    true
+}
+
+priv fn run_bench_44m_case(
+    label: str,
+    precision: bloodspark_cuda.cublas.GemmPrecision,
+    warmup: u64,
+    iters: u64,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+) -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, std.sys.Stdio }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let b: u32 = 16
+    let t: u32 = 256
+    let bt: u64 = b.to_u64() * t.to_u64()
+    let cfg = bloodspark_cuda.gpt.GptConfig {
+        vocab_size: 50304
+        max_seq_len: 256
+        d_model: 512
+        n_heads: 8
+        n_layers: 6
+        mlp_hidden: 2048
+        eps: 0.00001
+        tie_weights: true
+        precision: precision
+    }
+
+    let pool_bytes: u64 = 4096 * 1024 * 1024
+    let pool = bloodspark_cuda.pool.gpu_pool_new(pool_bytes, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    let model = bloodspark_cuda.gpt.gpt_alloc(mut pool, cfg)?
+    // Initialize weights deterministically with small values without allocating a giant host vec for 44M floats.
+    bloodspark_cuda.gpt.gpt_sync_bf16_weights(model, pool, ou, mut args)?
+
+    let tokens_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+    let targets_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, bt, bloodspark_cuda.pool.GpuDtype.U32)?
+    let tok_h: Vec<u32> = Vec.with_capacity(bt)
+    let tgt_h: Vec<u32> = Vec.with_capacity(bt)
+    for i in 0..bt {
+        tok_h.push(((i * 2654435761) % 50304).to_u32())
+        tgt_h.push((((i + 1) * 2654435761) % 50304).to_u32())
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, tokens_gpu, tok_h)?
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, targets_gpu, tgt_h)?
+
+    let ev_start = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut ev_start) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ev_start destroy error in $op: $code")
+            }
+        }
+    }
+    let ev_end = bloodspark_cuda.cublas.event_new()?
+    defer {
+        bloodspark_cuda.cublas.event_destroy(mut ev_end) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ev_end destroy error in $op: $code")
+            }
+        }
+    }
+
+    for _ in 0..warmup {
+        let _ = bloodspark_cuda.gpt.gpt_step(
+            mut model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            tokens_gpu, targets_gpu, b, t,
+            0.0003, 0.9, 0.95, 0.00000001, 0.1, 1.0, false,
+        )?
+    }
+    sync_gpu()?
+
+    let times: Vec<f32> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        bloodspark_cuda.cublas.event_record(ev_start, 0)?
+        let _ = bloodspark_cuda.gpt.gpt_step(
+            mut model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            tokens_gpu, targets_gpu, b, t,
+            0.0003, 0.9, 0.95, 0.00000001, 0.1, 1.0, false,
+        )?
+        bloodspark_cuda.cublas.event_record(ev_end, 0)?
+        bloodspark_cuda.cublas.event_sync(ev_end)?
+        let ms = bloodspark_cuda.cublas.event_elapsed_ms(ev_start, ev_end)?
+        times.push(ms)
+    }
+
+    sort_f32(mut times)
+    let median_ms: f32 = times[iters / 2]
+    let tok_per_s: f64 = bt.to_f64() / (median_ms.to_f64() * 0.001)
+    write_line("BENCH_44M mode=${label} params=${bloodspark_cuda.gpt.gpt_param_count(cfg)} median_ms=${median_ms} tok_per_s=${tok_per_s} alloc_calls=${pool.alloc_calls}")?
+    true
+}
+
+priv fn run_s213_parity() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, std.sys.Stdio, std.sys.Fs }
+    fails {
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let mode = read_mode()
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+
+    let cublas = bloodspark_cuda.cublas.cublas_new()?
+    defer {
+        bloodspark_cuda.cublas.cublas_destroy(mut cublas) catch {
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("defer cublas destroy error in $op: $code")
+            }
+        }
+    }
+
+    let ops = bloodspark_cuda.ops.ops_load("kernels/ptx/ops.ptx")?
+    defer {
+        bloodspark_cuda.ops.ops_unload(mut ops) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ops unload error in $op: $code")
+            }
+        }
+    }
+
+    let fa = bloodspark_cuda.flash_attn.flash_attn_load("kernels/ptx/flash_attn.ptx")?
+    defer {
+        bloodspark_cuda.flash_attn.flash_attn_unload(mut fa) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer flash_attn unload error in $op: $code")
+            }
+        }
+    }
+
+    let tf = bloodspark_cuda.transformer.transformer_load("kernels/ptx/transformer.ptx")?
+    defer {
+        bloodspark_cuda.transformer.transformer_unload(mut tf) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer transformer unload error in $op: $code")
+            }
+        }
+    }
+
+    let ou = bloodspark_cuda.optim_util.optim_util_load("kernels/ptx/optim_util.ptx")?
+    defer {
+        bloodspark_cuda.optim_util.optim_util_unload(mut ou) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer optim_util unload error in $op: $code")
+            }
+        }
+    }
+
+    let args = bloodspark_cuda.ptx.args_new()
+    write_line("S213_START mode=${mode}")?
+
+    if (mode == "parity_f32" || mode == "all") {
+        let cfg_f32 = bloodspark_cuda.gpt.GptConfig {
+            vocab_size: 65
+            max_seq_len: 64
+            d_model: 64
+            n_heads: 4
+            n_layers: 2
+            mlp_hidden: 128
+            eps: 0.00001
+            tie_weights: false
+            precision: bloodspark_cuda.cublas.GemmPrecision.Fp32Strict
+        }
+        if (!run_parity_case(
+            "parity_f32", "/tmp/s213_f32", cfg_f32, 2, 64, 5, 64 * 1024 * 1024,
+            0.001, 0.9, 0.95, 0.00000001, 0.01, 1.0,
+            ops, fa, tf, ou, cublas, mut args,
+        )?) { return false }
+    }
+
+    if (mode == "parity_bf16" || mode == "all") {
+        let cfg_bf16 = bloodspark_cuda.gpt.GptConfig {
+            vocab_size: 256
+            max_seq_len: 64
+            d_model: 128
+            n_heads: 4
+            n_layers: 2
+            mlp_hidden: 256
+            eps: 0.00001
+            tie_weights: true
+            precision: bloodspark_cuda.cublas.GemmPrecision.Bf16
+        }
+        if (!run_parity_case(
+            "parity_bf16", "/tmp/s213_bf16", cfg_bf16, 4, 64, 5, 128 * 1024 * 1024,
+            0.001, 0.9, 0.95, 0.00000001, 0.01, 1.0,
+            ops, fa, tf, ou, cublas, mut args,
+        )?) { return false }
+    }
+
+    if (mode == "bench_44m" || mode == "all") {
+        if (!run_bench_44m_case(
+            "bf16", bloodspark_cuda.cublas.GemmPrecision.Bf16, 10, 50,
+            ops, fa, tf, ou, cublas, mut args,
+        )?) { return false }
+        if (!run_bench_44m_case(
+            "fp32_strict", bloodspark_cuda.cublas.GemmPrecision.Fp32Strict, 5, 20,
+            ops, fa, tf, ou, cublas, mut args,
+        )?) { return false }
+    }
+
+    write_line("S213_PASS mode=${mode}")?
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    provide { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas } {
+        let ok = run_s213_parity() catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("cuBLAS error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuMark { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuMark: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuShape { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuShape: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("IO error in s213_parity")
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}

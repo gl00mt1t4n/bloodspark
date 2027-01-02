@@ -1,0 +1,317 @@
+namespace bloodspark_cuda.bspk_io
+
+// Pure-Blood atomic SHA-256 BSPK v1 checkpoint writer/reader for GPU GptModel.
+// Wire format matches core `src/io/checkpoint.blood` byte-for-byte:
+//   [0..4]     Magic: "BSPK" (0x42, 0x53, 0x50, 0x4B)
+//   [4..8]     Version: u32_le (= 1)
+//   [8..12]    Meta count: u32_le (M)
+//   [12..16]   Tensor count: u32_le (T)
+//   [16..]     M meta entries:   [key_len: u32_le][key_utf8][value: u64_le]
+//              T tensor entries: [name_len: u32_le][name_utf8][dtype: u8 (0=F32)]
+//                                [rank: u8][shape: u64_le * rank]
+//                                [data: IEEE-754 le u32 * numel]
+//   [N-32..N]  SHA-256 digest of bytes [0..N-32]
+
+pub const BSPK_VERSION: u32 = 1
+pub const BSPK_HEADER_BYTES: u64 = 16
+pub const BSPK_CHECKSUM_BYTES: u64 = 32
+pub const BSPK_MIN_BYTES: u64 = 48
+
+@derive(Eq, Show)
+pub struct BspkError {
+    pub reason: str
+}
+
+priv fn push_meta(mut buf: std.bytes.Bytes, key: str, value: u64) {
+    buf.push_u32_le(key.len().to_u32())
+    buf.push_str(key)
+    buf.push_u64_le(value)
+}
+
+priv fn push_tensor_2d_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut buf: std.bytes.Bytes,
+    name: str,
+    d0: u64,
+    d1: u64,
+    gpu_buf: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = gpu_buf.numel
+    let host: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        host.push(0.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut host, gpu_buf)?
+
+    buf.push_u32_le(name.len().to_u32())
+    buf.push_str(name)
+    buf.push_byte(0)
+    buf.push_byte(2)
+    buf.push_u64_le(d0)
+    buf.push_u64_le(d1)
+    for i in 0..n {
+        buf.push_u32_le(std.f32.to_bits(host[i]))
+    }
+}
+
+priv fn push_tensor_1d_f32(
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut buf: std.bytes.Bytes,
+    name: str,
+    d0: u64,
+    gpu_buf: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let n = gpu_buf.numel
+    let host: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        host.push(0.0)
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_f32(pool, mut host, gpu_buf)?
+
+    buf.push_u32_le(name.len().to_u32())
+    buf.push_str(name)
+    buf.push_byte(0)
+    buf.push_byte(1)
+    buf.push_u64_le(d0)
+    for i in 0..n {
+        buf.push_u32_le(std.f32.to_bits(host[i]))
+    }
+}
+
+priv fn tensor_entry_overhead(name_len: u64, rank: u64) -> u64 {
+    6 + name_len + (rank * 8)
+}
+
+pub fn gpt_save_bspk(
+    path: str,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, std.sys.Fs }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        std.sys.IoError,
+    }
+{
+    let cfg = model.cfg
+    let v = cfg.vocab_size.to_u64()
+    let tmax = cfg.max_seq_len.to_u64()
+    let d = cfg.d_model.to_u64()
+    let m = cfg.mlp_hidden.to_u64()
+    let n_layers = model.layers.len()
+
+    let meta_count: u32 = 8
+    let tensor_count: u32 = (3 + (n_layers * 6) + (if (cfg.tie_weights) { 0 } else { 1 })).to_u32()
+    let data_bytes: u64 = bloodspark_cuda.gpt.gpt_param_count(cfg) * 4
+    let overhead: u64 = BSPK_HEADER_BYTES + BSPK_CHECKSUM_BYTES + 1024 + (n_layers * 512) + tensor_entry_overhead(16, 2)
+    let buf = std.bytes.Bytes.with_capacity(data_bytes + overhead)
+
+    buf.push_byte(0x42)
+    buf.push_byte(0x53)
+    buf.push_byte(0x50)
+    buf.push_byte(0x4B)
+    buf.push_u32_le(BSPK_VERSION)
+    buf.push_u32_le(meta_count)
+    buf.push_u32_le(tensor_count)
+
+    push_meta(mut buf, "step", model.step_count)
+    push_meta(mut buf, "vocab_size", v)
+    push_meta(mut buf, "max_seq_len", tmax)
+    push_meta(mut buf, "d_model", d)
+    push_meta(mut buf, "n_heads", cfg.n_heads.to_u64())
+    push_meta(mut buf, "n_layers", n_layers)
+    push_meta(mut buf, "mlp_hidden", m)
+    push_meta(mut buf, "tie_weights", if (cfg.tie_weights) { 1 } else { 0 })
+
+    push_tensor_2d_f32(pool, mut buf, "wte", v, d, model.wte)?
+    push_tensor_2d_f32(pool, mut buf, "wpe", tmax, d, model.wpe)?
+    for l in 0..n_layers {
+        let ly = model.layers[l]
+        push_tensor_1d_f32(pool, mut buf, "b${l}.ln1_w", d, ly.ln1_w)?
+        push_tensor_2d_f32(pool, mut buf, "b${l}.qkv_w", 3 * d, d, ly.qkv_w)?
+        push_tensor_2d_f32(pool, mut buf, "b${l}.proj_w", d, d, ly.proj_w)?
+        push_tensor_1d_f32(pool, mut buf, "b${l}.ln2_w", d, ly.ln2_w)?
+        push_tensor_2d_f32(pool, mut buf, "b${l}.fc1_w", m, d, ly.fc1_w)?
+        push_tensor_2d_f32(pool, mut buf, "b${l}.fc2_w", d, m, ly.fc2_w)?
+    }
+    push_tensor_1d_f32(pool, mut buf, "lnf_w", d, model.lnf_w)?
+    if (!cfg.tie_weights) {
+        push_tensor_2d_f32(pool, mut buf, "lm_head_w", v, d, model.lm_head_w)?
+    }
+
+    let digest = std.crypto.sha256(buf.view_of())
+    buf.push_bytes(digest)
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn read_str(mut r: std.bytes.Reader, len: u64, what: str) -> str fails { BspkError } {
+    let .Some(bytes) = r.take(len) else {
+        fail BspkError { reason: "truncated ${what}" }
+    }
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail BspkError { reason: "invalid UTF-8 in ${what}" }
+    }
+}
+
+priv fn upload_tensor_from_reader(
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut r: std.bytes.Reader,
+    dst: bloodspark_cuda.pool.GpuBuf,
+    expected_name: str
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        BspkError,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    let .Some(nlen_u32) = r.u32_le() else {
+        fail BspkError { reason: "truncated tensor name len for ${expected_name}" }
+    }
+    let name = read_str(mut r, nlen_u32.to_u64(), expected_name)?
+    if (name != expected_name) {
+        fail BspkError { reason: "tensor name mismatch: expected ${expected_name}, got ${name}" }
+    }
+    let .Some(dtype_tag) = r.u8() else {
+        fail BspkError { reason: "truncated dtype for ${expected_name}" }
+    }
+    if (dtype_tag != 0) {
+        fail BspkError { reason: "expected F32 dtype (0) for ${expected_name}" }
+    }
+    let .Some(rank_u8) = r.u8() else {
+        fail BspkError { reason: "truncated rank for ${expected_name}" }
+    }
+    let rank = rank_u8.to_u64()
+    let numel: u64 = 1
+    for _ in 0..rank {
+        let .Some(dim) = r.u64_le() else {
+            fail BspkError { reason: "truncated shape dim for ${expected_name}" }
+        }
+        numel = numel * dim
+    }
+    if (numel != dst.numel) {
+        fail BspkError { reason: "tensor numel mismatch for ${expected_name}" }
+    }
+    if (r.remaining() < numel * 4) {
+        fail BspkError { reason: "truncated tensor data for ${expected_name}" }
+    }
+    let host: Vec<f32> = Vec.with_capacity(numel)
+    for _ in 0..numel {
+        let .Some(bits) = r.u32_le() else {
+            fail BspkError { reason: "truncated f32 element for ${expected_name}" }
+        }
+        host.push(std.f32.from_bits(bits))
+    }
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_f32(pool, dst, host)?
+}
+
+pub fn gpt_load_bspk(
+    path: str,
+    mut model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, std.sys.Fs }
+    fails {
+        BspkError,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        std.sys.IoError,
+    }
+{
+    let raw = std.sys.Fs.read(path)?
+    if (raw.len() < BSPK_MIN_BYTES) {
+        fail BspkError { reason: "BSPK file truncated" }
+    }
+    let payload_len = raw.len() - BSPK_CHECKSUM_BYTES
+    let view = raw.view_of()
+    let payload = view[0..payload_len]
+    let stored_digest = view[payload_len..raw.len()]
+    let computed_digest = std.crypto.sha256(payload)
+    for i in 0..BSPK_CHECKSUM_BYTES {
+        if (stored_digest[i] != computed_digest[i]) {
+            fail BspkError { reason: "BSPK SHA-256 checksum mismatch" }
+        }
+    }
+
+    let r = std.bytes.Reader.new(payload)
+    let .Some(b0) = r.u8() else { fail BspkError { reason: "missing magic" } }
+    let .Some(b1) = r.u8() else { fail BspkError { reason: "missing magic" } }
+    let .Some(b2) = r.u8() else { fail BspkError { reason: "missing magic" } }
+    let .Some(b3) = r.u8() else { fail BspkError { reason: "missing magic" } }
+    if (b0 != 0x42 || b1 != 0x53 || b2 != 0x50 || b3 != 0x4B) {
+        fail BspkError { reason: "invalid BSPK magic" }
+    }
+    let .Some(ver) = r.u32_le() else { fail BspkError { reason: "missing version" } }
+    if (ver != BSPK_VERSION) {
+        fail BspkError { reason: "unsupported BSPK version" }
+    }
+    let .Some(meta_count_u32) = r.u32_le() else { fail BspkError { reason: "missing meta_count" } }
+    let .Some(_tensor_count_u32) = r.u32_le() else { fail BspkError { reason: "missing tensor_count" } }
+
+    let loaded_step: u64 = 0
+    for _ in 0..meta_count_u32.to_u64() {
+        let .Some(klen_u32) = r.u32_le() else { fail BspkError { reason: "truncated meta key len" } }
+        let key = read_str(mut r, klen_u32.to_u64(), "meta key")?
+        let .Some(val) = r.u64_le() else { fail BspkError { reason: "truncated meta val" } }
+        if (key == "step") {
+            loaded_step = val
+        }
+    }
+
+    upload_tensor_from_reader(pool, mut r, model.wte, "wte")?
+    upload_tensor_from_reader(pool, mut r, model.wpe, "wpe")?
+    for l in 0..model.layers.len() {
+        let ly = model.layers[l]
+        let n_ln1 = "b${l}.ln1_w"
+        let n_qkv = "b${l}.qkv_w"
+        let n_proj = "b${l}.proj_w"
+        let n_ln2 = "b${l}.ln2_w"
+        let n_fc1 = "b${l}.fc1_w"
+        let n_fc2 = "b${l}.fc2_w"
+        upload_tensor_from_reader(pool, mut r, ly.ln1_w, n_ln1)?
+        upload_tensor_from_reader(pool, mut r, ly.qkv_w, n_qkv)?
+        upload_tensor_from_reader(pool, mut r, ly.proj_w, n_proj)?
+        upload_tensor_from_reader(pool, mut r, ly.ln2_w, n_ln2)?
+        upload_tensor_from_reader(pool, mut r, ly.fc1_w, n_fc1)?
+        upload_tensor_from_reader(pool, mut r, ly.fc2_w, n_fc2)?
+    }
+    upload_tensor_from_reader(pool, mut r, model.lnf_w, "lnf_w")?
+    if (!model.cfg.tie_weights) {
+        upload_tensor_from_reader(pool, mut r, model.lm_head_w, "lm_head_w")?
+    }
+
+    if (r.remaining() != 0) {
+        fail BspkError { reason: "trailing bytes in BSPK payload" }
+    }
+    model.step_count = loaded_step
+    bloodspark_cuda.gpt.gpt_sync_bf16_weights(model, pool, ou, mut args)?
+}
