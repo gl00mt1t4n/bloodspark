@@ -21,6 +21,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 CHECK_PR_PROTOCOL = SCRIPTS_DIR / "check_pr_protocol.py"
 CHECK_TOOLCHAIN_SYNC = SCRIPTS_DIR / "check_toolchain_sync.py"
 CHECK_VERSION_SYNC = SCRIPTS_DIR / "check_version_sync.py"
+SHIP_PR = SCRIPTS_DIR / "ship_pr.sh"
 
 INITIAL_ENGINEERING_LOG = """# BloodSpark Engineering Log
 
@@ -239,6 +240,55 @@ def append_valid_engineering_log(repo: Path) -> None:
         1,
     )
     write_text(log_path, updated)
+
+
+class TestShipPrCli(unittest.TestCase):
+    def run_ship_pr(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(SHIP_PR), *args],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+        )
+
+    def test_help_as_first_argument_prints_usage_and_exits_zero(self) -> None:
+        result = self.run_ship_pr("--help")
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("Usage: ./scripts/ship_pr.sh", result.stdout)
+        self.assertIn("--full-local-gate", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_help_after_title_prints_usage_and_exits_zero(self) -> None:
+        result = self.run_ship_pr("test(scripts): cli ergonomics", "--help")
+
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("Usage: ./scripts/ship_pr.sh", result.stdout)
+        self.assertEqual(result.stderr, "")
+
+    def test_conflicting_local_gate_flags_fail_before_git_or_network_work(self) -> None:
+        result = self.run_ship_pr(
+            "test(scripts): cli ergonomics",
+            "--skip-local-gate",
+            "--full-local-gate",
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "Error: --skip-local-gate and --full-local-gate are mutually exclusive.",
+            result.stderr,
+        )
+        self.assertNotIn("Uncommitted changes detected", result.stderr)
+
+    def test_extra_positional_argument_fails_with_usage(self) -> None:
+        result = self.run_ship_pr(
+            "test(scripts): cli ergonomics",
+            "unexpected extra title",
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Error: Unexpected extra positional argument", result.stderr)
+        self.assertIn("Usage: ./scripts/ship_pr.sh", result.stderr)
 
 
 class TestCheckPrProtocol(unittest.TestCase):

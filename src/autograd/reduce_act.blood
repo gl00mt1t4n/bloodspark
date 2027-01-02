@@ -408,7 +408,29 @@ priv fn vjp_relu_f32(
     let dst = bloodspark.storage.pool_alloc_f32(mut pool, n)
     let xb = x_span.base + xc.layout.offset
     let db = d_span.base + dc.layout.offset
+    let zero = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
+    while i + 32 <= n {
+        let xv0 = std.simd.f32x8.load_slice(pool.f32_slab, xb + i)
+        let xv1 = std.simd.f32x8.load_slice(pool.f32_slab, xb + i + 8)
+        let xv2 = std.simd.f32x8.load_slice(pool.f32_slab, xb + i + 16)
+        let xv3 = std.simd.f32x8.load_slice(pool.f32_slab, xb + i + 24)
+        let dv0 = std.simd.f32x8.load_slice(pool.f32_slab, db + i)
+        let dv1 = std.simd.f32x8.load_slice(pool.f32_slab, db + i + 8)
+        let dv2 = std.simd.f32x8.load_slice(pool.f32_slab, db + i + 16)
+        let dv3 = std.simd.f32x8.load_slice(pool.f32_slab, db + i + 24)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(xv0 <= zero, zero, dv0), mut pool.f32_slab, dst.base + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(xv1 <= zero, zero, dv1), mut pool.f32_slab, dst.base + i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(xv2 <= zero, zero, dv2), mut pool.f32_slab, dst.base + i + 16)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(xv3 <= zero, zero, dv3), mut pool.f32_slab, dst.base + i + 24)
+        i += 32
+    }
+    while i + 8 <= n {
+        let xv = std.simd.f32x8.load_slice(pool.f32_slab, xb + i)
+        let dv = std.simd.f32x8.load_slice(pool.f32_slab, db + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(xv <= zero, zero, dv), mut pool.f32_slab, dst.base + i)
+        i += 8
+    }
     while i < n {
         if !(pool.f32_slab[xb + i] <= 0.0) {
             pool.f32_slab[dst.base + i] = pool.f32_slab[db + i]
@@ -437,7 +459,29 @@ priv fn vjp_relu_f64(
     let dst = bloodspark.storage.pool_alloc_f64(mut pool, n)
     let xb = x_span.base + xc.layout.offset
     let db = d_span.base + dc.layout.offset
+    let zero = std.simd.f64x4.splat(0.0)
     let i: u64 = 0
+    while i + 16 <= n {
+        let xv0 = std.simd.f64x4.load_slice(pool.f64_slab, xb + i)
+        let xv1 = std.simd.f64x4.load_slice(pool.f64_slab, xb + i + 4)
+        let xv2 = std.simd.f64x4.load_slice(pool.f64_slab, xb + i + 8)
+        let xv3 = std.simd.f64x4.load_slice(pool.f64_slab, xb + i + 12)
+        let dv0 = std.simd.f64x4.load_slice(pool.f64_slab, db + i)
+        let dv1 = std.simd.f64x4.load_slice(pool.f64_slab, db + i + 4)
+        let dv2 = std.simd.f64x4.load_slice(pool.f64_slab, db + i + 8)
+        let dv3 = std.simd.f64x4.load_slice(pool.f64_slab, db + i + 12)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(xv0 <= zero, zero, dv0), mut pool.f64_slab, dst.base + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(xv1 <= zero, zero, dv1), mut pool.f64_slab, dst.base + i + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(xv2 <= zero, zero, dv2), mut pool.f64_slab, dst.base + i + 8)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(xv3 <= zero, zero, dv3), mut pool.f64_slab, dst.base + i + 12)
+        i += 16
+    }
+    while i + 4 <= n {
+        let xv = std.simd.f64x4.load_slice(pool.f64_slab, xb + i)
+        let dv = std.simd.f64x4.load_slice(pool.f64_slab, db + i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(xv <= zero, zero, dv), mut pool.f64_slab, dst.base + i)
+        i += 4
+    }
     while i < n {
         if !(pool.f64_slab[xb + i] <= 0.0) {
             pool.f64_slab[dst.base + i] = pool.f64_slab[db + i]

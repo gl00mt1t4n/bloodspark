@@ -218,6 +218,48 @@ priv fn gen_vals_f32(n: u64, seed: u64) -> Vec<f32> {
     v
 }
 
+test "vectorized vjp_relu matches scalar zero and NaN contract (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 1024, 1024)
+
+    let x32v = gen_vals_f32(33, 31)
+    x32v[3] = 0.0
+    x32v[5] = std.f32.NAN
+    x32v[7] = -0.0
+    let d32v = gen_vals_f32(33, 32)
+    d32v[5] = 3.25
+    let x32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [33], x32v)?
+    let d32 = bloodspark.tensor.tensor_from_slice_f32(mut pool, [33], d32v)?
+    let dx32 = vjp_relu(mut pool, x32, d32)?
+    let x32d = bloodspark.tensor.tensor_data_f32(pool, x32)?
+    let d32d = bloodspark.tensor.tensor_data_f32(pool, d32)?
+    let dx32d = bloodspark.tensor.tensor_data_f32(pool, dx32)?
+    let i32: u64 = 0
+    while i32 < 33 {
+        let want = if !(x32d[i32] <= 0.0) { d32d[i32] } else { 0.0 }
+        assert dx32d[i32] == want
+        i32 += 1
+    }
+
+    let x64v = gen_vals_f64(17, 33)
+    x64v[3] = 0.0
+    x64v[5] = std.f64.NAN
+    x64v[7] = -0.0
+    let d64v = gen_vals_f64(17, 34)
+    d64v[5] = 3.25
+    let x64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [17], x64v)?
+    let d64 = bloodspark.tensor.tensor_from_slice_f64(mut pool, [17], d64v)?
+    let dx64 = vjp_relu(mut pool, x64, d64)?
+    let x64d = bloodspark.tensor.tensor_data_f64(pool, x64)?
+    let d64d = bloodspark.tensor.tensor_data_f64(pool, d64)?
+    let dx64d = bloodspark.tensor.tensor_data_f64(pool, dx64)?
+    let i64: u64 = 0
+    while i64 < 17 {
+        let want = if !(x64d[i64] <= 0.0) { d64d[i64] } else { 0.0 }
+        assert dx64d[i64] == want
+        i64 += 1
+    }
+}
+
 // dx = p * (dy - sum_axis(dy * p))
 priv fn check_vjp_softmax_f64(dy: [f64], p: [f64], dx: [f64], outer: u64, cols: u64, inner: u64) {
     let o: u64 = 0
