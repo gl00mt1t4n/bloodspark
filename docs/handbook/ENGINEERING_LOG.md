@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — Balanced Doc Trim & Handbook Drift Fixes
+- Docs-only: removed the hardcoded `247` public-API count and the `0001`–`0005` ADR range from the handbook and docs index so they stop drifting; the `examples/` row now lists all four examples (`regression`, `mnist`, `vit_mnist`, `tiny_gpt`); `ARCHITECTURE.md` lists the current `src/ops/` and `src/nn/` namespaces (`norm`, `embedding`, `attention`, `sdpa`, `transformer`, `mask`, `sample`, `shape`).
+- `SOURCERY.md` test-placement rule now matches `AGENTS.md` invariant 2 (tests live under `tests/`). `src/README.md` is a 3-link pointer to `ARCHITECTURE.md`, `lib.blood`, and `tests/unit/` instead of a duplicate subsystem table. `CODE_OF_CONDUCT.md` trimmed from the full Contributor Covenant text to the core pledge, standards, and reporting path.
+
 ### 2027-01-02 — README Trim, Arena Lifecycle Diagram, Example Proofs Moved
 - Docs-only: the README training loop drops its `git clone` / `blood run` block (the setup moved into `examples/README.md`). A colored Mermaid diagram at the top of `## How it works` shows the arena lifecycle: `pool_mark` for weights and optimizer state, forward and loss above the mark, backward onto the tape, in-place optimizer step, then `pool_reset(mark)` in `O(1)`.
 - The `## Transformers (v0.2)` section is removed from the README. Its ViT MNIST (`97.31%`, `119.49 s`, `50.52 MB`, `284 KB` `BSPK`) and Tiny Char GPT (`train_loss 4.17 -> 1.888`, `val_loss=2.022`, `27.45 s`, `97.59 MB`, `312 KB` `BSPK`) proof rows and run commands already lived in `examples/README.md`; that file now carries the clone setup block for all four examples.

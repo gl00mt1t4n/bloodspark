@@ -13,7 +13,7 @@ Authoritative review checklist for `sourcery-ai[bot]` on BloodSpark pull request
 - **Generational & bounds safety:** Every `StorageId`, `StorageMark`, `Tape`/`Var`, and `GradStore` lookup in `src/core/storage.blood` and `src/autograd/tape.blood` must enforce `epoch`/`gen` checks. Flag unchecked `u64` index/stride arithmetic in `src/core/layout.blood`.
 
 ## 3. External `.Git` Consumer Hygiene & Capabilities (`lib.blood`, `src/`)
-- **No `verify` or `std.dbg` in library files:** Downstream `.Git` consumers compile BloodSpark with `caps: [.Fs, .Random]` and skip `test_deps`. Flag any `test` block using `verify` or `std.dbg` inside `lib.blood` or any non-`*_tests.blood` file under `src/`. All tests belong in sibling `*_tests.blood` files or `tests/`.
+- **No `verify` or `std.dbg` in library files:** Downstream `.Git` consumers compile BloodSpark with `caps: [.Fs, .Random]` and skip `test_deps`. Flag any `test` block using `verify` or `std.dbg` inside `lib.blood` or `src/`. All tests live under `tests/` (`tests/unit/<subsys>/*_tests.blood` for module unit tests).
 - **Explicit capabilities & typed errors:** Pure tensor math and autograd take **no** host capabilities (`std.sys.Fs`, `std.sys.Stdio`, `std.sys.Random`), except APIs that inherently require randomness (random tensor constructors / layer initializers). `needs { std.sys.Fs }` is confined to `src/io/`, and `src/nn/` takes no host capabilities. Propagate typed `fails { ... }` errors with zero silent catch-all arms (`lint[silent_catch]`; `blood lint` must report `0` findings).
 
 ## 4. Numerical Fidelity, Serialization & Testing (`src/ops/`, `src/io/`, `tests/`, `scripts/parity/`)

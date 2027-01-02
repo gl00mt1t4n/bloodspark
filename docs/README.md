@@ -19,6 +19,6 @@
 | :--- | :--- |
 | [**Engineering Handbook**](./handbook/README.md) | Repository map, invariants, change playbook, governance, and engineering log |
 | [**Architecture Overview**](./handbook/ARCHITECTURE.md) | Subsystem boundaries, memory/autograd dataflow, and hard invariants |
-| [**Architecture Decision Records**](./adr/README.md) | Rationale behind major design choices (`0001`–`0005`) |
+| [**Architecture Decision Records**](./adr/README.md) | Rationale behind major design choices |
 | [**Benchmarks**](../benchmarks/README.md) | Reproducible `1T` and end-to-end benchmarks vs. C, Rust, `candle`, NumPy, and PyTorch |
 | [**Contributing**](../CONTRIBUTING.md) | Prerequisites, PR checklist, and release verification commands |

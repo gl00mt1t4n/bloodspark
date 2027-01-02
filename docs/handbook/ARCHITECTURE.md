@@ -8,11 +8,11 @@ BloodSpark is a pure-Blood (`0.0.23`) N-D tensor, reverse-mode autograd, neural 
 
 | Path | Namespace(s) | Responsibility |
 | :--- | :--- | :--- |
-| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (`247` zero-overhead forwarding `pub fn`s) |
+| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (zero-overhead forwarding `pub fn`s) |
 | [`src/core/`](../../src/core/) | `bloodspark.{layout,storage,tensor,rng}` | Strided N-D `Layout`, generational `StoragePool` arena, `Tensor` views, deterministic `SeededRandom` |
-| [`src/ops/`](../../src/ops/) | `bloodspark.ops.{elemwise,unary,reduce,activation,matmul}` | Pure-Blood `std.simd` AVX2 compute kernels (`f32`/`f64`) plus general strided fallbacks |
+| [`src/ops/`](../../src/ops/) | `bloodspark.ops.{elemwise,unary,reduce,activation,matmul,mask,sample,shape}` | Pure-Blood `std.simd` AVX2 compute kernels (`f32`/`f64`) plus general strided fallbacks |
 | [`src/autograd/`](../../src/autograd/) | `bloodspark.autograd`, `bloodspark.autograd.{reduce_act,matmul_view}`, `bloodspark.gradcheck` | Pre-allocated Wengert `Tape`, `GradStore`, VJPs, and `f64` central finite-difference `gradcheck` |
-| [`src/nn/`](../../src/nn/) | `bloodspark.{nn,losses,optim}` | `Linear` (`linear_forward`, `linear_eval`), losses (`mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_indices`), `Sgd` & `AdamW` |
+| [`src/nn/`](../../src/nn/) | `bloodspark.{nn,losses,optim,norm,embedding,attention,sdpa,transformer}` | `Linear`, `LayerNorm`/`RMSNorm`, `Embedding`, `sdpa`/FlashAttention-2, `MultiHeadAttention`, `TransformerBlock`, losses, `Sgd` & `AdamW` |
 | [`src/io/`](../../src/io/) | `bloodspark.io` | Atomic SHA-256 verified `BSPK` v1 binary checkpoints (`needs { std.sys.Fs }`) |
 | [`tests/`](../../tests/) | `bloodspark.{api,integration,invariants,language,parity}.*` | Public API surface, end-to-end integration, manifest/law invariants, language feature tests, PyTorch/NumPy parity & property stress |
 | [`examples/`](../../examples/) | `bloodspark_examples.*` | Standalone `regression.blood`, `mnist.blood`, `vit_mnist.blood`, and `tiny_gpt.blood` programs consuming only `bloodspark.*` |
