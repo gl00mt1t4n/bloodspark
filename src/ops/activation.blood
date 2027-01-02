@@ -7,7 +7,7 @@ namespace bloodspark.ops.activation
 //   - Direct slab execution (`mut pool.f32_slab` / `mut pool.f64_slab`):
 //     0 intermediate copies and 0 heap allocations once StoragePool is warmed.
 //   - Contiguous SIMD fast-paths (`std.simd.f32x8` / `std.simd.f64x4`) for
-//     ReLU and innermost-axis Softmax / Log-Softmax (`reduce_max`, `mul`, `sub`).
+//     ReLU, Sigmoid, SiLU, and innermost-axis Softmax / Log-Softmax.
 //   - Numerically stable sigmoid, SiLU, softmax, and log-softmax: extreme
 //     inputs (`-100.0`, `100.0`, `[1000.0, 1001.0, 999.0]`) never overflow.
 //   - Division-free N-D strided odometer fallback for arbitrary layouts/axes.
@@ -50,6 +50,65 @@ pub fn simd_sigmoid_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let one = std.simd.f32x8.splat(1.0)
     let e = bloodspark.ops.unary.simd_exp_f32x8(std.simd.f32x8.neg(x))
     std.simd.f32x8.div(one, std.simd.f32x8.add(one, e))
+}
+
+// In-register 4-wide SIMD `exp(z)` for `z <= 0`, used by f64 sigmoid/SiLU.
+// The input is clamped to `[-40, 0]`: below `-40` the exact sigmoid/SiLU result
+// is within `2e-16` of zero, so returning zero preserves the `1e-12` f64 parity
+// contract (including `-inf`). Scaling by `1/256` keeps the Taylor argument small;
+// 4 `expm1` squarings plus 4 normal squarings reconstruct `exp(z)` without any
+// scalar libm calls or integer bit construction.
+priv fn simd_exp_neg_f64x4(z: simd<f64, 4>) -> simd<f64, 4> {
+    let lo = std.simd.f64x4.splat(-40.0)
+    let zc = std.simd.f64x4.max(z, lo)
+    let u = std.simd.f64x4.mul(zc, std.simd.f64x4.splat(0.00390625))
+
+    // Degree-13 Horner for `expm1(u) / u` on `[-0.15625, 0]`.
+    let p = std.simd.f64x4.splat(1.6059043836821613e-10)
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(2.08767569878681e-9))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(2.505210838544172e-8))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(2.755731922398589e-7))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(2.7557319223985893e-6))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(2.48015873015873e-5))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(1.984126984126984e-4))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(1.388888888888889e-3))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(8.333333333333333e-3))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(4.1666666666666664e-2))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(1.6666666666666667e-1))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(5.0e-1))
+    p = std.simd.f64x4.fma(p, u, std.simd.f64x4.splat(1.0))
+    let y = std.simd.f64x4.mul(u, p)
+
+    // 4 expm1 squarings: `(1 + y)^2 - 1 = y^2 + 2y` (avoids cancellation).
+    y = std.simd.f64x4.fma(y, y, std.simd.f64x4.add(y, y))
+    y = std.simd.f64x4.fma(y, y, std.simd.f64x4.add(y, y))
+    y = std.simd.f64x4.fma(y, y, std.simd.f64x4.add(y, y))
+    y = std.simd.f64x4.fma(y, y, std.simd.f64x4.add(y, y))
+
+    // 4 normal squarings on `t = 1 + y` (total power `2^8 = 256`).
+    let t = std.simd.f64x4.add(std.simd.f64x4.splat(1.0), y)
+    t = std.simd.f64x4.mul(t, t)
+    t = std.simd.f64x4.mul(t, t)
+    t = std.simd.f64x4.mul(t, t)
+    t = std.simd.f64x4.mul(t, t)
+
+    let res = std.simd.f64x4.select(z < lo, std.simd.f64x4.splat(0.0), t)
+    std.simd.f64x4.select(z == z, res, z)
+}
+
+// Branchless 4-wide SIMD sigmoid. Both branches use `e = exp(-abs(x))`, so the
+// exponential argument stays non-positive and overflow-free for every finite f64.
+priv fn simd_sigmoid_f64x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let one = std.simd.f64x4.splat(1.0)
+    let e = simd_exp_neg_f64x4(std.simd.f64x4.neg(std.simd.f64x4.abs(x)))
+    let denom = std.simd.f64x4.add(one, e)
+    let pos = std.simd.f64x4.div(one, denom)
+    let neg = std.simd.f64x4.div(e, denom)
+    std.simd.f64x4.select(x < std.simd.f64x4.splat(0.0), neg, pos)
+}
+
+priv fn simd_silu_f64x4(x: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.mul(x, simd_sigmoid_f64x4(x))
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +277,22 @@ pub fn cpu_sigmoid_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u6
 
 pub fn cpu_sigmoid_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64) {
     let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f64x4.load_slice(slab, src_off + i)
+        let v1 = std.simd.f64x4.load_slice(slab, src_off + i + 4)
+        let v2 = std.simd.f64x4.load_slice(slab, src_off + i + 8)
+        let v3 = std.simd.f64x4.load_slice(slab, src_off + i + 12)
+        std.simd.f64x4.store_slice(simd_sigmoid_f64x4(v0), mut slab, dst_off + i)
+        std.simd.f64x4.store_slice(simd_sigmoid_f64x4(v1), mut slab, dst_off + i + 4)
+        std.simd.f64x4.store_slice(simd_sigmoid_f64x4(v2), mut slab, dst_off + i + 8)
+        std.simd.f64x4.store_slice(simd_sigmoid_f64x4(v3), mut slab, dst_off + i + 12)
+        i += 16
+    }
+    while i + 4 <= n {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(simd_sigmoid_f64x4(v), mut slab, dst_off + i)
+        i += 4
+    }
     while i < n {
         slab[dst_off + i] = scalar_sigmoid_f64(slab[src_off + i])
         i += 1
@@ -495,6 +570,22 @@ pub fn cpu_silu_contig_f32(mut slab: [f32], src_off: u64, dst_off: u64, n: u64) 
 
 pub fn cpu_silu_contig_f64(mut slab: [f64], src_off: u64, dst_off: u64, n: u64) {
     let i: u64 = 0
+    while i + 16 <= n {
+        let v0 = std.simd.f64x4.load_slice(slab, src_off + i)
+        let v1 = std.simd.f64x4.load_slice(slab, src_off + i + 4)
+        let v2 = std.simd.f64x4.load_slice(slab, src_off + i + 8)
+        let v3 = std.simd.f64x4.load_slice(slab, src_off + i + 12)
+        std.simd.f64x4.store_slice(simd_silu_f64x4(v0), mut slab, dst_off + i)
+        std.simd.f64x4.store_slice(simd_silu_f64x4(v1), mut slab, dst_off + i + 4)
+        std.simd.f64x4.store_slice(simd_silu_f64x4(v2), mut slab, dst_off + i + 8)
+        std.simd.f64x4.store_slice(simd_silu_f64x4(v3), mut slab, dst_off + i + 12)
+        i += 16
+    }
+    while i + 4 <= n {
+        let v = std.simd.f64x4.load_slice(slab, src_off + i)
+        std.simd.f64x4.store_slice(simd_silu_f64x4(v), mut slab, dst_off + i)
+        i += 4
+    }
     while i < n {
         slab[dst_off + i] = scalar_silu_f64(slab[src_off + i])
         i += 1
@@ -985,24 +1076,22 @@ pub fn cpu_gelu_tanh_strided_f64(
 // wins over any finite value so softmax/log_softmax row max cannot swallow NaN.
 
 priv fn max_nan_f32(a: f32, b: f32) -> f32 {
-    if a != a || b != b {
-        return a + b
-    }
-    if a > b {
+    if a != a {
         a
-    } else {
+    } else if b != b {
         b
+    } else {
+        std.f32.max(a, b)
     }
 }
 
 priv fn max_nan_f64(a: f64, b: f64) -> f64 {
-    if a != a || b != b {
-        return a + b
-    }
-    if a > b {
+    if a != a {
         a
-    } else {
+    } else if b != b {
         b
+    } else {
+        std.f64.max(a, b)
     }
 }
 

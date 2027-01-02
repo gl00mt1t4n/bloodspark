@@ -156,6 +156,18 @@ test "public bloodspark.* ops, scalars, reductions, and activations" {
     let lsm = bloodspark.log_softmax(mut pool, b, 1)?
     assert bloodspark.invariants.helpers.approx_f64(bloodspark.get_f64(pool, sm, [0, 0])? + bloodspark.get_f64(pool, sm, [0, 1])?, 1.0, 1e-12)
     assert bloodspark.get_f64(pool, lsm, [0, 0])? < 0.0
+
+    let nan_rows = bloodspark.from_slice_f64(mut pool, [2, 3], [0.0, std.f64.NAN, 2.0, 0.0, 1.0, 2.0])?
+    let nan_sm = bloodspark.softmax(mut pool, nan_rows, 1)?
+    let nan_lsm = bloodspark.log_softmax(mut pool, nan_rows, 1)?
+    let nan_c: u64 = 0
+    while nan_c < 3 {
+        assert std.f64.is_nan(bloodspark.get_f64(pool, nan_sm, [0, nan_c])?)
+        assert std.f64.is_nan(bloodspark.get_f64(pool, nan_lsm, [0, nan_c])?)
+        assert std.f64.is_finite(bloodspark.get_f64(pool, nan_sm, [1, nan_c])?)
+        assert std.f64.is_finite(bloodspark.get_f64(pool, nan_lsm, [1, nan_c])?)
+        nan_c += 1
+    }
 }
 
 test "public bloodspark.* autograd lifecycle and var_* wrappers" {

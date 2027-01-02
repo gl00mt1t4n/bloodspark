@@ -189,6 +189,92 @@ test "cat2 typed errors: DtypeMismatch, ShapeMismatch, AxisOutOfBounds" {
     assert saw_scalar == true
 }
 
+test "cat2 empty outputs validate storage and unit-view shape ops stay zero-copy" {
+    let pool = bloodspark.storage.pool_with_capacity(64, 256, 512)
+
+    // Empty output from a zero non-axis dimension: [0, 2] + [0, 1] -> [0, 3]
+    let e2 = bloodspark.tensor.tensor_zeros_f64(mut pool, [0, 2])?
+    let e1 = bloodspark.tensor.tensor_zeros_f64(mut pool, [0, 1])?
+    let ec = bloodspark.ops.shape.cat2(mut pool, e2, e1, 1)?
+    assert ec.layout.rank == 2 && ec.layout.shape[0] == 0 && ec.layout.shape[1] == 3
+    assert ec.layout.numel == 0 && ec.layout.contiguous
+
+    // A one-element sliced view at a non-zero storage offset still reads the right element.
+    let base = bloodspark.tensor.tensor_from_slice_f64(mut pool, [2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let row = bloodspark.tensor.tensor_slice(base, 0, 1, 1, 1)?
+    let one = bloodspark.tensor.tensor_slice(row, 1, 2, 1, 1)?
+    assert one.layout.numel == 1 && one.layout.offset == 5
+
+    // unsqueeze/squeeze round-trips are descriptor-only: same storage, no arena growth.
+    let view_mark = bloodspark.storage.pool_mark(pool)
+    let one_u = bloodspark.tensor.tensor_unsqueeze(one, 1)?
+    let one_s = bloodspark.tensor.tensor_squeeze(one_u, 1)?
+    assert one_s.id == base.id && one_s.layout.numel == 1
+
+    // Zero-length views and unsqueeze at the valid end boundary are zero-copy too.
+    let empty_v = bloodspark.tensor.tensor_slice(base, 0, 0, 0, 1)?
+    let empty_u = bloodspark.tensor.tensor_unsqueeze(empty_v, 1)?
+    let empty_s = bloodspark.tensor.tensor_squeeze(empty_u, 1)?
+    assert empty_s.id == base.id && empty_s.layout.numel == 0
+    let tail_u = bloodspark.tensor.tensor_unsqueeze(one_s, one_s.layout.rank)?
+    assert tail_u.id == base.id && tail_u.layout.rank == 3
+    assert bloodspark.storage.pool_mark(pool) == view_mark
+
+    let saw_unsqueeze_axis: bool = try {
+        let _ = bloodspark.tensor.tensor_unsqueeze(one_s, 3)?
+        false
+    } catch {
+        bloodspark.layout.AxisOutOfBounds { axis, rank } => axis == 3 && rank == 2
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_unsqueeze_axis == true
+
+    let cc = bloodspark.ops.shape.cat2(mut pool, one_s, one_s, 1)?
+    assert cc.layout.shape[0] == 1 && cc.layout.shape[1] == 2
+    assert bloodspark.tensor.tensor_data_f64(pool, cc)? == [6.0, 6.0]
+
+    // Tensor-level squeeze errors are typed and leave the arena untouched.
+    let error_mark = bloodspark.storage.pool_mark(pool)
+    let saw_nonunit: bool = try {
+        let _ = bloodspark.tensor.tensor_squeeze(base, 0)?
+        false
+    } catch {
+        bloodspark.layout.CannotSqueezeNonUnitDim { axis, dim } => axis == 0 && dim == 2
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+    }
+    assert saw_nonunit == true
+
+    let saw_axis: bool = try {
+        let _ = bloodspark.tensor.tensor_squeeze(base, 2)?
+        false
+    } catch {
+        bloodspark.layout.AxisOutOfBounds { axis, rank } => axis == 2 && rank == 2
+        bloodspark.layout.CannotSqueezeNonUnitDim { .. } => false
+    }
+    assert saw_axis == true
+    assert bloodspark.storage.pool_mark(pool) == error_mark
+
+    // A stale zero-length input is still a stale storage handle: even an empty
+    // concatenation must not bypass the generational StorageId check.
+    let stale_mark = bloodspark.storage.pool_mark(pool)
+    let sz0 = bloodspark.tensor.tensor_zeros_f32(mut pool, [0])?
+    let sz1 = bloodspark.tensor.tensor_zeros_f32(mut pool, [0])?
+    bloodspark.storage.pool_reset(mut pool, stale_mark)
+    let after_reset_mark = bloodspark.storage.pool_mark(pool)
+    let saw_stale: bool = try {
+        let _ = bloodspark.ops.shape.cat2(mut pool, sz0, sz1, 0)?
+        false
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => true
+        bloodspark.storage.DtypeMismatch { .. } => false
+        bloodspark.layout.ShapeMismatch { .. } => false
+        bloodspark.layout.AxisOutOfBounds { .. } => false
+        bloodspark.layout.RankOverflow { .. } => false
+    }
+    assert saw_stale == true
+    assert bloodspark.storage.pool_mark(pool) == after_reset_mark
+}
+
 test "var_cat2 f64 gradcheck: axis 1 and broadcast [CLS] prepend" {
     let pool = bloodspark.storage.pool_with_capacity(256, 1024, 8192)
     let tape = bloodspark.autograd.tape_with_capacity(64)

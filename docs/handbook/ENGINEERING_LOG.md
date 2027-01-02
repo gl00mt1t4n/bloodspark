@@ -6,6 +6,22 @@
 
 ## Log
 
+### 2027-01-02 — AVX2 `f64x4` Sigmoid & SiLU Contiguous Kernels
+- `cpu_sigmoid_contig_f64` and `cpu_silu_contig_f64` (`src/ops/activation.blood`) now use 4x-unrolled `f64x4` SIMD plus a scalar tail. The shared branchless sigmoid kernel evaluates `exp(-abs(x))` with an in-register degree-13 Taylor/`expm1` squaring exp implementation, so finite inputs never overflow and `NaN` propagates; lanes below the `-40` saturation point return zero only where the exact result is already below `2e-16` (far inside the `1e-12` f64 parity contract).
+- `tests/unit/ops/activation_tests.blood` adds a dense signed sweep, every length `0..40` across the 16-lane/4-lane/scalar-tail boundaries, write-boundary checks, and `NaN`/`Inf` contiguous plus strided coverage. Observed dense-sweep max error vs the prior scalar reference is `3.33e-16` for sigmoid and `1.78e-15` for SiLU.
+- Paired direct-kernel microbenchmark (`512x512 f64`, 5 alternating before/after runs, median of medians): sigmoid `939.05 µs -> 338.93 µs` (`-63.9%`, `2.77x`); SiLU `982.13 µs -> 355.82 µs` (`-63.8%`, `2.76x`). The `benchmarks/run.py ops` before/after control run does not contain f64 sigmoid/SiLU rows (its rows are f32); untouched-row movement was noise in both directions (`exp_262k` `245.63 -> 251.90 µs`, `softmax_512` `204.79 -> 214.06 µs`, `matmul_512` `2062.84 -> 1973.12 µs`).
+- Verified targeted `blood test tests/unit/ops/activation_tests.blood`: `22/22` passed; live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL` (`sigmoid` `16/16`, `silu` `16/16`); `./scripts/verify_release.sh --fast`: passed with `288/288` tests and `0` lint findings.
+
+### 2027-01-02 — Exact Reduce-Style NaN Max Helpers in Softmax
+- `max_nan_f32` / `max_nan_f64` in `src/ops/activation.blood` now mirror `reduce.blood` exactly: a NaN operand is returned unchanged, and finite operands use IEEE-754-2019 `std.f32.max` / `std.f64.max` (`maximumNumber`, including signed-zero ordering) instead of synthesizing NaN with addition and using a manual finite compare. SIMD row-max helpers already used the same NaN-select contract.
+- Regression coverage now exercises NaN payload/order and signed-zero helper behavior, scalar-only contiguous rows below both SIMD widths, transposed non-contiguous inner-axis views, and the flat public `bloodspark.softmax` / `bloodspark.log_softmax` wrappers. Unpoisoned rows are asserted finite in every case.
+- Verified targeted `blood test tests/unit/ops/activation_tests.blood tests/api/public_surface_tests.blood` (`35/35`) and `./scripts/verify_release.sh --fast` (`288/288` tests, `0` lint findings).
+
+### 2027-01-02 — `cat2` Empty-Output Storage Validation & Shape View Edge Tests
+- `src/ops/shape.blood` now resolves both inputs before the empty-output fast path, so empty concatenations follow the same generational `StorageId` / dtype validation as non-empty concatenations. Valid empty results still return before outer/inner chunk arithmetic, and the non-empty path reuses the same resolved slab bases.
+- `tests/unit/ops/shape_tests.blood` adds regression coverage for zero-non-axis-dimension outputs, stale zero-length inputs after `pool_reset` (typed `InvalidStorageId` with no arena growth), one-element non-zero-offset slices, zero-length views, valid end-boundary `unsqueeze`, `AxisOutOfBounds`, `CannotSqueezeNonUnitDim`, and descriptor-only zero-copy id/arena preservation.
+- Targeted verification: `blood test tests/unit/ops/shape_tests.blood`: `8/8` passed.
+
 ### 2027-01-02 — Preserve `needs { ... }` Clauses in `api.golden`
 - Updated `scripts/check_api_golden.py` to match both `needs` and `fails` effect clauses (`EFFECT_BEFORE_BRACE_RE`, retaining `FAILS_BEFORE_BRACE_RE` as an alias for `gen_api_docs.py`) so `extract_pub_fn_signature` does not truncate signatures at the `{` of `needs { ... }`.
 - Regenerated `tests/invariants/api.golden` (`38` updated lines across `676` public functions) and added unit tests in `scripts/test_governance_checks.py` covering `needs`, `fails`, and combined `needs ... fails ...` signatures.
