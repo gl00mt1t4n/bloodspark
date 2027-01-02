@@ -3,6 +3,39 @@
 All notable changes to **BloodSpark** are documented in this file.
 This project follows pre-`1.0` [Semantic Versioning](https://semver.org/) (`0.MINOR.PATCH`).
 
+## [0.3.0](https://github.com/gl00mt1t4n/bloodspark/compare/v0.2.0...v0.3.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** make tensor_clone independent contiguous copy and rename descriptor copy to tensor_alias ([#63](https://github.com/gl00mt1t4n/bloodspark/issues/63))
+
+### Features
+
+* **core:** make tensor_clone independent contiguous copy and rename descriptor copy to tensor_alias ([#63](https://github.com/gl00mt1t4n/bloodspark/issues/63)) ([87aa532](https://github.com/gl00mt1t4n/bloodspark/commit/87aa532339f7c2020fb24a49f7811f7684f78791))
+* **core:** rollup Devin fixes, tests, and SIMD ReLU bwd ([#60](https://github.com/gl00mt1t4n/bloodspark/issues/60)-[#65](https://github.com/gl00mt1t4n/bloodspark/issues/65)) ([#69](https://github.com/gl00mt1t4n/bloodspark/issues/69)) ([98ccd73](https://github.com/gl00mt1t4n/bloodspark/commit/98ccd734fcf9d6ca534ba18f05a3658353dad9d6))
+* **cuda:** PTX kernel loader, fused RMSNorm/GELU/softmax, and Arc 1 seam (G1.2) ([#55](https://github.com/gl00mt1t4n/bloodspark/issues/55)) ([9f8e921](https://github.com/gl00mt1t4n/bloodspark/commit/9f8e921c740436f39bd3e2d04f06e70915eace6c))
+* **cuda:** standalone bloodspark-cuda FFI, GpuPool VRAM arena, and cuBLAS GEMM (G1.1) ([#54](https://github.com/gl00mt1t4n/bloodspark/issues/54)) ([245c90f](https://github.com/gl00mt1t4n/bloodspark/commit/245c90ff1d96fadae073091a309f57c02f9035f2))
+* **cuda:** update standalone bloodspark-cuda 4x A100 package ([#84](https://github.com/gl00mt1t4n/bloodspark/issues/84)) ([d7183c5](https://github.com/gl00mt1t4n/bloodspark/commit/d7183c5ccc24750fd392b1e2f27d617181226ee7))
+
+
+### Bug Fixes
+
+* **docs:** remove private leaks, stale COVERAGE P0, and CONTRIBUTING gap ([#70](https://github.com/gl00mt1t4n/bloodspark/issues/70)) ([941e0b2](https://github.com/gl00mt1t4n/bloodspark/commit/941e0b2a94aa1bddfd2baa9593adf06e988c536e))
+* **scripts:** preserve needs clauses in api.golden signatures ([#76](https://github.com/gl00mt1t4n/bloodspark/issues/76)) ([61e3716](https://github.com/gl00mt1t4n/bloodspark/commit/61e3716fa4c8b5d06414048c33f92662afed0ac6))
+
+
+### Performance Improvements
+
+* **autograd:** collapse 3D Linear backward dW to single GEMM ([#51](https://github.com/gl00mt1t4n/bloodspark/issues/51)) ([cffe30a](https://github.com/gl00mt1t4n/bloodspark/commit/cffe30a77292b542f6c343abac251dcd52fb7952))
+* **autograd:** fuse vjp_softmax and vjp_log_softmax SIMD kernels ([#48](https://github.com/gl00mt1t4n/bloodspark/issues/48)) ([b715188](https://github.com/gl00mt1t4n/bloodspark/commit/b715188c55755e038debf872d0e2c5a97f6d17e0))
+* **nn:** 2x-unroll AdamW SIMD kernels and add weight_decay==0 fast-path ([#46](https://github.com/gl00mt1t4n/bloodspark/issues/46)) ([7a9a36d](https://github.com/gl00mt1t4n/bloodspark/commit/7a9a36df2e1604ff671bb685d8e1bf637fa9f405))
+* **nn:** add vectorized FlashAttention-2 SDPA with SdpaBackend ([#56](https://github.com/gl00mt1t4n/bloodspark/issues/56)) ([392e4e8](https://github.com/gl00mt1t4n/bloodspark/commit/392e4e8add9a5ea5ab9168c5763a28f317d38013))
+* **nn:** in-place bias epilogue for Linear forward and eval ([#52](https://github.com/gl00mt1t4n/bloodspark/issues/52)) ([1893ace](https://github.com/gl00mt1t4n/bloodspark/commit/1893aced0e3736bed0bd7a89d49bca10c5aaac5b))
+* **ops:** block 6x16 GEMM kernel with B/A panel packing ([#49](https://github.com/gl00mt1t4n/bloodspark/issues/49)) ([9180b5c](https://github.com/gl00mt1t4n/bloodspark/commit/9180b5c4dea87193f99c1f6b1988e97f617226c9))
+* **ops:** f64 sigmoid/silu SIMD, softmax NaN max, and empty cat2 validation ([#77](https://github.com/gl00mt1t4n/bloodspark/issues/77)) ([414612d](https://github.com/gl00mt1t4n/bloodspark/commit/414612d1f4ee44edb806ccd47ad749d0c4faddba))
+* **ops:** zero-copy NT/TN f64 GEMM fast path ([#50](https://github.com/gl00mt1t4n/bloodspark/issues/50)) ([f94ff66](https://github.com/gl00mt1t4n/bloodspark/commit/f94ff661431ed935fa7a56ea847eb9fdb13f211e))
+
 ## [0.2.0](https://github.com/gl00mt1t4n/bloodspark/compare/v0.1.3...v0.2.0) (2026-12-31)
 
 

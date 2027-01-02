@@ -3,7 +3,7 @@
 > [!NOTE]
 > Auto-generated from [`lib.blood`](../lib.blood) by `python3 scripts/gen_api_docs.py --update`. Do not edit by hand.
 
-Flat root public API reference for `v0.2.0` (253 functions across 13 sections). For PyTorch parity status and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md). <!-- x-release-please-version -->
+Flat root public API reference for `v0.3.0` (253 functions across 13 sections). For PyTorch parity status and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md). <!-- x-release-please-version -->
 
 ## Table of Contents
 
