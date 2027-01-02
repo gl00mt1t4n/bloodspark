@@ -17,5 +17,11 @@ labels: question
 ## Alternatives Considered
 <!-- Other approaches and why they were rejected. -->
 
+## Acceptance Criteria
+<!-- Observable, testable conditions that make this done (for example, a parity tolerance, a benchmark delta, or a named test). -->
+
+## Non-Goals
+<!-- What this proposal deliberately does not cover. -->
+
 ## Parity & Verification Plan
 <!-- Which PyTorch/NumPy reference op this matches, and which tests or benchmarks will prove it. -->

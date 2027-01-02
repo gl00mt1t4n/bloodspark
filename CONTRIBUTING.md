@@ -5,7 +5,13 @@ Thanks for helping. BloodSpark is a pre-`1.0` tensor, autograd, and neural netwo
 ## Prerequisites
 
 - [Blood `0.0.23`](https://blood-lang.org) (`blood -V` should report it) and Clang 16+
-- Optional, only for comparison benchmarks: Python 3 (`numpy`, `torch`) and Rust (`cargo`). See [`benchmarks/README.md`](./benchmarks/README.md) for setup.
+- Optional, only for comparison benchmarks: Python 3 (`numpy`, `torch`) and Rust (`cargo`). Set up the benchmark environment once:
+
+  ```sh
+  python3 -m venv benchmarks/.venv && benchmarks/.venv/bin/pip install numpy torch
+  ```
+
+  See [`benchmarks/README.md`](./benchmarks/README.md) for the full suites.
 
 The pinned Blood version is kept in sync across CI and docs and checked by `python3 scripts/check_toolchain_sync.py`.
 
