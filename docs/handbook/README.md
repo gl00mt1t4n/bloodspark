@@ -16,10 +16,10 @@ Start here to navigate the BloodSpark repository, understand its architecture an
 
 | Path | Role | Index / Entry |
 | :--- | :--- | :--- |
-| `lib.blood` | Flat root public API (`bloodspark.*`, `247` forwarding `pub fn`s) | [`../../lib.blood`](../../lib.blood) |
+| `lib.blood` | Flat root public API (`bloodspark.*` forwarding `pub fn`s) | [`../../lib.blood`](../../lib.blood) |
 | `src/` | Pure-Blood runtime library (`core/`, `ops/`, `autograd/`, `nn/`, `io/`) | [`../../src/README.md`](../../src/README.md) |
 | `tests/` | Cross-module suites (`api/`, `integration/`, `invariants/`, `language/`, `parity/`) | [`../../tests/invariants/manifest.blood`](../../tests/invariants/manifest.blood) |
-| `examples/` | Standalone runnable pure-Blood programs (`regression`, `mnist`) | [`../../examples/README.md`](../../examples/README.md) |
+| `examples/` | Standalone runnable pure-Blood programs (`regression`, `mnist`, `vit_mnist`, `tiny_gpt`) | [`../../examples/README.md`](../../examples/README.md) |
 | `benchmarks/` | Reproducible `1T` & end-to-end benchmarks (Blood, C, Rust, `candle`, NumPy, PyTorch) | [`../../benchmarks/README.md`](../../benchmarks/README.md) |
 | `scripts/` | Release gate (`verify_release.sh`), API golden check, PyTorch coverage check (`check_coverage.py`), live PyTorch differential harness | [`../../scripts/verify_release.sh`](../../scripts/verify_release.sh) |
 | `docs/` | User docs ([`README.md`](../README.md), [`getting-started.md`](../getting-started.md), [`api-reference.md`](../api-reference.md)), Engineering Handbook (`handbook/`), ADRs (`adr/`), PyTorch coverage ledger ([`COVERAGE.md`](../COVERAGE.md)), roadmap | [`../README.md`](../README.md) |
