@@ -8,14 +8,14 @@ BloodSpark is a pure-Blood (`0.0.23`) N-D tensor, reverse-mode autograd, neural 
 
 | Path | Namespace(s) | Responsibility |
 | :--- | :--- | :--- |
-| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (`168` zero-overhead forwarding `pub fn`s) |
+| [`lib.blood`](../../lib.blood) | `bloodspark` | Flat root public API (`247` zero-overhead forwarding `pub fn`s) |
 | [`src/core/`](../../src/core/) | `bloodspark.{layout,storage,tensor,rng}` | Strided N-D `Layout`, generational `StoragePool` arena, `Tensor` views, deterministic `SeededRandom` |
 | [`src/ops/`](../../src/ops/) | `bloodspark.ops.{elemwise,unary,reduce,activation,matmul}` | Pure-Blood `std.simd` AVX2 compute kernels (`f32`/`f64`) plus general strided fallbacks |
 | [`src/autograd/`](../../src/autograd/) | `bloodspark.autograd`, `bloodspark.autograd.{reduce_act,matmul_view}`, `bloodspark.gradcheck` | Pre-allocated Wengert `Tape`, `GradStore`, VJPs, and `f64` central finite-difference `gradcheck` |
 | [`src/nn/`](../../src/nn/) | `bloodspark.{nn,losses,optim}` | `Linear` (`linear_forward`, `linear_eval`), losses (`mse_loss`, `l1_loss`, `huber_loss`, `smooth_l1_loss`, `cross_entropy_indices`), `Sgd` & `AdamW` |
 | [`src/io/`](../../src/io/) | `bloodspark.io` | Atomic SHA-256 verified `BSPK` v1 binary checkpoints (`needs { std.sys.Fs }`) |
 | [`tests/`](../../tests/) | `bloodspark.{api,integration,invariants,language,parity}.*` | Public API surface, end-to-end integration, manifest/law invariants, language feature tests, PyTorch/NumPy parity & property stress |
-| [`examples/`](../../examples/) | `bloodspark_examples.*` | Standalone `regression.blood` and `mnist.blood` programs consuming only `bloodspark.*` |
+| [`examples/`](../../examples/) | `bloodspark_examples.*` | Standalone `regression.blood`, `mnist.blood`, `vit_mnist.blood`, and `tiny_gpt.blood` programs consuming only `bloodspark.*` |
 | [`benchmarks/`](../../benchmarks/) | `bloodspark_bench.*`, `neural_shader_bench.*` + external harnesses | `1T` strict IEEE-754 micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`), MNIST, and neural-shader MLPs |
 | [`scripts/`](../../scripts/) | — | `verify_release.sh`, `check_api_golden.py`, and `parity/` (`diff_pytorch.py` + `runner.blood`) |
 
@@ -79,7 +79,7 @@ These invariants are non-negotiable and mechanically checked by `blood check`, `
 - Downstream packages depend on BloodSpark via `.Git` (`caps: [.Fs, .Random]`).
 - Blood skips `test_deps` (`verify`) for external dependencies and rejects `std.dbg` inside non-test library files (`dbg_in_external`).
 - **Rule:** Never place `test` blocks using `verify` or any `std.dbg` calls inside `lib.blood` or `src/`. Place all unit/property tests under `tests/` (`tests/unit/<subsys>/*_tests.blood` for module unit tests).
-- Verified on every run by `./scripts/verify_release.sh` step `[4/6]`.
+- Enforced by `./scripts/verify_release.sh` step `[7/7]` (external consumer smoke): it builds a temporary package that depends on BloodSpark via `.Git`, so Blood compiles the library under the external-package rules above.
 
 ### 3.5 IEEE-754 `NaN` Propagation vs. Strict Typed Errors
 - See [ADR 0003](../adr/0003-strict-typed-errors-over-silent-nan.md).

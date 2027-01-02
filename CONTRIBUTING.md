@@ -9,8 +9,8 @@
 
 ## Pull Request Checklist
 
-1. **Follow the [Change Playbook](./docs/handbook/CHANGE_PLAYBOOK.md)** and add or update tests in sibling `src/**/*_tests.blood` files or `tests/` (never place `verify` or `std.dbg` inside `lib.blood` or non-test `src/**/*.blood` files).
-2. **Run the deterministic release gate** and ensure all 6 checks pass with `0` lint findings:
+1. **Follow the [Change Playbook](./docs/handbook/CHANGE_PLAYBOOK.md)** and add or update tests under `tests/` (`tests/unit/**` module unit tests, `tests/api/**`, `tests/integration/**`, `tests/parity/**`, `tests/invariants/**` invariants and manifest, `tests/language/**`), never in `src/**` (never place `verify` or `std.dbg` inside `lib.blood` or `src/**/*.blood`).
+2. **Run the deterministic release gate** and ensure all 7 checks pass with `0` lint findings:
    ```sh
    ./scripts/verify_release.sh
    ```

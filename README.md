@@ -99,10 +99,8 @@ End-to-end proofs, each run natively with `--release` on 1 CPU thread, with ever
 
 | | |
 | :--- | :--- |
-| **Works today (`v0.2.0`)** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints | <!-- x-release-please-version -->
-| **Landed on `main` (`v0.2` Transformers)** | `RMSNorm`, `LayerNorm`, `GELU`, `Embedding`, causal masking, `sdpa`, `MultiHeadAttention`, Pre-Norm `TransformerBlock`, ViT on MNIST, Tiny Char GPT |
-| **In progress** | Multi-core CPU dispatch, `safetensors` |
-| **Not supported yet** | `Conv2d` / CNN layers, GPU backends, low-precision & integer tensors (`f16`, `bf16`, `int64`, `bool`) |
+| **Shipped in `v0.2.0`** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints, `RMSNorm`, `LayerNorm`, `GELU`, `Embedding`, causal masking, `sdpa`, `MultiHeadAttention`, Pre-Norm `TransformerBlock`, ViT on MNIST, Tiny Char GPT | <!-- x-release-please-version -->
+| **Planned (`v0.3`–`v0.4`)** | `v0.3`: `Conv2d` / CNN layers, pooling, `BatchNorm`, `Dropout`, RoPE / GQA, low-precision & integer tensors. `v0.4`: multi-core CPU dispatch, `safetensors`, GPU backends. See [Roadmap](./docs/roadmap.md) |
 
 See the CI-verified [PyTorch Coverage Ledger](./docs/COVERAGE.md) for every op's exact status and missing PyTorch kwargs.
 

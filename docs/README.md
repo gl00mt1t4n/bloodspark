@@ -9,9 +9,9 @@
 | :--- | :--- |
 | [**Getting Started**](./getting-started.md) | Installation, core mental model (`StoragePool`, `Tensor`, `Tape`, `GradStore`), capabilities, and a complete zero-allocation training loop |
 | [**API Reference**](./api-reference.md) | Task-grouped cheat sheet of the flat `bloodspark.*` root API (`lib.blood`) |
-| [**Examples**](../examples/README.md) | Runnable pure-Blood programs (linear/nonlinear regression, 5-epoch MNIST MLP, `BSPK` checkpoints) |
-| [**PyTorch Coverage Ledger**](./COVERAGE.md) | CI-verified matrix of every op (`SHIPPED` / `PARTIAL` / `NEEDED-V0.2` / `DEFERRED`) and exact differences from PyTorch |
-| [**Roadmap & Limitations**](./roadmap.md) | Current boundaries, remaining `1T` kernel gaps, and planned milestones (`v0.2`–`v0.4`) |
+| [**Examples**](../examples/README.md) | Runnable pure-Blood programs (linear/nonlinear regression, 5-epoch MNIST MLP, ViT on MNIST, Tiny Char GPT, `BSPK` checkpoints) |
+| [**PyTorch Coverage Ledger**](./COVERAGE.md) | CI-verified matrix of every op (`SHIPPED` / `PARTIAL` / `DEFERRED`) and exact differences from PyTorch |
+| [**Roadmap & Limitations**](./roadmap.md) | Shipped `v0.2.0` surface, remaining `1T` kernel gaps, and planned milestones (`v0.3`–`v0.4`) |
 
 ## Architecture & Contributing
 
