@@ -36,7 +36,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer, [@gl00mt1t4n](https://github.com/gl00mt1t4n), or privately through a [GitHub security advisory](https://github.com/gl00mt1t4n/bloodspark/security/advisories/new). All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately through [GitHub's report form](https://github.com/contact/report-abuse), which reaches GitHub's trust and safety team. Do not report conduct concerns in public issues, pull requests, or discussions. Security vulnerabilities are a separate process; see [SECURITY.md](./SECURITY.md). All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the reporter of any incident.
 
