@@ -337,7 +337,7 @@ pub fn embedding_from_weight(weight: bloodspark.tensor.Tensor) -> Embedding fail
     if rank != 2 || vocab_size == 0 || embed_dim == 0 {
         fail InvalidEmbeddingShape { vocab_size, embed_dim, rank }
     }
-    Embedding { weight: bloodspark.tensor.tensor_clone(weight), vocab_size, embed_dim }
+    Embedding { weight: bloodspark.tensor.tensor_alias(weight), vocab_size, embed_dim }
 }
 
 pub fn embedding_bind(
@@ -421,7 +421,7 @@ pub fn embedding_forward(
     bloodspark.storage.DtypeMismatch,
 } {
     let layer = Embedding {
-        weight: bloodspark.tensor.tensor_clone(ev.weight.tensor),
+        weight: bloodspark.tensor.tensor_alias(ev.weight.tensor),
         vocab_size: ev.vocab_size,
         embed_dim: ev.embed_dim,
     }
@@ -469,7 +469,7 @@ pub fn vjp_embedding(
     }
 
     let dc = if dout.layout.contiguous {
-        bloodspark.tensor.tensor_clone(dout)
+        bloodspark.tensor.tensor_alias(dout)
     } else {
         bloodspark.tensor.tensor_contiguous(mut pool, dout)?
     }

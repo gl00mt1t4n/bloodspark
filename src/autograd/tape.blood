@@ -140,13 +140,13 @@ pub struct GradStore {
 // Stack-copy helpers (Tensor/Layout are intentionally non-Copy for borrow perf)
 // ---------------------------------------------------------------------------
 
-pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
-    bloodspark.tensor.tensor_clone(t)
+pub fn tensor_alias(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_alias(t)
 }
 
 pub fn var_clone(v: Var) -> Var {
     Var {
-        tensor: tensor_clone(v.tensor),
+        tensor: tensor_alias(v.tensor),
         node: v.node,
         requires_grad: v.requires_grad,
         epoch: v.epoch,
@@ -157,7 +157,7 @@ pub fn var_clone(v: Var) -> Var {
 // without participating in reverse-mode gradient propagation.
 pub fn var_detach(v: Var) -> Var {
     Var {
-        tensor: bloodspark.tensor.tensor_clone(v.tensor),
+        tensor: bloodspark.tensor.tensor_alias(v.tensor),
         node: 0,
         requires_grad: false,
         epoch: 0,
@@ -201,9 +201,9 @@ pub fn tape_reset(mut tape: Tape) {
 priv fn tape_push_extra_tensor(mut tape: Tape, t: bloodspark.tensor.Tensor) -> u64 {
     let slot = tape.extra_used
     if slot < tape.extra_tensors.len() {
-        tape.extra_tensors[slot] = tensor_clone(t)
+        tape.extra_tensors[slot] = tensor_alias(t)
     } else {
-        tape.extra_tensors.push(tensor_clone(t))
+        tape.extra_tensors.push(tensor_alias(t))
     }
     tape.extra_used = slot + 1
     slot
@@ -219,7 +219,7 @@ pub fn tape_push_sdpa(
 ) -> Var {
     if !q.requires_grad && !k.requires_grad && !v.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -238,9 +238,9 @@ pub fn tape_push_sdpa(
         in2: v.node,
         has_in2: true,
         in2_rg: v.requires_grad,
-        saved0: tensor_clone(q.tensor),
-        saved1: tensor_clone(k.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(q.tensor),
+        saved1: tensor_alias(k.tensor),
+        out: tensor_alias(out),
         axis0: v_slot,
         axis1: 0,
         axis2: lse_slot,
@@ -249,7 +249,7 @@ pub fn tape_push_sdpa(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -267,7 +267,7 @@ pub fn tape_push_sdpa_masked(
 ) -> Var {
     if !q.requires_grad && !k.requires_grad && !v.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -287,9 +287,9 @@ pub fn tape_push_sdpa_masked(
         in2: v.node,
         has_in2: true,
         in2_rg: v.requires_grad,
-        saved0: tensor_clone(q.tensor),
-        saved1: tensor_clone(k.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(q.tensor),
+        saved1: tensor_alias(k.tensor),
+        out: tensor_alias(out),
         axis0: v_slot,
         axis1: m_slot,
         axis2: lse_slot,
@@ -298,7 +298,7 @@ pub fn tape_push_sdpa_masked(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -350,7 +350,7 @@ pub fn tape_push_embedding(
 pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool) -> Var {
     if !requires_grad {
         return Var {
-            tensor: tensor_clone(t),
+            tensor: tensor_alias(t),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -364,7 +364,7 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
             && tape.nodes[existing_id].out.layout == t.layout
         {
             return Var {
-                tensor: tensor_clone(t),
+                tensor: tensor_alias(t),
                 node: existing_id,
                 requires_grad: true,
                 epoch: tape.epoch,
@@ -383,9 +383,9 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(t),
-        saved1: tensor_clone(t),
-        out: tensor_clone(t),
+        saved0: tensor_alias(t),
+        saved1: tensor_alias(t),
+        out: tensor_alias(t),
         axis0: 0,
         axis1: 0,
         axis2: 0,
@@ -400,7 +400,7 @@ pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool
     }
     tape.leaf_used += 1
     Var {
-        tensor: tensor_clone(t),
+        tensor: tensor_alias(t),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -444,7 +444,7 @@ pub fn tape_push_unary_ex(
 ) -> Var {
     if !a.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -461,9 +461,9 @@ pub fn tape_push_unary_ex(
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(a.tensor),
-        saved1: tensor_clone(out),
-        out: tensor_clone(out),
+        saved0: tensor_alias(a.tensor),
+        saved1: tensor_alias(out),
+        out: tensor_alias(out),
         axis0,
         axis1,
         axis2,
@@ -472,7 +472,7 @@ pub fn tape_push_unary_ex(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -504,7 +504,7 @@ pub fn tape_push_unary_saved(
 ) -> Var {
     if !a.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -521,9 +521,9 @@ pub fn tape_push_unary_saved(
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(saved0),
-        saved1: tensor_clone(saved1),
-        out: tensor_clone(out),
+        saved0: tensor_alias(saved0),
+        saved1: tensor_alias(saved1),
+        out: tensor_alias(out),
         axis0,
         axis1,
         axis2: 0,
@@ -532,7 +532,7 @@ pub fn tape_push_unary_saved(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -561,7 +561,7 @@ pub fn tape_push_binary_scalar(
 ) -> Var {
     if !a.requires_grad && !b.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -578,9 +578,9 @@ pub fn tape_push_binary_scalar(
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(a.tensor),
-        saved1: tensor_clone(b.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(a.tensor),
+        saved1: tensor_alias(b.tensor),
+        out: tensor_alias(out),
         axis0: 0,
         axis1: 0,
         axis2: 0,
@@ -589,7 +589,7 @@ pub fn tape_push_binary_scalar(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -607,7 +607,7 @@ pub fn tape_push_ternary_scalar(
 ) -> Var {
     if !a.requires_grad && !b.requires_grad && !c.requires_grad {
         return Var {
-            tensor: tensor_clone(out),
+            tensor: tensor_alias(out),
             node: 0,
             requires_grad: false,
             epoch: 0,
@@ -624,9 +624,9 @@ pub fn tape_push_ternary_scalar(
         in2: c.node,
         has_in2: true,
         in2_rg: c.requires_grad,
-        saved0: tensor_clone(a.tensor),
-        saved1: tensor_clone(b.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(a.tensor),
+        saved1: tensor_alias(b.tensor),
+        out: tensor_alias(out),
         axis0: 0,
         axis1: 0,
         axis2: 0,
@@ -635,7 +635,7 @@ pub fn tape_push_ternary_scalar(
     }
     let id = tape_push_raw(mut tape, move node)
     Var {
-        tensor: tensor_clone(out),
+        tensor: tensor_alias(out),
         node: id,
         requires_grad: true,
         epoch: tape.epoch,
@@ -666,7 +666,7 @@ pub fn grad_of(store: GradStore, v: Var) -> bloodspark.tensor.Tensor fails { Mis
     if !v.requires_grad || v.epoch != store.epoch || v.node >= store.len || !store.present[v.node] {
         fail MissingGrad { node: v.node }
     }
-    tensor_clone(store.grads[v.node])
+    tensor_alias(store.grads[v.node])
 }
 
 // ---------------------------------------------------------------------------
@@ -705,12 +705,12 @@ pub fn sum_to_shape(
     bloodspark.layout.AxisOutOfBounds,
 } {
     if bloodspark.layout.layout_same_shape(grad.layout, target) {
-        return tensor_clone(grad)
+        return tensor_alias(grad)
     }
     if target.rank == 0 {
         return bloodspark.ops.reduce.tensor_sum(mut pool, grad)?
     }
-    let cur = tensor_clone(grad)
+    let cur = tensor_alias(grad)
     while cur.layout.rank > target.rank {
         cur = bloodspark.ops.reduce.tensor_sum_axis(mut pool, cur, 0, false)?
     }
@@ -735,10 +735,10 @@ pub fn accumulate_grad(
     bloodspark.layout.BroadcastIncompatible,
 } {
     if !store.present[node_id] {
-        store.grads[node_id] = tensor_clone(grad)
+        store.grads[node_id] = tensor_alias(grad)
         store.present[node_id] = true
     } else {
-        let existing = tensor_clone(store.grads[node_id])
+        let existing = tensor_alias(store.grads[node_id])
         let summed = bloodspark.ops.elemwise.tensor_add(mut pool, existing, grad)?
         store.grads[node_id] = move summed
     }
@@ -1062,9 +1062,9 @@ pub fn var_masked_fill(
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(mask),
-        saved1: tensor_clone(a.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(mask),
+        saved1: tensor_alias(a.tensor),
+        out: tensor_alias(out),
         axis0: 0,
         axis1: 0,
         axis2: 0,
@@ -1105,9 +1105,9 @@ pub fn var_cat2(
         in2: 0,
         has_in2: false,
         in2_rg: false,
-        saved0: tensor_clone(a.tensor),
-        saved1: tensor_clone(b.tensor),
-        out: tensor_clone(out),
+        saved0: tensor_alias(a.tensor),
+        saved1: tensor_alias(b.tensor),
+        out: tensor_alias(out),
         axis0: axis,
         axis1: a.tensor.layout.shape[axis],
         axis2: 0,
@@ -1197,7 +1197,7 @@ pub fn tape_backward_into(
         if i < store.present.len() {
             store.present[i] = false
         } else {
-            store.grads.push(tensor_clone(loss.tensor))
+            store.grads.push(tensor_alias(loss.tensor))
             store.present.push(false)
         }
         i += 1
@@ -1221,7 +1221,7 @@ pub fn tape_backward_into(
     let idx = loss.node
     loop {
         if store.present[idx] {
-            let dout = tensor_clone(store.grads[idx])
+            let dout = tensor_alias(store.grads[idx])
             let op = tape.nodes[idx].op
             let in0 = tape.nodes[idx].in0
             let in0_rg = tape.nodes[idx].in0_rg

@@ -809,7 +809,7 @@ test "pkg/verify 50-trial cross-op autograd laws (linearity, chain rule, require
         let x_ch = bloodspark.autograd.tape_param(mut tape, x_t)
         let w_ch = bloodspark.autograd.tape_const(mut tape, w_t)
         let u_ch = bloodspark.autograd.reduce_act.var_silu(mut pool, mut tape, x_ch)?
-        let u_t = bloodspark.autograd.tensor_clone(u_ch.tensor)
+        let u_t = bloodspark.autograd.tensor_alias(u_ch.tensor)
         let mm_ch = bloodspark.autograd.matmul_view.var_matmul(mut pool, mut tape, u_ch, w_ch)?
         let th_ch = bloodspark.autograd.reduce_act.var_tanh(mut pool, mut tape, mm_ch)?
         let loss_ch = bloodspark.autograd.var_sum(mut pool, mut tape, th_ch)?

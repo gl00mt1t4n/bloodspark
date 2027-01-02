@@ -29,7 +29,8 @@ priv fn zero_alloc_views_and_contig_loop(
         let sl = tensor_slice(t, 1, 1, 2, 1)?
         let r = tensor_reshape(mut pool, sl, [4, 4])?
         let _ = tensor_clone(mut pool, r)?
-        let raw = tensor_data_f32(pool, r)?        acc += raw[0] + raw[15]
+        let raw = tensor_data_f32(pool, r)?
+        acc += raw[0] + raw[15]
         bloodspark.storage.pool_reset(mut pool, mark)
         s += 1
     }

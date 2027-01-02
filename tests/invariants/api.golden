@@ -189,8 +189,8 @@ lib.blood :: pub fn tape_new() -> bloodspark.autograd.Tape
 lib.blood :: pub fn tape_param(mut tape: bloodspark.autograd.Tape, t: bloodspark.tensor.Tensor) -> bloodspark.autograd.Var
 lib.blood :: pub fn tape_reset(mut tape: bloodspark.autograd.Tape)
 lib.blood :: pub fn tape_with_capacity(cap: u64) -> bloodspark.autograd.Tape
-lib.blood :: pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor
-lib.blood :: pub fn tensor_copy( mut pool: bloodspark.storage.StoragePool, t: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
+lib.blood :: pub fn tensor_alias(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor
+lib.blood :: pub fn tensor_clone( mut pool: bloodspark.storage.StoragePool, t: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 lib.blood :: pub fn transformer_block_bind( mut tape: bloodspark.autograd.Tape, block: bloodspark.nn.TransformerBlock, ) -> bloodspark.nn.TransformerBlockVars
 lib.blood :: pub fn transformer_block_eval( mut pool: bloodspark.storage.StoragePool, block: bloodspark.nn.TransformerBlock, x: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.nn.InvalidNormShape, bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.ops.matmul.MatmulShapeMismatch, bloodspark.layout.BroadcastIncompatible, bloodspark.layout.AxisOutOfBounds, bloodspark.layout.RankOverflow, bloodspark.layout.ShapeMismatch, bloodspark.layout.InvalidPermute, }
 lib.blood :: pub fn transformer_block_eval_masked( mut pool: bloodspark.storage.StoragePool, block: bloodspark.nn.TransformerBlock, x: bloodspark.tensor.Tensor, mask: bloodspark.tensor.Tensor, ) -> bloodspark.tensor.Tensor fails { bloodspark.nn.InvalidNormShape, bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.ops.matmul.MatmulShapeMismatch, bloodspark.layout.BroadcastIncompatible, bloodspark.layout.AxisOutOfBounds, bloodspark.layout.RankOverflow, bloodspark.layout.ShapeMismatch, bloodspark.layout.InvalidPermute, }
@@ -325,7 +325,7 @@ src/autograd/tape.blood :: pub fn tape_push_unary_saved( mut tape: Tape, op: OpK
 src/autograd/tape.blood :: pub fn tape_reset(mut tape: Tape)
 src/autograd/tape.blood :: pub fn tape_var(mut tape: Tape, t: bloodspark.tensor.Tensor, requires_grad: bool) -> Var
 src/autograd/tape.blood :: pub fn tape_with_capacity(cap: u64) -> Tape
-src/autograd/tape.blood :: pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor
+src/autograd/tape.blood :: pub fn tensor_alias(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor
 src/autograd/tape.blood :: pub fn var_abs( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
 src/autograd/tape.blood :: pub fn var_add( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, b: Var, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.BroadcastIncompatible, }
 src/autograd/tape.blood :: pub fn var_add_scalar_f32( mut pool: bloodspark.storage.StoragePool, mut tape: Tape, a: Var, s: f32, ) -> Var fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, }
@@ -389,12 +389,12 @@ src/core/storage.blood :: pub fn pool_resolve_f64( pool: StoragePool, id: Storag
 src/core/storage.blood :: pub fn pool_slice_f32( pool: StoragePool, id: StorageId, ) -> [f32] fails { InvalidStorageId, DtypeMismatch }
 src/core/storage.blood :: pub fn pool_slice_f64( pool: StoragePool, id: StorageId, ) -> [f64] fails { InvalidStorageId, DtypeMismatch }
 src/core/storage.blood :: pub fn pool_with_capacity(entries_cap: u64, f32_cap: u64, f64_cap: u64) -> StoragePool
+src/core/tensor.blood :: pub fn tensor_alias(t: Tensor) -> Tensor
 src/core/tensor.blood :: pub fn tensor_arange_f32( mut pool: bloodspark.storage.StoragePool, start: f32, end: f32, step: f32, ) -> Tensor fails { InvalidRange }
 src/core/tensor.blood :: pub fn tensor_arange_f64( mut pool: bloodspark.storage.StoragePool, start: f64, end: f64, step: f64, ) -> Tensor fails { InvalidRange }
 src/core/tensor.blood :: pub fn tensor_broadcast_to( t: Tensor, target: [u64], ) -> Tensor fails { bloodspark.layout.RankOverflow, bloodspark.layout.BroadcastIncompatible }
-src/core/tensor.blood :: pub fn tensor_clone(t: Tensor) -> Tensor
+src/core/tensor.blood :: pub fn tensor_clone( mut pool: bloodspark.storage.StoragePool, t: Tensor, ) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 src/core/tensor.blood :: pub fn tensor_contiguous( mut pool: bloodspark.storage.StoragePool, t: Tensor, ) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
-src/core/tensor.blood :: pub fn tensor_copy( mut pool: bloodspark.storage.StoragePool, t: Tensor, ) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch }
 src/core/tensor.blood :: pub fn tensor_data_f32( pool: bloodspark.storage.StoragePool, t: Tensor, ) -> [f32] fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.NonContiguousView, }
 src/core/tensor.blood :: pub fn tensor_data_f64( pool: bloodspark.storage.StoragePool, t: Tensor, ) -> [f64] fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch, bloodspark.layout.NonContiguousView, }
 src/core/tensor.blood :: pub fn tensor_eye_f32( mut pool: bloodspark.storage.StoragePool, n: u64, ) -> Tensor

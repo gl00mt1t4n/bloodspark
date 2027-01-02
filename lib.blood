@@ -275,8 +275,8 @@ pub fn layout_clone(l: bloodspark.layout.Layout) -> bloodspark.layout.Layout {
 }
 
 // Zero-copy shallow handle copy (shares the same `StorageId`; does NOT copy slab data).
-pub fn tensor_clone(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
-    bloodspark.tensor.tensor_clone(t)
+pub fn tensor_alias(t: bloodspark.tensor.Tensor) -> bloodspark.tensor.Tensor {
+    bloodspark.tensor.tensor_alias(t)
 }
 
 pub fn transpose(
@@ -343,11 +343,11 @@ pub fn contiguous(
     bloodspark.tensor.tensor_contiguous(mut pool, t)?
 }
 
-pub fn tensor_copy(
+pub fn tensor_clone(
     mut pool: bloodspark.storage.StoragePool,
     t: bloodspark.tensor.Tensor,
 ) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
-    bloodspark.tensor.tensor_copy(mut pool, t)?
+    bloodspark.tensor.tensor_clone(mut pool, t)?
 }
 
 pub fn reshape(
