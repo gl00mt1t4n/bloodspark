@@ -118,7 +118,7 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md) (and [AGENTS.md](./AGENTS.md) for codi
 
 ## Acknowledgments
 
-Huge thanks to [Zachary Yu (@zach3141592)](https://github.com/zach3141592) for donating the 4× NVIDIA A100-SXM4-40GB compute used to train and benchmark BloodSpark's 124M and 405M GPT-2 models.
+Huge thanks to **Zachary Yu** ([GitHub](https://github.com/zach3141592) · [X](https://x.com/thezacharyyu)) for donating the 4× NVIDIA A100-SXM4-40GB compute used to train and benchmark BloodSpark's 124M and 405M GPT-2 models.
 
 ## License
 
