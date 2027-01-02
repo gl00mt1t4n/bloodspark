@@ -151,7 +151,7 @@ priv fn parse_f32_val(s: str, fallback: f32) -> f32 {
 
 priv fn default_cfg() -> TrainCfg {
     TrainCfg {
-        data_dir: "/home/trainer/data/fineweb10B"
+        data_dir: "data/fineweb10B"
         out_dir: "/tmp/smoke_124m"
         resume_ckpt: ""
         vocab_size: 50304
