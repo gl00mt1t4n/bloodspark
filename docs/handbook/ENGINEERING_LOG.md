@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2027-01-02 — Contributor front door: timeless CONTRIBUTING, community health files, SSOT policy (`docs`)
+- Rewrote `CONTRIBUTING.md` as a timeless guide: prerequisites, where to start (roadmap and `good first issue` / `help wanted`), maintainer boundaries, fast dev loop (`verify_release.sh --fast` and the full gate), and the 5-step op workflow. It carries no sprint status.
+- Added `CODE_OF_CONDUCT.md` (Contributor Covenant v2.1) and `SECURITY.md` (private reporting via GitHub advisories; `main` and the latest minor receive fixes). Added `.github/ISSUE_TEMPLATE/config.yml` (blank issues disabled; contact links to roadmap, coverage ledger, benchmarks) and `question_or_rfc.md`.
+- `CHANGE_PLAYBOOK.md` gains an SSOT row: milestone and priority changes update `docs/roadmap.md` and the README Status table, never `CONTRIBUTING.md`.
+- PR template points to `./scripts/verify_release.sh --fast` for quick local iteration.
+
 ### 2027-01-02 — v0.2.0 docs sync & drift fix (PR #53)
 - Synced the docs to `origin/main` after #54–#59: roadmap §1–§4 now describe the shipped `v0.2.0` surface (including the #56 FlashAttention-2 SDPA and `SdpaBackend`), COVERAGE drops the v0.2 critical-path framing, and GGUF / GPU / `torch.compile` targets are `v0.4`.
 - Removed stale `N1`–`N5` roadmap refs from COVERAGE (the roadmap has no N-ids); fixed the checkpoint-helper contradiction between COVERAGE rows 325 and 332.

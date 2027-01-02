@@ -2,7 +2,7 @@
 <!-- What does this PR change and why? -->
 
 ## Checklist
-- [ ] `./scripts/verify_release.sh` passes locally (`0` lint findings, release tests, `.Git` consumer smoke, `api.golden`, hygiene)
+- [ ] `./scripts/verify_release.sh --fast` for quick iteration; `./scripts/verify_release.sh` passes locally (`0` lint findings, release tests, `.Git` consumer smoke, `api.golden`, hygiene)
 - [ ] Any `pub fn` addition/change/removal updates `tests/invariants/api.golden` (and `lib.blood` + `tests/invariants/manifest.blood` if root public API)
 - [ ] New ops/fixes include regression tests (`*_tests.blood` or `tests/`, never inline `verify`/`dbg` in `lib.blood` or `src/**/*.blood`)
 - [ ] Architectural decisions recorded in `docs/adr/` if applicable
