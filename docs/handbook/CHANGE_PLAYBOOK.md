@@ -8,7 +8,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 
 | If you change... | You MUST also update / run... |
 | :--- | :--- |
-| A `pub fn` in `lib.blood` | `tests/invariants/manifest.blood`, its referenced test file in `tests/`, `tests/invariants/api.golden` (`--update`), `docs/COVERAGE.md` (verified by `scripts/check_coverage.py`), and `var_<name>` if `diff: true` |
+| A `pub fn` in `lib.blood` | `tests/invariants/manifest.blood`, its referenced test file in `tests/`, `tests/invariants/api.golden` (`--update`), `docs/api-reference.md` (`python3 scripts/gen_api_docs.py --update`), `docs/COVERAGE.md` (verified by `scripts/check_coverage.py`), and `var_<name>` if `diff: true` |
 | A `pub fn` in `src/**/*.blood` | `tests/invariants/api.golden` (`--update`) — or make it `priv fn` if internal-only; `tests/unit/<subsys>/*_tests.blood` |
 | A math op / kernel in `src/ops/` | SIMD + strided paths, IEEE-754 `NaN` tests, `scripts/parity/diff_pytorch.py` (+ `runner.blood`), `f64` `gradcheck`, `tests/invariants/` op laws, `1T` benchmarks |
 | Autograd, `nn`, or `io` (`src/{autograd,nn,io}/`) | `tests/unit/<subsys>/*_tests.blood`, `@budget(max_heap_allocs: 0)` check, `BSPK` round-trip tests (if `io`), `examples/` smoke check |
@@ -32,11 +32,12 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
    - If `diff: true`, also expose and register `var_<name>` in `lib.blood` and `manifest.blood`.
    - Ensure `test_file` (typically under `tests/api/` or `tests/integration/`) directly calls `bloodspark.<name>(...)` outside comments; `tests/invariants/api_manifest_tests.blood` enforces this on every `blood test`.
 3. **Add unit tests:** Place module unit tests in `tests/unit/<subsys>/*_tests.blood` (never inline `verify` or `std.dbg` in `lib.blood` or `src/**/*.blood`).
-4. **Regenerate the golden snapshot:**
+4. **Regenerate the golden snapshot and API reference:**
    ```sh
    python3 scripts/check_api_golden.py --update
+   python3 scripts/gen_api_docs.py --update
    ```
-   `scripts/check_api_golden.py` scans column-0 `pub fn ` declarations across `lib.blood` and non-`*_tests.blood` files under `src/`. Review the diff in [`tests/invariants/api.golden`](../../tests/invariants/api.golden) to confirm only intended signature changes appear.
+   `scripts/check_api_golden.py` scans column-0 `pub fn ` declarations across `lib.blood` and non-`*_tests.blood` files under `src/`. Review the diffs in [`tests/invariants/api.golden`](../../tests/invariants/api.golden) and [`docs/api-reference.md`](../../docs/api-reference.md) to confirm only intended signature changes appear.
 
 ### 2. Adding or Modifying a Math Op or Kernel (`src/ops/`)
 1. **Both execution paths:** Ensure contiguous SIMD (`std.simd` AVX2) and general strided/broadcast paths produce identical results for both `f32` and `f64`.

@@ -3,7 +3,7 @@
 #
 # Runs the same checks locally, in CI, and during Blood compiler upgrades.
 # Ordered fail-fast: instant static checks first, heavy release builds last.
-#   [1/7] public API golden snapshot & PyTorch coverage sync
+#   [1/7] public API golden snapshot, API reference docs & PyTorch coverage sync
 #   [2/7] version & toolchain sync (package.blood == lib.blood, pinned Blood toolchain)
 #   [3/7] public repo hygiene & private-leak guard
 #   [4/7] blood pkg fetch && blood check && blood lint (0 findings)
@@ -50,8 +50,9 @@ echo "Toolchain: $("$BLOOD" -V 2>&1 || true)"
 echo "Root     : $ROOT"
 echo ""
 
-echo "[1/7] Public API golden snapshot & PyTorch coverage sync ..."
+echo "[1/7] Public API golden snapshot, API reference docs & PyTorch coverage sync ..."
 python3 "$ROOT/scripts/check_api_golden.py"
+python3 "$ROOT/scripts/gen_api_docs.py"
 python3 "$ROOT/scripts/check_coverage.py"
 
 echo ""
