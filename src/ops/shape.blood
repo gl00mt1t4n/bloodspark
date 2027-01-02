@@ -227,6 +227,19 @@ pub fn cat2(
     out_shape[axis] = d_tot
     let out_layout = bloodspark.layout.layout_from_shape_arr(rank, out_shape)
 
+    let (a_base, b_base) = match a.dtype {
+        .F32 => {
+            let sa = bloodspark.storage.pool_resolve_f32(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f32(pool, b.id)?
+            (sa.base, sb.base)
+        },
+        .F64 => {
+            let sa = bloodspark.storage.pool_resolve_f64(pool, a.id)?
+            let sb = bloodspark.storage.pool_resolve_f64(pool, b.id)?
+            (sa.base, sb.base)
+        },
+    }
+
     if out_layout.numel == 0 {
         let z_id = match a.dtype {
             .F32 => bloodspark.storage.pool_alloc_f32(mut pool, 0).id,
@@ -250,19 +263,15 @@ pub fn cat2(
 
     match a.dtype {
         .F32 => {
-            let sa = bloodspark.storage.pool_resolve_f32(pool, a.id)?
-            let sb = bloodspark.storage.pool_resolve_f32(pool, b.id)?
             let dst = bloodspark.storage.pool_alloc_f32(mut pool, out_layout.numel)
-            copy_operand_f32(mut pool.f32_slab, sa.base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
-            copy_operand_f32(mut pool.f32_slab, sb.base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
+            copy_operand_f32(mut pool.f32_slab, a_base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
+            copy_operand_f32(mut pool.f32_slab, b_base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
             bloodspark.tensor.Tensor { id: dst.id, dtype: .F32, layout: out_layout }
         },
         .F64 => {
-            let sa = bloodspark.storage.pool_resolve_f64(pool, a.id)?
-            let sb = bloodspark.storage.pool_resolve_f64(pool, b.id)?
             let dst = bloodspark.storage.pool_alloc_f64(mut pool, out_layout.numel)
-            copy_operand_f64(mut pool.f64_slab, sa.base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
-            copy_operand_f64(mut pool.f64_slab, sb.base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
+            copy_operand_f64(mut pool.f64_slab, a_base, a.layout, dst.base, out_layout, axis, 0, d_tot, outer, inner)
+            copy_operand_f64(mut pool.f64_slab, b_base, b.layout, dst.base, out_layout, axis, d_a, d_tot, outer, inner)
             bloodspark.tensor.Tensor { id: dst.id, dtype: .F64, layout: out_layout }
         },
     }
