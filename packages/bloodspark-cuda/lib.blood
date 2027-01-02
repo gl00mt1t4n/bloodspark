@@ -87,6 +87,21 @@ pub fn gpu_pool_fill_sentinel_f32(pool: bloodspark_cuda.pool.GpuPool, buf: blood
     bloodspark_cuda.pool.gpu_pool_fill_sentinel_f32(pool, buf)?
 }
 
+pub fn is_u32(dt: bloodspark_cuda.pool.GpuDtype) -> bool {
+    bloodspark_cuda.pool.is_u32(dt)
+}
+
+pub fn gpu_pool_fill_sentinel_bf16(pool: bloodspark_cuda.pool.GpuPool, buf: bloodspark_cuda.pool.GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_fill_sentinel_bf16(pool, buf)?
+}
+
 pub fn gpu_pool_mark(mut pool: bloodspark_cuda.pool.GpuPool) -> bloodspark_cuda.pool.GpuMark {
     bloodspark_cuda.pool.gpu_pool_mark(mut pool)
 }
@@ -166,6 +181,30 @@ pub fn gpu_pool_copy_d2h_bf16(pool: bloodspark_cuda.pool.GpuPool, mut dst: [u16]
     bloodspark_cuda.pool.gpu_pool_copy_d2h_bf16(pool, mut dst, buf)?
 }
 
+pub fn gpu_pool_copy_h2d_u32(pool: bloodspark_cuda.pool.GpuPool, buf: bloodspark_cuda.pool.GpuBuf, src: [u32])
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, buf, src)?
+}
+
+pub fn gpu_pool_copy_d2h_u32(pool: bloodspark_cuda.pool.GpuPool, mut dst: [u32], buf: bloodspark_cuda.pool.GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.pool.gpu_pool_copy_d2h_u32(pool, mut dst, buf)?
+}
+
 pub fn cublas_new() -> bloodspark_cuda.cublas.CublasHandle
     needs { bloodspark_cuda.ffi.Cublas }
     fails { bloodspark_cuda.error.CublasError }
@@ -215,6 +254,34 @@ pub fn event_destroy(mut ev: bloodspark_cuda.cublas.CudaEvent)
     bloodspark_cuda.cublas.event_destroy(mut ev)?
 }
 
+pub fn stream_new() -> bloodspark_cuda.cublas.CudaStream
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.cublas.stream_new()?
+}
+
+pub fn stream_destroy(mut s: bloodspark_cuda.cublas.CudaStream)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.cublas.stream_destroy(mut s)?
+}
+
+pub fn stream_wait_event(stream: u64, ev: bloodspark_cuda.cublas.CudaEvent)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.cublas.stream_wait_event(stream, ev)?
+}
+
+pub fn stream_sync(stream: u64)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.cublas.stream_sync(stream)?
+}
+
 pub fn gemm_row_major(
     cublas: bloodspark_cuda.cublas.CublasHandle,
     pool: bloodspark_cuda.pool.GpuPool,
@@ -237,6 +304,32 @@ pub fn gemm_row_major(
 {
     bloodspark_cuda.cublas.gemm_row_major(
         cublas, pool, a, b, c, m, n, k, layout, precision,
+    )?
+}
+
+pub fn gemm_row_major_ex(
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    pool: bloodspark_cuda.pool.GpuPool,
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    c: bloodspark_cuda.pool.GpuBuf,
+    m: u64,
+    n: u64,
+    k: u64,
+    layout: bloodspark_cuda.cublas.GemmLayout,
+    precision: bloodspark_cuda.cublas.GemmPrecision,
+    beta_val: f32
+)
+    needs { bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    bloodspark_cuda.cublas.gemm_row_major_ex(
+        cublas, pool, a, b, c, m, n, k, layout, precision, beta_val,
     )?
 }
 
@@ -426,4 +519,1659 @@ pub fn gpu_softmax_f32(
     }
 {
     bloodspark_cuda.ops.gpu_softmax_f32(ops, pool, mut args, x, out, rows, cols)?
+}
+
+pub fn transformer_load(ptx_path: str) -> bloodspark_cuda.transformer.TransformerKernels
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.transformer.transformer_load(ptx_path)?
+}
+
+pub fn transformer_unload(mut tk: bloodspark_cuda.transformer.TransformerKernels)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.transformer.transformer_unload(mut tk)?
+}
+
+pub fn gpu_embedding_fwd_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    wte: bloodspark_cuda.pool.GpuBuf,
+    wpe_ptr: u64,
+    out: bloodspark_cuda.pool.GpuBuf,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_embedding_fwd_f32(
+        tk, pool, mut args, tokens, wte, wpe_ptr, out, batch, seq_len, dim, vocab,
+    )?
+}
+
+pub fn gpu_embedding_fwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    wte: bloodspark_cuda.pool.GpuBuf,
+    wpe_ptr: u64,
+    out: bloodspark_cuda.pool.GpuBuf,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_embedding_fwd_bf16(
+        tk, pool, mut args, tokens, wte, wpe_ptr, out, batch, seq_len, dim, vocab,
+    )?
+}
+
+pub fn gpu_embedding_bwd_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    dwte: bloodspark_cuda.pool.GpuBuf,
+    dwpe_ptr: u64,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_embedding_bwd_f32(
+        tk, pool, mut args, tokens, dout, dwte, dwpe_ptr, batch, seq_len, dim, vocab,
+    )?
+}
+
+pub fn gpu_embedding_bwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens: bloodspark_cuda.pool.GpuBuf,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    dwte: bloodspark_cuda.pool.GpuBuf,
+    dwpe_ptr: u64,
+    batch: u32,
+    seq_len: u32,
+    dim: u32,
+    vocab: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_embedding_bwd_bf16(
+        tk, pool, mut args, tokens, dout, dwte, dwpe_ptr, batch, seq_len, dim, vocab,
+    )?
+}
+
+pub fn gpu_cross_entropy_fwd_bwd_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    logits: bloodspark_cuda.pool.GpuBuf,
+    targets: bloodspark_cuda.pool.GpuBuf,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    dlogits: bloodspark_cuda.pool.GpuBuf,
+    n_rows: u32,
+    vocab: u32,
+    inv_n: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_f32(
+        tk, pool, mut args, logits, targets, losses, dlogits, n_rows, vocab, inv_n,
+    )?
+}
+
+pub fn gpu_cross_entropy_fwd_bwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    logits: bloodspark_cuda.pool.GpuBuf,
+    targets: bloodspark_cuda.pool.GpuBuf,
+    losses: bloodspark_cuda.pool.GpuBuf,
+    dlogits: bloodspark_cuda.pool.GpuBuf,
+    n_rows: u32,
+    vocab: u32,
+    inv_n: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_cross_entropy_fwd_bwd_bf16(
+        tk, pool, mut args, logits, targets, losses, dlogits, n_rows, vocab, inv_n,
+    )?
+}
+
+pub fn gpu_rmsnorm_fwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    inv_rms_out_ptr: u64,
+    rows: u32,
+    cols: u32,
+    eps: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_rmsnorm_fwd_bf16(
+        tk, pool, mut args, x, w, out, inv_rms_out_ptr, rows, cols, eps,
+    )?
+}
+
+pub fn gpu_rmsnorm_bwd_dx_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_f32(
+        tk, pool, mut args, dy, x, w, inv_rms, dx, rows, cols,
+    )?
+}
+
+pub fn gpu_rmsnorm_bwd_dw_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dw: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32,
+    accumulate: bool
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_f32(
+        tk, pool, mut args, dy, x, inv_rms, dw, rows, cols, accumulate,
+    )?
+}
+
+pub fn gpu_rmsnorm_bwd_dx_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    w: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dx_bf16(
+        tk, pool, mut args, dy, x, w, inv_rms, dx, rows, cols,
+    )?
+}
+
+pub fn gpu_rmsnorm_bwd_dw_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    inv_rms: bloodspark_cuda.pool.GpuBuf,
+    dw: bloodspark_cuda.pool.GpuBuf,
+    rows: u32,
+    cols: u32,
+    accumulate: bool
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_rmsnorm_bwd_dw_bf16(
+        tk, pool, mut args, dy, x, inv_rms, dw, rows, cols, accumulate,
+    )?
+}
+
+pub fn gpu_gelu_fwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    x: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_gelu_fwd_bf16(tk, pool, mut args, x, out)?
+}
+
+pub fn gpu_gelu_bwd_f32(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_gelu_bwd_f32(tk, pool, mut args, dy, x, dx)?
+}
+
+pub fn gpu_gelu_bwd_bf16(
+    tk: bloodspark_cuda.transformer.TransformerKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dy: bloodspark_cuda.pool.GpuBuf,
+    x: bloodspark_cuda.pool.GpuBuf,
+    dx: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.transformer.gpu_gelu_bwd_bf16(tk, pool, mut args, dy, x, dx)?
+}
+
+pub fn flash_attn_load(ptx_path: str) -> bloodspark_cuda.flash_attn.FlashAttnKernels
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.flash_attn.flash_attn_load(ptx_path)?
+}
+
+pub fn flash_attn_unload(mut fa: bloodspark_cuda.flash_attn.FlashAttnKernels)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.flash_attn.flash_attn_unload(mut fa)?
+}
+
+pub fn gpu_flash_attn_fwd_bf16_wmma(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    o: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_bf16_wmma(
+        fa, pool, mut args, q, k_buf, v, o, l, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_prep_bf16(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    o: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    d_out: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_prep_bf16(
+        fa, pool, mut args, o, do_buf, d_out, bh, t, dh,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dkv_bf16_wmma(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_buf: bloodspark_cuda.pool.GpuBuf,
+    dk: bloodspark_cuda.pool.GpuBuf,
+    dv: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dkv_bf16_wmma(
+        fa, pool, mut args, q, k_buf, v, do_buf, l, d_buf, dk, dv, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dq_bf16_wmma(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_buf: bloodspark_cuda.pool.GpuBuf,
+    dq: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dq_bf16_wmma(
+        fa, pool, mut args, q, k_buf, v, do_buf, l, d_buf, dq, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_fwd_f32(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    o: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_f32(
+        fa, pool, mut args, q, k_buf, v, o, l, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_prep_f32(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    o: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    d_out: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_prep_f32(
+        fa, pool, mut args, o, do_buf, d_out, bh, t, dh,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dkv_f32(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_buf: bloodspark_cuda.pool.GpuBuf,
+    dk: bloodspark_cuda.pool.GpuBuf,
+    dv: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dkv_f32(
+        fa, pool, mut args, q, k_buf, v, do_buf, l, d_buf, dk, dv, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dq_f32(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k_buf: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    do_buf: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_buf: bloodspark_cuda.pool.GpuBuf,
+    dq: bloodspark_cuda.pool.GpuBuf,
+    bh: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dq_f32(
+        fa, pool, mut args, q, k_buf, v, do_buf, l, d_buf, dq, bh, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_fwd_bf16_wmma_qkv(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv: bloodspark_cuda.pool.GpuBuf,
+    o_pack: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    h: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_fwd_bf16_wmma_qkv(
+        fa, pool, mut args, qkv, o_pack, l, b, h, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_prep_bf16_packed(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    o_pack: bloodspark_cuda.pool.GpuBuf,
+    do_pack: bloodspark_cuda.pool.GpuBuf,
+    d_out: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    h: u32,
+    t: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_prep_bf16_packed(
+        fa, pool, mut args, o_pack, do_pack, d_out, b, h, t, dh,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dkv_bf16_wmma_qkv(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv: bloodspark_cuda.pool.GpuBuf,
+    do_pack: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_in: bloodspark_cuda.pool.GpuBuf,
+    dqkv: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    h: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dkv_bf16_wmma_qkv(
+        fa, pool, mut args, qkv, do_pack, l, d_in, dqkv, b, h, t, dh, scale,
+    )?
+}
+
+pub fn gpu_flash_attn_bwd_dq_bf16_wmma_qkv(
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv: bloodspark_cuda.pool.GpuBuf,
+    do_pack: bloodspark_cuda.pool.GpuBuf,
+    l: bloodspark_cuda.pool.GpuBuf,
+    d_in: bloodspark_cuda.pool.GpuBuf,
+    dqkv: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    h: u32,
+    t: u32,
+    dh: u32,
+    scale: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.flash_attn.gpu_flash_attn_bwd_dq_bf16_wmma_qkv(
+        fa, pool, mut args, qkv, do_pack, l, d_in, dqkv, b, h, t, dh, scale,
+    )?
+}
+
+pub fn optim_util_load(ptx_path: str) -> bloodspark_cuda.optim_util.OptimUtilKernels
+    needs { std.sys.Fs, bloodspark_cuda.ffi.CudaDriver }
+    fails { std.sys.IoError, bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.optim_util.optim_util_load(ptx_path)?
+}
+
+pub fn optim_util_unload(mut ok: bloodspark_cuda.optim_util.OptimUtilKernels)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.optim_util.optim_util_unload(mut ok)?
+}
+
+pub fn gpu_qkv_unpack_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv: bloodspark_cuda.pool.GpuBuf,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_qkv_unpack_f32(ok, pool, mut args, qkv, q, k, v, b, t, h, dh)?
+}
+
+pub fn gpu_qkv_unpack_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    qkv: bloodspark_cuda.pool.GpuBuf,
+    q: bloodspark_cuda.pool.GpuBuf,
+    k: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_qkv_unpack_bf16(ok, pool, mut args, qkv, q, k, v, b, t, h, dh)?
+}
+
+pub fn gpu_qkv_pack_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dq: bloodspark_cuda.pool.GpuBuf,
+    dk: bloodspark_cuda.pool.GpuBuf,
+    dv: bloodspark_cuda.pool.GpuBuf,
+    dqkv: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_qkv_pack_f32(ok, pool, mut args, dq, dk, dv, dqkv, b, t, h, dh)?
+}
+
+pub fn gpu_qkv_pack_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dq: bloodspark_cuda.pool.GpuBuf,
+    dk: bloodspark_cuda.pool.GpuBuf,
+    dv: bloodspark_cuda.pool.GpuBuf,
+    dqkv: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_qkv_pack_bf16(ok, pool, mut args, dq, dk, dv, dqkv, b, t, h, dh)?
+}
+
+pub fn gpu_attn_pack_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    attn_out: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_attn_pack_f32(ok, pool, mut args, attn_out, out, b, t, h, dh)?
+}
+
+pub fn gpu_attn_pack_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    attn_out: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_attn_pack_bf16(ok, pool, mut args, attn_out, out, b, t, h, dh)?
+}
+
+pub fn gpu_attn_unpack_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    d_attn: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_attn_unpack_f32(ok, pool, mut args, dout, d_attn, b, t, h, dh)?
+}
+
+pub fn gpu_attn_unpack_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    dout: bloodspark_cuda.pool.GpuBuf,
+    d_attn: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    h: u32,
+    dh: u32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_attn_unpack_bf16(ok, pool, mut args, dout, d_attn, b, t, h, dh)?
+}
+
+pub fn gpu_add_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_add_f32(ok, pool, mut args, a, b, out)?
+}
+
+pub fn gpu_add_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    a: bloodspark_cuda.pool.GpuBuf,
+    b: bloodspark_cuda.pool.GpuBuf,
+    out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_add_bf16(ok, pool, mut args, a, b, out)?
+}
+
+pub fn gpu_cast_f32_to_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    src: bloodspark_cuda.pool.GpuBuf,
+    dst: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_cast_f32_to_bf16(ok, pool, mut args, src, dst)?
+}
+
+pub fn gpu_cast_bf16_to_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    src: bloodspark_cuda.pool.GpuBuf,
+    dst: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_cast_bf16_to_f32(ok, pool, mut args, src, dst)?
+}
+
+pub fn gpu_grad_norm_sq_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    g: bloodspark_cuda.pool.GpuBuf,
+    norm_sq_out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_grad_norm_sq_f32(ok, pool, mut args, g, norm_sq_out)?
+}
+
+pub fn gpu_grad_norm_sq_bf16(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    g: bloodspark_cuda.pool.GpuBuf,
+    norm_sq_out: bloodspark_cuda.pool.GpuBuf
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_grad_norm_sq_bf16(ok, pool, mut args, g, norm_sq_out)?
+}
+
+pub fn gpu_adamw_step_f32(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    param: bloodspark_cuda.pool.GpuBuf,
+    param_bf16_ptr: u64,
+    grad: bloodspark_cuda.pool.GpuBuf,
+    m: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    norm_sq_ptr: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_adamw_step_f32(
+        ok, pool, mut args, param, param_bf16_ptr, grad, m, v, norm_sq_ptr,
+        lr, beta1, beta2, eps, weight_decay, inv_bc1, inv_bc2, max_norm,
+    )?
+}
+
+pub fn gpu_adamw_step_f32_shadow(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    param: bloodspark_cuda.pool.GpuBuf,
+    param_bf16: bloodspark_cuda.pool.GpuBuf,
+    grad: bloodspark_cuda.pool.GpuBuf,
+    m: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    norm_sq: bloodspark_cuda.pool.GpuBuf,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_adamw_step_f32_shadow(
+        ok, pool, mut args, param, param_bf16, grad, m, v, norm_sq,
+        lr, beta1, beta2, eps, weight_decay, inv_bc1, inv_bc2, max_norm,
+    )?
+}
+
+pub fn gpu_adamw_step_bf16_grad(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    param: bloodspark_cuda.pool.GpuBuf,
+    param_bf16_ptr: u64,
+    grad: bloodspark_cuda.pool.GpuBuf,
+    m: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    norm_sq_ptr: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_adamw_step_bf16_grad(
+        ok, pool, mut args, param, param_bf16_ptr, grad, m, v, norm_sq_ptr,
+        lr, beta1, beta2, eps, weight_decay, inv_bc1, inv_bc2, max_norm,
+    )?
+}
+
+pub fn gpu_adamw_step_bf16_grad_shadow(
+    ok: bloodspark_cuda.optim_util.OptimUtilKernels,
+    pool: bloodspark_cuda.pool.GpuPool,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    param: bloodspark_cuda.pool.GpuBuf,
+    param_bf16: bloodspark_cuda.pool.GpuBuf,
+    grad: bloodspark_cuda.pool.GpuBuf,
+    m: bloodspark_cuda.pool.GpuBuf,
+    v: bloodspark_cuda.pool.GpuBuf,
+    norm_sq: bloodspark_cuda.pool.GpuBuf,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    inv_bc1: f32,
+    inv_bc2: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.optim_util.gpu_adamw_step_bf16_grad_shadow(
+        ok, pool, mut args, param, param_bf16, grad, m, v, norm_sq,
+        lr, beta1, beta2, eps, weight_decay, inv_bc1, inv_bc2, max_norm,
+    )?
+}
+
+pub fn gpt_param_count(cfg: bloodspark_cuda.gpt.GptConfig) -> u64 {
+    bloodspark_cuda.gpt.gpt_param_count(cfg)
+}
+
+pub fn gpt_alloc(
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cfg: bloodspark_cuda.gpt.GptConfig
+) -> bloodspark_cuda.gpt.GptModel
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_alloc(mut pool, cfg)?
+}
+
+pub fn gpt_sync_bf16_weights(
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+)
+    needs { bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_sync_bf16_weights(model, pool, ou, mut args)?
+}
+
+pub fn gpt_init_weights_from_host(
+    mut model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    weights: [f32]
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_init_weights_from_host(mut model, pool, ou, mut args, weights)?
+}
+
+pub fn gpt_dump_weights_to_host(
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+) -> Vec<f32>
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_dump_weights_to_host(model, pool)?
+}
+
+pub fn gpt_step(
+    mut model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    weight_decay: f32,
+    max_norm: f32,
+    return_loss: bool
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_step(
+        mut model, mut pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, b, t, lr, beta1, beta2, eps_opt, weight_decay, max_norm, return_loss,
+    )?
+}
+
+pub fn gpt_init_gpt2_random(
+    mut model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    seed: u64
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_init_gpt2_random(mut model, pool, ou, mut args, seed)?
+}
+
+pub fn gpt_zero_grads(
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails { bloodspark_cuda.error.StaleGpuTensor, bloodspark_cuda.error.CudaError }
+{
+    bloodspark_cuda.gpt.gpt_zero_grads(model, pool)?
+}
+
+pub fn gpt_eval_loss(
+    model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_eval_loss(
+        model, mut pool, cublas, ops, fa, tf, ou, mut args, tokens_gpu, targets_gpu, b, t,
+    )?
+}
+
+pub fn gpt_forward_last_logits(
+    model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    seq_len: u32,
+    mut logits_out: [f32]
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_forward_last_logits(
+        model, mut pool, cublas, ops, fa, tf, ou, mut args, tokens_gpu, seq_len, mut logits_out,
+    )?
+}
+
+pub fn gpt_forward_backward_accum(
+    model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    micro_step: u32,
+    grad_accum: u32,
+    return_loss: bool
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_forward_backward_accum(
+        model, mut pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, b, t, micro_step, grad_accum, return_loss,
+    )?
+}
+
+pub fn gpt_forward_backward_accum_ddp(
+    model: bloodspark_cuda.gpt.GptModel,
+    mut pool: bloodspark_cuda.pool.GpuPool,
+    cublas: bloodspark_cuda.cublas.CublasHandle,
+    ops: bloodspark_cuda.ops.OpsKernels,
+    fa: bloodspark_cuda.flash_attn.FlashAttnKernels,
+    tf: bloodspark_cuda.transformer.TransformerKernels,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    tokens_gpu: bloodspark_cuda.pool.GpuBuf,
+    targets_gpu: bloodspark_cuda.pool.GpuBuf,
+    b: u32,
+    t: u32,
+    micro_step: u32,
+    grad_accum: u32,
+    return_loss: bool,
+    comm: bloodspark_cuda.nccl.NcclComm,
+    comm_stream: u64,
+    sync_ev: bloodspark_cuda.cublas.CudaEvent,
+    comm_done_ev: bloodspark_cuda.cublas.CudaEvent
+) -> f32
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_forward_backward_accum_ddp(
+        model, mut pool, cublas, ops, fa, tf, ou, mut args,
+        tokens_gpu, targets_gpu, b, t, micro_step, grad_accum, return_loss,
+        comm, comm_stream, sync_ev, comm_done_ev,
+    )?
+}
+
+pub fn gpt_optim_step(
+    mut model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps_opt: f32,
+    weight_decay: f32,
+    max_norm: f32
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    bloodspark_cuda.gpt.gpt_optim_step(
+        mut model, pool, ou, mut args, lr, beta1, beta2, eps_opt, weight_decay, max_norm,
+    )?
+}
+
+pub fn gpt_save_bspk(
+    path: str,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, std.sys.Fs }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        std.sys.IoError,
+    }
+{
+    bloodspark_cuda.bspk_io.gpt_save_bspk(path, model, pool)?
+}
+
+pub fn gpt_load_bspk(
+    path: str,
+    mut model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    ou: bloodspark_cuda.optim_util.OptimUtilKernels,
+    mut args: bloodspark_cuda.ptx.KernelArgs
+)
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, std.sys.Fs }
+    fails {
+        bloodspark_cuda.bspk_io.BspkError,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuShape,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+        std.sys.IoError,
+    }
+{
+    bloodspark_cuda.bspk_io.gpt_load_bspk(path, mut model, pool, ou, mut args)?
+}
+
+pub fn check_nccl(op: str, code: i32) fails { bloodspark_cuda.error.NcclError } {
+    bloodspark_cuda.error.check_nccl(op, code)?
+}
+
+pub fn nccl_version() -> i32
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_version()?
+}
+
+pub fn nccl_get_unique_id() -> Vec<u8>
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_get_unique_id()?
+}
+
+pub fn nccl_comm_init_rank(world_size: i32, uid: [u8], rank: i32) -> bloodspark_cuda.nccl.NcclComm
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_comm_init_rank(world_size, uid, rank)?
+}
+
+pub fn nccl_comm_destroy(mut comm: bloodspark_cuda.nccl.NcclComm)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_comm_destroy(mut comm)?
+}
+
+pub fn nccl_group_start()
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_group_start()?
+}
+
+pub fn nccl_group_end()
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.nccl.nccl_group_end()?
+}
+
+pub fn nccl_allreduce_avg_f32(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    pool: bloodspark_cuda.pool.GpuPool,
+    buf: bloodspark_cuda.pool.GpuBuf,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.nccl_allreduce_avg_f32(comm, pool, buf, stream)?
+}
+
+pub fn nccl_allreduce_sum_f32(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    pool: bloodspark_cuda.pool.GpuPool,
+    buf: bloodspark_cuda.pool.GpuBuf,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.nccl_allreduce_sum_f32(comm, pool, buf, stream)?
+}
+
+pub fn gpt_allreduce_grads(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.gpt_allreduce_grads(comm, model, pool, stream)?
+}
+
+pub fn gpt_allreduce_head_grads(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.gpt_allreduce_head_grads(comm, model, pool, stream)?
+}
+
+pub fn gpt_allreduce_layer_grads(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    layer: bloodspark_cuda.gpt.GptLayerBufs,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.gpt_allreduce_layer_grads(comm, layer, pool, stream)?
+}
+
+pub fn gpt_allreduce_embed_grads(
+    comm: bloodspark_cuda.nccl.NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    bloodspark_cuda.nccl.gpt_allreduce_embed_grads(comm, model, pool, stream)?
 }

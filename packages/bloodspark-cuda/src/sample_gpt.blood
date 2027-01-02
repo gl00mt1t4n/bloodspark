@@ -1,0 +1,648 @@
+namespace bloodspark_cuda.sample_gpt
+
+// Autoregressive text-token generation driver from a saved BSPK v1 checkpoint.
+// Reads key=value config from /tmp/sample_gpt.cfg.
+
+struct SampleCfg {
+    pub ckpt_path: str
+    pub prompt_bin: str
+    pub out_bin: str
+    pub logits_out_bin: str
+    pub vocab_size: u32
+    pub max_seq_len: u32
+    pub d_model: u32
+    pub n_heads: u32
+    pub n_layers: u32
+    pub mlp_hidden: u32
+    pub max_new_tokens: u32
+    pub temperature: f32
+    pub top_k: u32
+    pub seed: u64
+    pub pool_mb: u64
+    pub is_bf16: bool
+}
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$msg\n")?
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn pow10_f64(exp: i64) -> f64 {
+    let res: f64 = 1.0
+    if (exp >= 0) {
+        for _ in 0..exp.to_u64() {
+            res = res * 10.0
+        }
+    } else {
+        for _ in 0..(0 - exp).to_u64() {
+            res = res * 0.1
+        }
+    }
+    res
+}
+
+priv fn parse_u64_val(s: str, fallback: u64) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let v = b.view_of()
+    if (v.len() == 0) {
+        return fallback
+    }
+    let acc: u64 = 0
+    for i in 0..v.len() {
+        let ch = v[i]
+        if (ch < 48 || ch > 57) {
+            return fallback
+        }
+        acc = acc * 10 + (ch - 48).to_u64()
+    }
+    acc
+}
+
+priv fn parse_f32_val(s: str, fallback: f32) -> f32 {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let v = b.view_of()
+    if (v.len() == 0) {
+        return fallback
+    }
+    let idx: u64 = 0
+    let neg: bool = false
+    if (v[0] == 45) {
+        neg = true
+        idx = 1
+    } else if (v[0] == 43) {
+        idx = 1
+    }
+    let int_part: f64 = 0.0
+    while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+        int_part = int_part * 10.0 + (v[idx] - 48).to_f64()
+        idx = idx + 1
+    }
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 1.0
+    if (idx < v.len() && v[idx] == 46) {
+        idx = idx + 1
+        while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+            frac_part = frac_part * 10.0 + (v[idx] - 48).to_f64()
+            frac_scale = frac_scale * 10.0
+            idx = idx + 1
+        }
+    }
+    let exp_val: i64 = 0
+    if (idx < v.len() && (v[idx] == 101 || v[idx] == 69)) {
+        idx = idx + 1
+        let eneg: bool = false
+        if (idx < v.len() && v[idx] == 45) {
+            eneg = true
+            idx = idx + 1
+        } else if (idx < v.len() && v[idx] == 43) {
+            idx = idx + 1
+        }
+        while (idx < v.len() && v[idx] >= 48 && v[idx] <= 57) {
+            exp_val = exp_val * 10 + (v[idx] - 48).to_i64()
+            idx = idx + 1
+        }
+        if (eneg) {
+            exp_val = 0 - exp_val
+        }
+    }
+    let val = (int_part + frac_part / frac_scale) * pow10_f64(exp_val)
+    if (neg) { (0.0 - val).to_f32() } else { val.to_f32() }
+}
+
+priv fn default_cfg() -> SampleCfg {
+    SampleCfg {
+        ckpt_path: ""
+        prompt_bin: ""
+        out_bin: "/tmp/sample_out.bin"
+        logits_out_bin: ""
+        vocab_size: 50304
+        max_seq_len: 512
+        d_model: 768
+        n_heads: 12
+        n_layers: 12
+        mlp_hidden: 3072
+        max_new_tokens: 64
+        temperature: 0.8
+        top_k: 40
+        seed: 1337
+        pool_mb: 4096
+        is_bf16: true
+    }
+}
+
+priv fn split_lines_kv(text: str, mut cfg: SampleCfg) needs { std.sys.Stdio } {
+    let raw = std.bytes.Bytes.with_capacity(text.len())
+    raw.push_str(text)
+    let v = raw.view_of()
+    let start: u64 = 0
+    let len = v.len()
+    while (start <= len) {
+        let end = start
+        while (end < len && v[end] != 10) {
+            end = end + 1
+        }
+        if (end > start) {
+            let line_s = std.text.from_utf8_slice(v[start..end]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config line")
+                    ""
+                }
+            }
+            let trimmed = line_s.trim()
+            if (trimmed.len() > 0 && !trimmed.starts_with("#")) {
+                let lb = std.bytes.Bytes.with_capacity(trimmed.len())
+                lb.push_str(trimmed)
+                let lv = lb.view_of()
+                let eq = lv.len()
+                for i in 0..lv.len() {
+                    if (lv[i] == 61) {
+                        eq = i
+                        break
+                    }
+                }
+                if (eq < lv.len()) {
+                    let key_s = std.text.from_utf8_slice(lv[0..eq]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config key")
+                            ""
+                        }
+                    }
+                    let val_s = std.text.from_utf8_slice(lv[(eq + 1)..lv.len()]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("WARN: skipping malformed UTF-8 config value")
+                            ""
+                        }
+                    }
+                    let k = key_s.trim()
+                    let val = val_s.trim()
+                    if (k == "ckpt_path") { cfg.ckpt_path = val }
+                    else if (k == "prompt_bin") { cfg.prompt_bin = val }
+                    else if (k == "out_bin") { cfg.out_bin = val }
+                    else if (k == "logits_out_bin") { cfg.logits_out_bin = val }
+                    else if (k == "vocab_size") { cfg.vocab_size = parse_u64_val(val, cfg.vocab_size.to_u64()).to_u32() }
+                    else if (k == "max_seq_len") { cfg.max_seq_len = parse_u64_val(val, cfg.max_seq_len.to_u64()).to_u32() }
+                    else if (k == "d_model") { cfg.d_model = parse_u64_val(val, cfg.d_model.to_u64()).to_u32() }
+                    else if (k == "n_heads") { cfg.n_heads = parse_u64_val(val, cfg.n_heads.to_u64()).to_u32() }
+                    else if (k == "n_layers") { cfg.n_layers = parse_u64_val(val, cfg.n_layers.to_u64()).to_u32() }
+                    else if (k == "mlp_hidden") { cfg.mlp_hidden = parse_u64_val(val, cfg.mlp_hidden.to_u64()).to_u32() }
+                    else if (k == "max_new_tokens") { cfg.max_new_tokens = parse_u64_val(val, cfg.max_new_tokens.to_u64()).to_u32() }
+                    else if (k == "temperature") { cfg.temperature = parse_f32_val(val, cfg.temperature) }
+                    else if (k == "top_k") { cfg.top_k = parse_u64_val(val, cfg.top_k.to_u64()).to_u32() }
+                    else if (k == "seed") { cfg.seed = parse_u64_val(val, cfg.seed) }
+                    else if (k == "pool_mb") { cfg.pool_mb = parse_u64_val(val, cfg.pool_mb) }
+                    else if (k == "precision") {
+                        cfg.is_bf16 = (val != "f32" && val != "fp32" && val != "fp32_strict")
+                    }
+                }
+            }
+        }
+        start = end + 1
+    }
+}
+
+priv fn load_cfg() -> SampleCfg needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = default_cfg()
+    let raw = std.sys.Fs.read("/tmp/sample_gpt.cfg") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("INFO: /tmp/sample_gpt.cfg not found, using built-in defaults")
+            return cfg
+        }
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("WARN: invalid UTF-8 in /tmp/sample_gpt.cfg, using defaults")
+            return cfg
+        }
+    }
+    split_lines_kv(text, mut cfg)
+    cfg
+}
+
+priv fn load_prompt_u32(path: str) -> Vec<u32>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, bloodspark_cuda.error.InvalidGpuShape }
+{
+    let raw = std.sys.Fs.read(path)?
+    let nbytes = raw.len()
+    if (nbytes == 0 || (nbytes % 4) != 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "prompt_bin must be non-empty multiple of 4 bytes (u32 LE)" }
+    }
+    let n: u64 = nbytes / 4
+    let view = raw.view_of()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(read_u32_le(view, i * 4))
+    }
+    out
+}
+
+priv fn write_tokens_u32(path: str, tokens: [u32])
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let n = tokens.len()
+    let buf = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        buf.push_u32_le(tokens[i])
+    }
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn write_logits_f32(path: str, logits: [f32])
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let n = logits.len()
+    let buf = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        buf.push_u32_le(std.f32.to_bits(logits[i]))
+    }
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    if (x == 0) {
+        x = 0x9E3779B97F4A7C15
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn rng_uniform_0_1(mut state: u64) -> f64 {
+    let r = xorshift64(mut state) >> 11
+    r.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+priv fn wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    let mask: u64 = 4294967295
+    let a0: u64 = a & mask
+    let a1: u64 = a >> 32
+    let b0: u64 = b & mask
+    let b1: u64 = b >> 32
+    let lo: u64 = a0 * b0
+    let mid1: u64 = a0 * b1
+    let mid2: u64 = a1 * b0
+    let mid: u64 = (mid1 & mask) + (mid2 & mask)
+    let res_hi: u64 = ((lo >> 32) + mid) & mask
+    (res_hi << 32) | (lo & mask)
+}
+
+priv fn fnv1a_f32_slice(xs: [f32]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..xs.len() {
+        let bits: u32 = std.f32.to_bits(xs[i])
+        let b0: u64 = (bits & 255).to_u64()
+        let b1: u64 = ((bits >> 8) & 255).to_u64()
+        let b2: u64 = ((bits >> 16) & 255).to_u64()
+        let b3: u64 = ((bits >> 24) & 255).to_u64()
+        hash = wrapping_mul_u64(hash ^ b0, prime)
+        hash = wrapping_mul_u64(hash ^ b1, prime)
+        hash = wrapping_mul_u64(hash ^ b2, prime)
+        hash = wrapping_mul_u64(hash ^ b3, prime)
+    }
+    hash
+}
+
+priv fn sample_argmax(logits: [f32]) -> u32 {
+    let best_idx: u64 = 0
+    let best_val: f32 = logits[0]
+    for i in 1..logits.len() {
+        if (logits[i] > best_val) {
+            best_val = logits[i]
+            best_idx = i
+        }
+    }
+    best_idx.to_u32()
+}
+
+priv fn sample_topk(
+    logits: [f32],
+    temperature: f32,
+    top_k: u32,
+    mut rng_state: u64,
+    mut top_idx: [u32],
+    mut top_val: [f32],
+    mut probs: [f64]
+) -> u32 {
+    if (temperature <= 0.0 || top_k == 1) {
+        return sample_argmax(logits)
+    }
+    let v = logits.len()
+    let k: u64 = top_k.to_u64()
+    if (k == 0 || k > v) {
+        k = v
+    }
+
+    if (k > top_idx.len()) {
+        // Full-vocab temperature sampling fallback when k exceeds pre-allocated top-k buffer.
+        let inv_t: f64 = 1.0 / temperature.to_f64()
+        let max_l: f64 = logits[0].to_f64() * inv_t
+        for i in 1..v {
+            let scaled = logits[i].to_f64() * inv_t
+            if (scaled > max_l) {
+                max_l = scaled
+            }
+        }
+        let sum: f64 = 0.0
+        for i in 0..v {
+            let e = std.f64.exp(logits[i].to_f64() * inv_t - max_l)
+            sum = sum + e
+        }
+        let u = rng_uniform_0_1(mut rng_state) * sum
+        let acc: f64 = 0.0
+        for i in 0..v {
+            acc = acc + std.f64.exp(logits[i].to_f64() * inv_t - max_l)
+            if (acc >= u) {
+                return i.to_u32()
+            }
+        }
+        return (v - 1).to_u32()
+    }
+
+    // Track descending top-k entries using insertion into fixed buffers.
+    let filled: u64 = 0
+    for i in 0..v {
+        let lv = logits[i]
+        if (filled < k) {
+            let pos = filled
+            while (pos > 0 && lv > top_val[pos - 1]) {
+                top_val[pos] = top_val[pos - 1]
+                top_idx[pos] = top_idx[pos - 1]
+                pos = pos - 1
+            }
+            top_val[pos] = lv
+            top_idx[pos] = i.to_u32()
+            filled = filled + 1
+        } else if (lv > top_val[k - 1]) {
+            let pos = k - 1
+            while (pos > 0 && lv > top_val[pos - 1]) {
+                top_val[pos] = top_val[pos - 1]
+                top_idx[pos] = top_idx[pos - 1]
+                pos = pos - 1
+            }
+            top_val[pos] = lv
+            top_idx[pos] = i.to_u32()
+        }
+    }
+
+    let inv_t: f64 = 1.0 / temperature.to_f64()
+    let max_l: f64 = top_val[0].to_f64() * inv_t
+    let sum: f64 = 0.0
+    for i in 0..k {
+        let e = std.f64.exp(top_val[i].to_f64() * inv_t - max_l)
+        probs[i] = e
+        sum = sum + e
+    }
+    let u = rng_uniform_0_1(mut rng_state) * sum
+    let acc: f64 = 0.0
+    for i in 0..k {
+        acc = acc + probs[i]
+        if (acc >= u) {
+            return top_idx[i]
+        }
+    }
+    top_idx[k - 1]
+}
+
+priv fn run_sample() -> bool
+    needs { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas, std.sys.Stdio, std.sys.Fs }
+    fails {
+        bloodspark_cuda.bspk_io.BspkError,
+        bloodspark_cuda.error.CudaError,
+        bloodspark_cuda.error.CublasError,
+        bloodspark_cuda.error.GpuOutOfMemory,
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuMark,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.InvalidGpuShape,
+        std.sys.IoError,
+    }
+{
+    let scfg = load_cfg()
+    if (scfg.ckpt_path.len() == 0) {
+        fail bloodspark_cuda.bspk_io.BspkError { reason: "ckpt_path must be set in /tmp/sample_gpt.cfg" }
+    }
+    if (scfg.prompt_bin.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuShape { reason: "prompt_bin must be set in /tmp/sample_gpt.cfg" }
+    }
+
+    let prec = if (scfg.is_bf16) {
+        bloodspark_cuda.cublas.GemmPrecision.Bf16
+    } else {
+        bloodspark_cuda.cublas.GemmPrecision.Fp32Strict
+    }
+    let mcfg = bloodspark_cuda.gpt.GptConfig {
+        vocab_size: scfg.vocab_size
+        max_seq_len: scfg.max_seq_len
+        d_model: scfg.d_model
+        n_heads: scfg.n_heads
+        n_layers: scfg.n_layers
+        mlp_hidden: scfg.mlp_hidden
+        eps: 0.00001
+        tie_weights: true
+        precision: prec
+    }
+
+    let prompt = load_prompt_u32(scfg.prompt_bin)?
+    let prompt_len = prompt.len()
+    let all_tokens: Vec<u32> = Vec.with_capacity(prompt_len + scfg.max_new_tokens.to_u64())
+    for i in 0..prompt_len {
+        all_tokens.push(prompt[i])
+    }
+    let gen_tokens: Vec<u32> = Vec.with_capacity(scfg.max_new_tokens.to_u64())
+
+    let ctx = bloodspark_cuda.device.init(0)?
+    defer {
+        bloodspark_cuda.device.destroy(mut ctx) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ctx destroy error in $op: $code")
+            }
+        }
+    }
+    let cublas = bloodspark_cuda.cublas.cublas_new()?
+    defer {
+        bloodspark_cuda.cublas.cublas_destroy(mut cublas) catch {
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("defer cublas destroy error in $op: $code")
+            }
+        }
+    }
+    let ops = bloodspark_cuda.ops.ops_load("kernels/ptx/ops.ptx")?
+    defer {
+        bloodspark_cuda.ops.ops_unload(mut ops) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer ops unload error in $op: $code")
+            }
+        }
+    }
+    let fa = bloodspark_cuda.flash_attn.flash_attn_load("kernels/ptx/flash_attn.ptx")?
+    defer {
+        bloodspark_cuda.flash_attn.flash_attn_unload(mut fa) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer flash_attn unload error in $op: $code")
+            }
+        }
+    }
+    let tf = bloodspark_cuda.transformer.transformer_load("kernels/ptx/transformer.ptx")?
+    defer {
+        bloodspark_cuda.transformer.transformer_unload(mut tf) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer transformer unload error in $op: $code")
+            }
+        }
+    }
+    let ou = bloodspark_cuda.optim_util.optim_util_load("kernels/ptx/optim_util.ptx")?
+    defer {
+        bloodspark_cuda.optim_util.optim_util_unload(mut ou) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer optim_util unload error in $op: $code")
+            }
+        }
+    }
+
+    let pool_bytes: u64 = scfg.pool_mb * 1024 * 1024
+    let pool = bloodspark_cuda.pool.gpu_pool_new(pool_bytes, 1)?
+    defer {
+        bloodspark_cuda.pool.gpu_pool_destroy(mut pool) catch {
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("defer pool destroy error in $op: $code")
+            }
+        }
+    }
+
+    let args = bloodspark_cuda.ptx.args_new()
+    let model = bloodspark_cuda.gpt.gpt_alloc(mut pool, mcfg)?
+    bloodspark_cuda.bspk_io.gpt_load_bspk(scfg.ckpt_path, mut model, pool, ou, mut args)?
+
+    let max_t: u64 = scfg.max_seq_len.to_u64()
+    let v_u64: u64 = scfg.vocab_size.to_u64()
+    let tokens_gpu = bloodspark_cuda.pool.gpu_pool_alloc(mut pool, max_t, bloodspark_cuda.pool.GpuDtype.U32)?
+
+    let logits_host: Vec<f32> = Vec.with_capacity(v_u64)
+    for _ in 0..v_u64 {
+        logits_host.push(0.0)
+    }
+    let topk_cap: u64 = 256
+    let top_idx: Vec<u32> = Vec.with_capacity(topk_cap)
+    let top_val: Vec<f32> = Vec.with_capacity(topk_cap)
+    let probs: Vec<f64> = Vec.with_capacity(topk_cap)
+    for _ in 0..topk_cap {
+        top_idx.push(0)
+        top_val.push(0.0)
+        probs.push(0.0)
+    }
+
+    let rng_state: u64 = scfg.seed
+    let step0_hash: u64 = 0
+    let l0: f32 = 0.0
+    let l1: f32 = 0.0
+    let l2: f32 = 0.0
+    let l3: f32 = 0.0
+
+    for step in 0..scfg.max_new_tokens.to_u64() {
+        let total = all_tokens.len()
+        let cur_len = if (total > max_t) { max_t } else { total }
+        let start = total - cur_len
+        let ctx_host: Vec<u32> = Vec.with_capacity(cur_len)
+        for i in 0..cur_len {
+            ctx_host.push(all_tokens[start + i])
+        }
+        let tok_view = bloodspark_cuda.pool.GpuBuf {
+            ptr: tokens_gpu.ptr
+            numel: cur_len
+            bytes: cur_len * 4
+            dtype: bloodspark_cuda.pool.GpuDtype.U32
+            gen: tokens_gpu.gen
+            pool_id: tokens_gpu.pool_id
+        }
+        bloodspark_cuda.pool.gpu_pool_copy_h2d_u32(pool, tok_view, ctx_host)?
+        bloodspark_cuda.gpt.gpt_forward_last_logits(
+            model, mut pool, cublas, ops, fa, tf, ou, mut args,
+            tok_view, cur_len.to_u32(), mut logits_host,
+        )?
+        if (step == 0) {
+            step0_hash = fnv1a_f32_slice(logits_host)
+            if (v_u64 > 0) { l0 = logits_host[0] }
+            if (v_u64 > 1) { l1 = logits_host[1] }
+            if (v_u64 > 2) { l2 = logits_host[2] }
+            if (v_u64 > 3) { l3 = logits_host[3] }
+            write_line("LOGITS0_FNV1A hash=${step0_hash} l0=${l0} l1=${l1} l2=${l2} l3=${l3}")?
+            if (scfg.logits_out_bin.len() > 0) {
+                write_logits_f32(scfg.logits_out_bin, logits_host)?
+            }
+        }
+        let next_tok = sample_topk(
+            logits_host, scfg.temperature, scfg.top_k, mut rng_state,
+            mut top_idx, mut top_val, mut probs,
+        )
+        gen_tokens.push(next_tok)
+        all_tokens.push(next_tok)
+    }
+
+    write_tokens_u32(scfg.out_bin, gen_tokens)?
+    write_line("SAMPLE_OK prompt_len=${prompt_len} gen_len=${gen_tokens.len()} alloc_calls=${pool.alloc_calls}")?
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    provide { bloodspark_cuda.ffi.CudaDriver, bloodspark_cuda.ffi.CudaLaunch, bloodspark_cuda.ffi.Cublas } {
+        let ok = run_sample() catch {
+            bloodspark_cuda.bspk_io.BspkError { reason } => {
+                std.sys.Stdio.eprintln("BSPK error: $reason")
+                false
+            }
+            bloodspark_cuda.error.CudaError { op, code } => {
+                std.sys.Stdio.eprintln("CUDA error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.CublasError { op, code } => {
+                std.sys.Stdio.eprintln("cuBLAS error in $op: code $code")
+                false
+            }
+            bloodspark_cuda.error.GpuOutOfMemory { requested, available } => {
+                std.sys.Stdio.eprintln("Unexpected OOM: requested=$requested available=$available")
+                false
+            }
+            bloodspark_cuda.error.StaleGpuTensor { expected_gen, actual_gen } => {
+                std.sys.Stdio.eprintln("Unexpected StaleGpuTensor: expected=$expected_gen actual=$actual_gen")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuDtype { op } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuDtype in $op")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuMark { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuMark: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuCopy { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuCopy: $reason")
+                false
+            }
+            bloodspark_cuda.error.InvalidGpuShape { reason } => {
+                std.sys.Stdio.eprintln("Unexpected InvalidGpuShape: $reason")
+                false
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("IO error in sample_gpt")
+                false
+            }
+        }
+        if (ok) { 0 } else { 1 }
+    }
+}

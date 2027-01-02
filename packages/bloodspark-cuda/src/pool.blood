@@ -5,6 +5,7 @@ pub enum GpuDtype {
     F32,
     Bf16,
     I32,
+    U32,
     U8,
 }
 
@@ -13,6 +14,7 @@ pub fn dtype_bytes(dt: GpuDtype) -> u64 {
         GpuDtype.F32 => 4,
         GpuDtype.Bf16 => 2,
         GpuDtype.I32 => 4,
+        GpuDtype.U32 => 4,
         GpuDtype.U8 => 1,
     }
 }
@@ -22,6 +24,7 @@ pub fn is_f32(dt: GpuDtype) -> bool {
         GpuDtype.F32 => true,
         GpuDtype.Bf16 => false,
         GpuDtype.I32 => false,
+        GpuDtype.U32 => false,
         GpuDtype.U8 => false,
     }
 }
@@ -31,6 +34,17 @@ pub fn is_bf16(dt: GpuDtype) -> bool {
         GpuDtype.F32 => false,
         GpuDtype.Bf16 => true,
         GpuDtype.I32 => false,
+        GpuDtype.U32 => false,
+        GpuDtype.U8 => false,
+    }
+}
+
+pub fn is_u32(dt: GpuDtype) -> bool {
+    match dt {
+        GpuDtype.F32 => false,
+        GpuDtype.Bf16 => false,
+        GpuDtype.I32 => false,
+        GpuDtype.U32 => true,
         GpuDtype.U8 => false,
     }
 }
@@ -239,6 +253,28 @@ pub fn gpu_pool_fill_sentinel_f32(pool: GpuPool, buf: GpuBuf)
     }
 }
 
+pub fn gpu_pool_fill_sentinel_bf16(pool: GpuPool, buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_bf16(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_fill_sentinel_bf16",
+        }
+    }
+    if (buf.bytes > 0) {
+        bloodspark_cuda.error.check_cuda(
+            "cuMemsetD8_v2",
+            bloodspark_cuda.ffi.CudaDriver.cu_memset_d8(buf.ptr, 127, buf.bytes),
+        )?
+    }
+}
+
 pub fn gpu_pool_mark(mut pool: GpuPool) -> GpuMark {
     if (pool.generation == 0) {
         pool.generation = 1
@@ -435,6 +471,90 @@ pub fn gpu_pool_copy_d2h_bf16(pool: GpuPool, mut dst: [u16], buf: GpuBuf)
     bloodspark_cuda.error.check_cuda(
         "cuMemcpyDtoH_v2",
         bloodspark_cuda.ffi.CudaDriver.cu_memcpy_dtoh_u16(mut dst, buf.ptr, bytes),
+    )?
+}
+
+pub fn gpu_pool_copy_h2d_u32(pool: GpuPool, buf: GpuBuf, src: [u32])
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_u32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_h2d_u32",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_u32 destination device pointer is null",
+        }
+    }
+    if (src.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_u32 source slice is empty",
+        }
+    }
+    if (src.len() > u64_max() / 4) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_u32 byte size overflow",
+        }
+    }
+    let bytes: u64 = src.len() * 4
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_h2d_u32 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyHtoD_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_htod_u32(buf.ptr, src, bytes),
+    )?
+}
+
+pub fn gpu_pool_copy_d2h_u32(pool: GpuPool, mut dst: [u32], buf: GpuBuf)
+    needs { bloodspark_cuda.ffi.CudaDriver }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.InvalidGpuCopy,
+        bloodspark_cuda.error.CudaError,
+    }
+{
+    gpu_pool_validate(pool, buf)?
+    if (!is_u32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype {
+            op: "gpu_pool_copy_d2h_u32",
+        }
+    }
+    if (buf.ptr == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_u32 source device pointer is null",
+        }
+    }
+    if (dst.len() == 0) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_u32 destination slice is empty",
+        }
+    }
+    if (dst.len() > u64_max() / 4) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_u32 byte size overflow",
+        }
+    }
+    let bytes: u64 = dst.len() * 4
+    if (bytes != buf.bytes) {
+        fail bloodspark_cuda.error.InvalidGpuCopy {
+            reason: "gpu_pool_copy_d2h_u32 byte length mismatch",
+        }
+    }
+    bloodspark_cuda.error.check_cuda(
+        "cuMemcpyDtoH_v2",
+        bloodspark_cuda.ffi.CudaDriver.cu_memcpy_dtoh_u32(mut dst, buf.ptr, bytes),
     )?
 }
 

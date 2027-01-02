@@ -1,0 +1,296 @@
+namespace bloodspark_cuda.nccl
+
+pub const NCCL_FLOAT32: i32 = 7
+pub const NCCL_SUM: i32 = 0
+pub const NCCL_AVG: i32 = 4
+
+pub struct NcclComm {
+    pub handle: u64
+    pub rank: i32
+    pub world_size: i32
+    pub active: bool
+}
+
+priv fn validate_f32(pool: bloodspark_cuda.pool.GpuPool, buf: bloodspark_cuda.pool.GpuBuf, op: str)
+    fails { bloodspark_cuda.error.StaleGpuTensor, bloodspark_cuda.error.InvalidGpuDtype }
+{
+    bloodspark_cuda.pool.gpu_pool_validate(pool, buf)?
+    if (!bloodspark_cuda.pool.is_f32(buf.dtype)) {
+        fail bloodspark_cuda.error.InvalidGpuDtype { op: op.clone() }
+    }
+}
+
+pub fn nccl_version() -> i32
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    let ver: i32 = 0
+    bloodspark_cuda.error.check_nccl(
+        "ncclGetVersion",
+        bloodspark_cuda.ffi.Nccl.nccl_get_version(mut ver),
+    )?
+    ver
+}
+
+pub fn nccl_get_unique_id() -> Vec<u8>
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    let uid: Vec<u8> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        uid.push(0)
+    }
+    bloodspark_cuda.error.check_nccl(
+        "ncclGetUniqueId",
+        bloodspark_cuda.ffi.Nccl.nccl_get_unique_id(mut uid),
+    )?
+    uid
+}
+
+pub fn nccl_comm_init_rank(world_size: i32, uid: [u8], rank: i32) -> NcclComm
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    if (uid.len() != 128) {
+        fail bloodspark_cuda.error.NcclError {
+            op: "ncclCommInitRank: uid must be 128 bytes"
+            code: -1
+        }
+    }
+    let handle: u64 = 0
+    bloodspark_cuda.error.check_nccl(
+        "ncclCommInitRank",
+        bloodspark_cuda.ffi.Nccl.nccl_comm_init_rank(mut handle, world_size, uid, rank),
+    )?
+    NcclComm {
+        handle: handle
+        rank: rank
+        world_size: world_size
+        active: true
+    }
+}
+
+pub fn nccl_comm_destroy(mut comm: NcclComm)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    if (comm.active && comm.handle != 0) {
+        let h = comm.handle
+        comm.handle = 0
+        comm.active = false
+        bloodspark_cuda.error.check_nccl(
+            "ncclCommDestroy",
+            bloodspark_cuda.ffi.Nccl.nccl_comm_destroy(h),
+        )?
+    }
+}
+
+pub fn nccl_group_start()
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.error.check_nccl(
+        "ncclGroupStart",
+        bloodspark_cuda.ffi.Nccl.nccl_group_start(),
+    )?
+}
+
+pub fn nccl_group_end()
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails { bloodspark_cuda.error.NcclError }
+{
+    bloodspark_cuda.error.check_nccl(
+        "ncclGroupEnd",
+        bloodspark_cuda.ffi.Nccl.nccl_group_end(),
+    )?
+}
+
+pub fn nccl_allreduce_f32(
+    comm: NcclComm,
+    pool: bloodspark_cuda.pool.GpuPool,
+    buf: bloodspark_cuda.pool.GpuBuf,
+    op: i32,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    validate_f32(pool, buf, "nccl_allreduce_f32")?
+    if (!comm.active || comm.handle == 0) {
+        fail bloodspark_cuda.error.NcclError {
+            op: "ncclAllReduce: inactive communicator"
+            code: -1
+        }
+    }
+    if (buf.numel == 0) {
+        return
+    }
+    bloodspark_cuda.error.check_nccl(
+        "ncclAllReduce",
+        bloodspark_cuda.ffi.Nccl.nccl_all_reduce(
+            buf.ptr, buf.ptr, buf.numel, NCCL_FLOAT32, op, comm.handle, stream,
+        ),
+    )?
+}
+
+pub fn nccl_allreduce_avg_f32(
+    comm: NcclComm,
+    pool: bloodspark_cuda.pool.GpuPool,
+    buf: bloodspark_cuda.pool.GpuBuf,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    nccl_allreduce_f32(comm, pool, buf, NCCL_AVG, stream)?
+}
+
+pub fn nccl_allreduce_sum_f32(
+    comm: NcclComm,
+    pool: bloodspark_cuda.pool.GpuPool,
+    buf: bloodspark_cuda.pool.GpuBuf,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    nccl_allreduce_f32(comm, pool, buf, NCCL_SUM, stream)?
+}
+
+pub fn gpt_allreduce_grads(
+    comm: NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    validate_f32(pool, model.wte_g, "gpt_allreduce_grads.wte_g")?
+    validate_f32(pool, model.wpe_g, "gpt_allreduce_grads.wpe_g")?
+    for l in 0..model.layers.len() {
+        let layer = model.layers[l]
+        validate_f32(pool, layer.ln1_g, "gpt_allreduce_grads.ln1_g")?
+        validate_f32(pool, layer.qkv_g, "gpt_allreduce_grads.qkv_g")?
+        validate_f32(pool, layer.proj_g, "gpt_allreduce_grads.proj_g")?
+        validate_f32(pool, layer.ln2_g, "gpt_allreduce_grads.ln2_g")?
+        validate_f32(pool, layer.fc1_g, "gpt_allreduce_grads.fc1_g")?
+        validate_f32(pool, layer.fc2_g, "gpt_allreduce_grads.fc2_g")?
+    }
+    validate_f32(pool, model.lnf_g, "gpt_allreduce_grads.lnf_g")?
+    if (!model.cfg.tie_weights) {
+        validate_f32(pool, model.lm_head_g, "gpt_allreduce_grads.lm_head_g")?
+    }
+
+    nccl_group_start()?
+    nccl_allreduce_avg_f32(comm, pool, model.wte_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, model.wpe_g, stream)?
+    for l in 0..model.layers.len() {
+        let layer = model.layers[l]
+        nccl_allreduce_avg_f32(comm, pool, layer.ln1_g, stream)?
+        nccl_allreduce_avg_f32(comm, pool, layer.qkv_g, stream)?
+        nccl_allreduce_avg_f32(comm, pool, layer.proj_g, stream)?
+        nccl_allreduce_avg_f32(comm, pool, layer.ln2_g, stream)?
+        nccl_allreduce_avg_f32(comm, pool, layer.fc1_g, stream)?
+        nccl_allreduce_avg_f32(comm, pool, layer.fc2_g, stream)?
+    }
+    nccl_allreduce_avg_f32(comm, pool, model.lnf_g, stream)?
+    if (!model.cfg.tie_weights) {
+        nccl_allreduce_avg_f32(comm, pool, model.lm_head_g, stream)?
+    }
+    nccl_group_end()?
+}
+
+pub fn gpt_allreduce_head_grads(
+    comm: NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    validate_f32(pool, model.lnf_g, "gpt_allreduce_head_grads.lnf_g")?
+    if (!model.cfg.tie_weights) {
+        validate_f32(pool, model.lm_head_g, "gpt_allreduce_head_grads.lm_head_g")?
+    }
+
+    nccl_group_start()?
+    nccl_allreduce_avg_f32(comm, pool, model.lnf_g, stream)?
+    if (!model.cfg.tie_weights) {
+        nccl_allreduce_avg_f32(comm, pool, model.lm_head_g, stream)?
+    }
+    nccl_group_end()?
+}
+
+pub fn gpt_allreduce_layer_grads(
+    comm: NcclComm,
+    layer: bloodspark_cuda.gpt.GptLayerBufs,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    validate_f32(pool, layer.fc2_g, "gpt_allreduce_layer_grads.fc2_g")?
+    validate_f32(pool, layer.fc1_g, "gpt_allreduce_layer_grads.fc1_g")?
+    validate_f32(pool, layer.ln2_g, "gpt_allreduce_layer_grads.ln2_g")?
+    validate_f32(pool, layer.proj_g, "gpt_allreduce_layer_grads.proj_g")?
+    validate_f32(pool, layer.qkv_g, "gpt_allreduce_layer_grads.qkv_g")?
+    validate_f32(pool, layer.ln1_g, "gpt_allreduce_layer_grads.ln1_g")?
+
+    nccl_group_start()?
+    nccl_allreduce_avg_f32(comm, pool, layer.fc2_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, layer.fc1_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, layer.ln2_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, layer.proj_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, layer.qkv_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, layer.ln1_g, stream)?
+    nccl_group_end()?
+}
+
+pub fn gpt_allreduce_embed_grads(
+    comm: NcclComm,
+    model: bloodspark_cuda.gpt.GptModel,
+    pool: bloodspark_cuda.pool.GpuPool,
+    stream: u64
+)
+    needs { bloodspark_cuda.ffi.Nccl }
+    fails {
+        bloodspark_cuda.error.StaleGpuTensor,
+        bloodspark_cuda.error.InvalidGpuDtype,
+        bloodspark_cuda.error.NcclError,
+    }
+{
+    validate_f32(pool, model.wte_g, "gpt_allreduce_embed_grads.wte_g")?
+    validate_f32(pool, model.wpe_g, "gpt_allreduce_embed_grads.wpe_g")?
+
+    nccl_group_start()?
+    nccl_allreduce_avg_f32(comm, pool, model.wte_g, stream)?
+    nccl_allreduce_avg_f32(comm, pool, model.wpe_g, stream)?
+    nccl_group_end()?
+}
