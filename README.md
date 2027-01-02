@@ -9,15 +9,15 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
 
-**Train neural networks in pure [Blood](https://github.com/anomalyco/blood), with zero heap allocations per training step.** BloodSpark is a tensor, autograd, and neural network library with no Python, C, or external BLAS dependencies.
+**Build and train neural networks in pure [Blood](https://github.com/anomalyco/blood).** BloodSpark is a tensor, autograd, and neural network library, from low-level tensor math to end-to-end model training.
 
 > [!WARNING]
 > **Work in progress (pre-`1.0`). Do not use in production.** Public APIs, internal kernels, and checkpoint formats may change between minor versions.
 
-- **Arena memory:** tensors allocate from a flat `StoragePool`; weights persist below a mark while per-step activations and gradients reset in `O(1)` (`@budget(max_heap_allocs: 0)`).
-- **Strided N-D tensors:** unified `shape` / `strides` / `offset` layout (`f32` and `f64`) with broadcasting and zero-copy views (`transpose`, `permute`, `slice`, `view`, `unsqueeze`, `squeeze`).
-- **Reverse-mode autograd & SIMD:** pre-allocated Wengert tape and gradient store over `std.simd` AVX2 kernels (`6x16` FMA GEMM with L1 panel packing, 8-wide `exp` / `softmax`, and fused losses).
-- **Explicit capabilities:** tensor math and autograd take no host permissions; random init requests `std.sys.Random` (replaceable with `SeededRandom`) and SHA-256 `BSPK` checkpoints request `std.sys.Fs`.
+- **Tensors:** N-dimensional `f32` and `f64`, with broadcasting and views that don't copy data.
+- **Autograd:** record a forward pass, get gradients back, and reuse the same memory every step.
+- **Neural networks:** linear layers, normalization, embeddings, attention, and transformer blocks, with losses and optimizers included.
+- **Built for Blood:** typed errors, explicit permissions, and no Python or C underneath.
 
 ## Install
 
@@ -30,6 +30,11 @@ blood pkg add github:gl00mt1t4n/bloodspark@v0.2.0 --caps Fs,Random # x-release-p
 `--caps Fs,Random` is only needed for checkpoint I/O and random weight init; pure tensor compute and autograd require neither.
 
 ## The training loop
+
+```sh
+git clone https://github.com/gl00mt1t4n/bloodspark && cd bloodspark
+blood run bloodspark_examples.regression.main --release
+```
 
 ```rust
 let mark = bloodspark.pool_mark(pool) // weights & optimizer state persist below this mark
@@ -55,6 +60,13 @@ See [Getting Started](./docs/getting-started.md) for the complete runnable progr
 blood run bloodspark_examples.regression.main --release
 ./examples/fetch_mnist.sh data/mnist && blood run bloodspark_examples.mnist.main --release
 ```
+
+## How it works
+
+- **Arena memory:** tensors allocate from a flat `StoragePool`; weights persist below a mark while per-step activations and gradients reset in `O(1)` (`@budget(max_heap_allocs: 0)`).
+- **Strided N-D tensors:** unified `shape` / `strides` / `offset` layout (`f32` and `f64`) with broadcasting and zero-copy views (`transpose`, `permute`, `slice`, `view`, `unsqueeze`, `squeeze`).
+- **Reverse-mode autograd & SIMD:** pre-allocated Wengert tape and gradient store over `std.simd` AVX2 kernels (`6x16` FMA GEMM with L1 panel packing, 8-wide `exp` / `softmax`, and fused losses).
+- **Explicit capabilities:** tensor math and autograd take no host permissions; random init requests `std.sys.Random` (replaceable with `SeededRandom`) and SHA-256 `BSPK` checkpoints request `std.sys.Fs`.
 
 ## Benchmark
 
