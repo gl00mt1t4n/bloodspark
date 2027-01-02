@@ -2,6 +2,14 @@
 
 Self-contained runnable programs built strictly against the flat `bloodspark.*` public API (zero Python, zero C/FFI).
 
+Setup, from a fresh checkout (requires [Blood `0.0.23`](https://blood-lang.org) and Clang 16+):
+
+```sh
+git clone https://github.com/gl00mt1t4n/bloodspark && cd bloodspark
+```
+
+Every example runs with `--release`; the MNIST-based ones download their data first with the `fetch_*.sh` scripts below.
+
 | File | What It Demonstrates | Run Command |
 | :--- | :--- | :--- |
 | [`regression.blood`](./regression.blood) | Multivariate linear recovery (`MSE -> 8.9e-13`), nonlinear `1→32→32→1` SiLU sine MLP, tape-free `linear_eval`, `@budget(max_heap_allocs: 0)` per step, bit-exact `SeededRandom` replay | `blood run bloodspark_examples.regression.main --release` |
