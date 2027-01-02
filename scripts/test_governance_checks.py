@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import check_api_golden
+import check_coverage
 import check_pr_protocol
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -48,6 +52,91 @@ def run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def golden_snapshot(*signatures: str) -> str:
+    return check_api_golden.HEADER + "".join(
+        f"lib.blood :: {signature}\n" for signature in signatures
+    )
+
+
+def write_api_golden_fixture(root: Path, source_text: str, golden_text: str) -> None:
+    write_text(root / "lib.blood", source_text)
+    write_text(root / "tests/invariants/api.golden", golden_text)
+
+
+def run_api_golden_check(root: Path) -> tuple[int, str, str]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        patch.object(check_api_golden, "ROOT", root),
+        patch.object(
+            check_api_golden,
+            "GOLDEN_PATH",
+            root / "tests" / "invariants" / "api.golden",
+        ),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        return_code = check_api_golden.main([])
+    return return_code, stdout.getvalue(), stderr.getvalue()
+
+
+def coverage_markdown(api_cell: str) -> str:
+    return f"""# Coverage Ledger
+
+**Audited against:** BloodSpark `v0.1.0`
+
+- `lib.blood` (`1` root `pub fn`s)
+- `tests/invariants/api.golden` (`1` total `pub fn`s)
+
+## Top Summary Dashboard
+
+| # | Subsystem | SHIPPED | PARTIAL | NEEDED-V0.2 | DEFERRED | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Core | 1 | 0 | 0 | 0 | 1 |
+|  | **Total** | **1** | **0** | **0** | **0** | **1** |
+
+## Subsystem 1: Core
+
+| PyTorch Surface | Status | BloodSpark API/Module | Parity Proof | Missing / Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `torch.alpha` | SHIPPED | {api_cell} | Unit tests | — |
+"""
+
+
+def write_coverage_fixture(root: Path, api_cell: str) -> None:
+    write_text(root / "lib.blood", "pub fn alpha() -> f64 { 1.0 }\n")
+    write_text(root / "src/core/alpha.blood", "// coverage fixture\n")
+    write_text(root / "package.blood", 'version: "0.1.0"\n')
+    write_text(
+        root / "tests/invariants/api.golden",
+        "# fixture golden\nlib.blood :: pub fn alpha() -> f64\n",
+    )
+    write_text(root / "tests/invariants/manifest.blood", 'name: "alpha"\n')
+    write_text(root / "scripts/parity/diff_pytorch.py", "ALL_OPS = []\nBWD_BASE_OPS = []\n")
+    write_text(root / "docs/COVERAGE.md", coverage_markdown(api_cell))
+
+
+def run_coverage_check(root: Path) -> tuple[int, str, str]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        patch.multiple(
+            check_coverage,
+            ROOT=root,
+            COVERAGE_MD=root / "docs" / "COVERAGE.md",
+            LIB_BLOOD=root / "lib.blood",
+            PACKAGE_BLOOD=root / "package.blood",
+            API_GOLDEN=root / "tests" / "invariants" / "api.golden",
+            MANIFEST_BLOOD=root / "tests" / "invariants" / "manifest.blood",
+            DIFF_PYTORCH=root / "scripts" / "parity" / "diff_pytorch.py",
+        ),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        return_code = check_coverage.check_all()
+    return return_code, stdout.getvalue(), stderr.getvalue()
 
 
 def init_base_repo(repo: Path, default_branch: str = "main") -> None:
@@ -296,6 +385,88 @@ class TestCheckPrProtocol(unittest.TestCase):
             result = run_pr_protocol(repo)
             self.assertEqual(result.returncode, 1)
             self.assertIn("could not resolve base branch", result.stderr)
+
+
+class TestCheckApiGolden(unittest.TestCase):
+    def test_matching_golden_file_passes(self) -> None:
+        signature = "pub fn alpha(x: f64) -> f64"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_api_golden_fixture(
+                root,
+                "pub fn alpha(x: f64) -> f64 { x }\n",
+                golden_snapshot(signature),
+            )
+
+            return_code, stdout, stderr = run_api_golden_check(root)
+
+        self.assertEqual(return_code, 0, msg=stderr)
+        self.assertIn("ok: api.golden matches (1 pub fns)", stdout)
+        self.assertEqual(stderr, "")
+
+    def test_extra_source_symbol_fails_with_diff(self) -> None:
+        alpha = "pub fn alpha(x: f64) -> f64"
+        beta = "pub fn beta(x: f64) -> f64"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_api_golden_fixture(
+                root,
+                f"{alpha} {{ x }}\n{beta} {{ x }}\n",
+                golden_snapshot(alpha),
+            )
+
+            return_code, _stdout, stderr = run_api_golden_check(root)
+
+        self.assertEqual(return_code, 1)
+        self.assertIn(f"+lib.blood :: {beta}", stderr)
+        self.assertIn("ERROR: Public API golden snapshot is out of date.", stderr)
+        self.assertIn("Run: python3 scripts/check_api_golden.py --update", stderr)
+
+    def test_missing_source_symbol_fails_with_diff(self) -> None:
+        alpha = "pub fn alpha(x: f64) -> f64"
+        beta = "pub fn beta(x: f64) -> f64"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_api_golden_fixture(
+                root,
+                f"{alpha} {{ x }}\n",
+                golden_snapshot(alpha, beta),
+            )
+
+            return_code, _stdout, stderr = run_api_golden_check(root)
+
+        self.assertEqual(return_code, 1)
+        self.assertIn(f"-lib.blood :: {beta}", stderr)
+        self.assertIn("ERROR: Public API golden snapshot is out of date.", stderr)
+        self.assertIn("Run: python3 scripts/check_api_golden.py --update", stderr)
+
+
+class TestCheckCoverage(unittest.TestCase):
+    def test_fully_covered_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_coverage_fixture(root, "`alpha`")
+
+            return_code, stdout, stderr = run_coverage_check(root)
+
+        self.assertEqual(return_code, 0, msg=stdout + stderr)
+        self.assertIn("PASS: 3/3 coverage anti-drift checks green.", stdout)
+        self.assertNotIn("Traceback", stdout + stderr)
+
+    def test_uncovered_root_api_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_coverage_fixture(root, "—")
+
+            return_code, stdout, stderr = run_coverage_check(root)
+
+        self.assertEqual(return_code, 1)
+        self.assertIn("FAIL:", stdout)
+        self.assertIn(
+            "[1/3] 1 lib.blood pub fn(s) missing from docs/COVERAGE.md: alpha",
+            stdout,
+        )
+        self.assertNotIn("Traceback", stdout + stderr)
 
 
 class TestCheckToolchainSync(unittest.TestCase):
