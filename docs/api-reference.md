@@ -40,8 +40,8 @@ All eager ops take `mut pool: StoragePool` (except `argmax` / `argmax_axis*`, wh
 | **Elementwise (N-D broadcast)** | `add`, `sub`, `mul`, `div` |
 | **Unary & Scalar** | `neg`, `abs`, `sqrt`, `exp`, `log`, `add_scalar_f32`, `add_scalar_f64`, `mul_scalar_f32`, `mul_scalar_f64` |
 | **Activations** | `relu`, `sigmoid`, `tanh`, `silu`, `gelu(mut pool, x)`, `gelu_tanh(mut pool, x)`, `softmax(mut pool, x, axis)`, `log_softmax(mut pool, x, axis)` |
-| **Attention** | `sdpa(mut pool, q, k, v)`, `sdpa_masked(mut pool, q, k, v, mask)` (scaled dot-product attention) |
-| **Sampling (`needs { std.sys.Random }` for `sample_logits`)** | `sample_logits(pool, logits, temperature, top_k) -> u64` (temperature + top-k draw), `sample_greedy(pool, logits) -> u64` (argmax token id) |
+| **Attention** | `sdpa(mut pool, q, k, v)`, `sdpa_masked(mut pool, q, k, v, mask)` (scaled dot-product attention), `sdpa_with_backend` / `sdpa_masked_with_backend` / `var_sdpa_with_backend` / `var_sdpa_masked_with_backend` / `mha_with_backend` taking `SdpaBackend` (`Auto`, `Flash`, `Eager`) |
+| **Sampling (`needs { std.sys.Random }` for `sample_logits`)** | `sample_logits(pool, logits, temperature, top_k) -> u64` (temperature + top-k draw), `sample_greedy(pool, logits) -> u64` (argmax token id). Both take `pool` as an immutable parameter (`bloodspark.storage.StoragePool`, no `mut`) |
 | **Reductions** | `sum`, `mean`, `max`, `argmax`, `sum_axis`, `mean_axis`, `max_axis`, `argmax_axis`, `argmax_axis_into` |
 | **Linear Algebra** | `matmul(mut pool, a, b)` (1D, 2D, and batched N-D with broadcasting) |
 

@@ -12,7 +12,7 @@ This document outlines what `v0.2.0` implements, what it does not support yet, w
 | :--- | :--- |
 | **Tensors & Storage** | Unified N-D strided `Tensor` (`f32`, `f64`), generational arena `StoragePool` (`pool_mark` / `pool_reset`, checked resets), zero-copy `transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`, materializing `contiguous` and `reshape` |
 | **Math Ops** | Binary (`add`, `sub`, `mul`, `div` with N-D broadcasting), unary (`neg`, `exp`, `log`, `abs`, `sqrt`, `tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `gelu_tanh`), scalar ops, reductions (`sum`, `mean`, `max`, `argmax_axis`, and their `_axis` forms), `softmax`, `log_softmax`, 1D/2D/batched N-D `matmul` |
-| **Attention & Masking** | `sdpa` / `sdpa_masked`, composable `MultiHeadAttention` (biased and bias-free init, tape-free `mha_eval`), `causal_mask_f32` / `causal_mask_f64`, `masked_fill`, `triu` / `tril` |
+| **Attention & Masking** | `sdpa` / `sdpa_masked`, `SdpaBackend` (`Auto` / `Flash` / `Eager`) with `*_with_backend` variants and a fused FlashAttention-2 forward + recomputation backward, composable `MultiHeadAttention` (biased and bias-free init, tape-free `mha_eval`), `causal_mask_f32` / `causal_mask_f64`, `masked_fill`, `triu` / `tril` |
 | **Normalization & Embeddings** | `LayerNorm`, `RMSNorm`, `Embedding` (tape-free `*_eval` and taped `*_forward` for each) |
 | **Transformer Blocks** | Pre-Norm `TransformerBlock` (`LayerNorm` or `RMSNorm`, MLP `fc1`/`fc2`) with taped `transformer_block_forward` / `_forward_masked` and tape-free `transformer_block_eval` / `_eval_masked`; `cat2` (`var_cat2` for autograd) |
 | **Decoding** | `sample_logits(pool, logits, temperature, top_k)` and `sample_greedy` |
@@ -50,7 +50,7 @@ Operators where BloodSpark trails the fastest single-threaded (`1T`) baseline in
 | `mlp_bwd_b32_h64` (`32x64->64->16`) | `62.0 µs` | NumPy `41.7 µs` | `0.67x` | Small-batch forward + backward. Not yet profiled. |
 | `add_contig_262k` | `33.5 µs` | C `22.8 µs` | `0.68x` | Same slice-aliasing overhead as `add_bias_512`; disjoint slab borrows are the planned fix. |
 | `arena_step_50` (`50x256 f32`) | `22.7 µs` | C `16.2 µs` | `0.72x` | Arena step loop. Not yet profiled. |
-| `sdpa_composable_16x4x64x32` | `685.7 µs` | PyTorch `508.0 µs` | `0.74x` | Materializes the score matrix; a fused attention kernel is not yet shipped. |
+| `sdpa_composable_16x4x64x32` | `685.7 µs` | PyTorch `508.0 µs` | `0.74x` | Eager composable path; materializes the score matrix. The fused FlashAttention-2 path is selected with `SdpaBackend.Flash` (see §1). |
 | `softmax_512` | `212.3 µs` | PyTorch `170.5 µs` | `0.80x` | Three-pass softmax. Not yet profiled. |
 | `relu_262k` | `24.9 µs` | PyTorch `20.0 µs` | `0.80x` | Not yet profiled. |
 | `embedding_b64_t64_d128` | `67.5 µs` | PyTorch `54.0 µs` | `0.80x` | Gather loop; not yet profiled. |

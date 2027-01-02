@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2027-01-02 — v0.2.0 docs sync & drift fix (PR #53)
+- Synced the docs to `origin/main` after #54–#59: roadmap §1–§4 now describe the shipped `v0.2.0` surface (including the #56 FlashAttention-2 SDPA and `SdpaBackend`), COVERAGE drops the v0.2 critical-path framing, and GGUF / GPU / `torch.compile` targets are `v0.4`.
+- Removed stale `N1`–`N5` roadmap refs from COVERAGE (the roadmap has no N-ids); fixed the checkpoint-helper contradiction between COVERAGE rows 325 and 332.
+- API reference gains the `*_with_backend` SDPA/MHA variants and documents that `sample_logits` / `sample_greedy` take an immutable `pool`.
+- CONTRIBUTING lists every `tests/` subtree; ARCHITECTURE cites `[7/7]` for the external-package rule and lists `vit_mnist` / `tiny_gpt` examples.
+
 ### 2027-01-01 — Vectorized FlashAttention-2 SDPA with `SdpaBackend` (`perf(nn)`)
 - Added an L1-resident FlashAttention-2 forward (`src/nn/sdpa.blood`): `6x16` AVX2 FMA micro-kernel on `f32x8` and `4x8` on `f64x4`, `entries_delta = 1`, and zero temp slab floats. The forward saves the `O(B*H*Tq)` logsumexp `L`, and all-masked tiles are skipped.
 - Added an AVX2-vectorized recomputation backward (`vjp_sdpa`) that reuses the saved `L`, so no `Tq x Tk` attention matrix is stored.
