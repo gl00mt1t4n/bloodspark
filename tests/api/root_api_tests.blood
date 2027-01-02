@@ -152,6 +152,9 @@ test "root API seam for pool_reset_checked, QoL constructors, item, var_detach, 
     let t_copy = tensor_clone(base)
     assert t_copy.id == base.id
     let independent = tensor_copy(mut pool, base)?
+    let source = bloodspark.storage.pool_resolve_f32(pool, base.id)?
+    pool.f32_slab[source.base + 4] = 9.0
+    assert get_f32(pool, t_copy, [1, 1])? == 9.0
     assert independent.id != base.id
     assert get_f32(pool, independent, [1, 1])? == 1.0
 
