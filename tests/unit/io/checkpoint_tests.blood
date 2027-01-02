@@ -1,5 +1,10 @@
 namespace bloodspark.io
 
+priv fn push_bspk_checksum(mut buf: std.bytes.Bytes) {
+    let digest = std.crypto.sha256(buf.view_of())
+    buf.push_bytes(digest)
+}
+
 // Extracted pkg/verify property tests so downstream .Git consumers
 // do not load test-only `verify` references (test_deps are not fetched).
 
@@ -351,4 +356,154 @@ test "Corruption detection (SHA-256, magic, version, truncation, trailing, dupes
         _ => ?
     }
     assert got_dos
+}
+
+test "public BSPK decoder rejects malformed dtype, UTF-8 names, duplicates, and shape overflow" {
+    let pool = bloodspark.storage.pool_new()
+    let mark0 = bloodspark.storage.pool_mark(pool)
+
+    // Invalid dtype tag (`2`) is rejected before interpreting rank/shape/payload bytes.
+    let bad_dtype = std.bytes.Bytes.new()
+    bad_dtype.push_str("BSPK")
+    bad_dtype.push_u32_le(1)
+    bad_dtype.push_u32_le(0)
+    bad_dtype.push_u32_le(1)
+    bad_dtype.push_u32_le(1)
+    bad_dtype.push_str("x")
+    bad_dtype.push_byte(2)
+    push_bspk_checksum(mut bad_dtype)
+    let got_dtype = try {
+        let _ = bloodspark.decode_checkpoint(mut pool, bad_dtype.view_of())?
+        false
+    } catch {
+        InvalidDtypeTag { tag } => tag == 2
+        _ => ?
+    }
+    assert got_dtype
+
+    // Tensor names must be valid UTF-8 even when the rest of the entry is structurally large enough.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("BSPK")
+    bad_utf8.push_u32_le(1)
+    bad_utf8.push_u32_le(0)
+    bad_utf8.push_u32_le(1)
+    bad_utf8.push_u32_le(1)
+    bad_utf8.push_byte(0xff)
+    bad_utf8.push_byte(0)
+    push_bspk_checksum(mut bad_utf8)
+    let got_utf8 = try {
+        let _ = bloodspark.decode_checkpoint(mut pool, bad_utf8.view_of())?
+        false
+    } catch {
+        InvalidNameUtf8 {} => true
+        _ => ?
+    }
+    assert got_utf8
+
+    // Duplicate metadata keys embedded in the wire payload are rejected during decode.
+    let dup_meta = std.bytes.Bytes.new()
+    dup_meta.push_str("BSPK")
+    dup_meta.push_u32_le(1)
+    dup_meta.push_u32_le(2)
+    dup_meta.push_u32_le(0)
+    dup_meta.push_u32_le(1)
+    dup_meta.push_str("k")
+    dup_meta.push_u64_le(1)
+    dup_meta.push_u32_le(1)
+    dup_meta.push_str("k")
+    dup_meta.push_u64_le(2)
+    push_bspk_checksum(mut dup_meta)
+    let got_dup_meta = try {
+        let _ = bloodspark.decode_checkpoint(mut pool, dup_meta.view_of())?
+        false
+    } catch {
+        DuplicateMetaKey { key } => key == "k"
+        _ => ?
+    }
+    assert got_dup_meta
+
+    // Duplicate tensor names embedded in the wire payload are rejected during decode.
+    let dup_tensor = std.bytes.Bytes.new()
+    dup_tensor.push_str("BSPK")
+    dup_tensor.push_u32_le(1)
+    dup_tensor.push_u32_le(0)
+    dup_tensor.push_u32_le(2)
+    let entry: u64 = 0
+    while entry < 2 {
+        dup_tensor.push_u32_le(1)
+        dup_tensor.push_str("x")
+        dup_tensor.push_byte(0)
+        dup_tensor.push_byte(0)
+        dup_tensor.push_u32_le(0)
+        entry += 1
+    }
+    push_bspk_checksum(mut dup_tensor)
+    let got_dup_tensor = try {
+        let _ = bloodspark.decode_checkpoint(mut pool, dup_tensor.view_of())?
+        false
+    } catch {
+        DuplicateTensorName { name } => name == "x"
+        _ => ?
+    }
+    assert got_dup_tensor
+
+    // Shape multiplication overflow is rejected before any payload-sized allocation is attempted.
+    let bad_overflow = std.bytes.Bytes.new()
+    bad_overflow.push_str("BSPK")
+    bad_overflow.push_u32_le(1)
+    bad_overflow.push_u32_le(0)
+    bad_overflow.push_u32_le(1)
+    bad_overflow.push_u32_le(1)
+    bad_overflow.push_str("x")
+    bad_overflow.push_byte(0)
+    bad_overflow.push_byte(2)
+    bad_overflow.push_u64_le(std.u64.MAX / 4 + 1)
+    bad_overflow.push_u64_le(4)
+    push_bspk_checksum(mut bad_overflow)
+    let got_overflow = try {
+        let _ = bloodspark.decode_checkpoint(mut pool, bad_overflow.view_of())?
+        false
+    } catch {
+        PayloadOverflow {} => true
+        _ => ?
+    }
+    assert got_overflow
+
+    // Decode failures roll back even the scalar tensor allocated before the duplicate-name failure.
+    let mark1 = bloodspark.storage.pool_mark(pool)
+    assert mark0.entries_used == mark1.entries_used
+    assert mark0.f32_used == mark1.f32_used
+    assert mark0.f64_used == mark1.f64_used
+}
+
+test "public checkpoint_get_linear rejects malformed weight and bias contracts" {
+    let pool = bloodspark.pool_with_capacity(32, 128, 128)
+
+    // A rank-1 weight cannot represent a Linear projection.
+    let ck_rank = bloodspark.checkpoint_new()
+    let w_rank = bloodspark.zeros_f32(mut pool, [4])?
+    bloodspark.checkpoint_add_tensor(mut ck_rank, "fc.weight", w_rank)
+    let got_rank = try {
+        let _ = bloodspark.checkpoint_get_linear(ck_rank, "fc")?
+        false
+    } catch {
+        InvalidLinearCheckpoint { prefix } => prefix == "fc"
+        _ => ?
+    }
+    assert got_rank
+
+    // Bias dtype must exactly match the weight dtype for biased Linear checkpoints.
+    let ck_dtype = bloodspark.checkpoint_new()
+    let w32 = bloodspark.zeros_f32(mut pool, [2, 2])?
+    let b64 = bloodspark.zeros_f64(mut pool, [2])?
+    bloodspark.checkpoint_add_tensor(mut ck_dtype, "fc.weight", w32)
+    bloodspark.checkpoint_add_tensor(mut ck_dtype, "fc.bias", b64)
+    let got_dtype = try {
+        let _ = bloodspark.checkpoint_get_linear(ck_dtype, "fc")?
+        false
+    } catch {
+        InvalidLinearCheckpoint { prefix } => prefix == "fc"
+        _ => ?
+    }
+    assert got_dtype
 }

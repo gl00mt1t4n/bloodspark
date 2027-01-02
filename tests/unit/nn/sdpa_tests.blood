@@ -62,6 +62,53 @@ priv fn ref_sdpa_eager(
     bloodspark.ops.matmul.tensor_matmul(mut pool, probs, v)?
 }
 
+@derive(Copy, Eq)
+priv enum SdpaErrorKind {
+    NoError
+    InvalidStorageId
+    DtypeMismatch
+    MatmulShapeMismatch
+    BroadcastIncompatible
+    AxisOutOfBounds
+}
+
+priv fn sdpa_flash_error_code(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+) -> SdpaErrorKind {
+    try {
+        let _ = bloodspark.sdpa_with_backend(mut pool, q, k, v, .Flash)?
+        .NoError
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => .InvalidStorageId
+        bloodspark.storage.DtypeMismatch { .. } => .DtypeMismatch
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => .MatmulShapeMismatch
+        bloodspark.layout.BroadcastIncompatible { .. } => .BroadcastIncompatible
+        bloodspark.layout.AxisOutOfBounds { .. } => .AxisOutOfBounds
+    }
+}
+
+priv fn sdpa_masked_flash_error_code(
+    mut pool: bloodspark.storage.StoragePool,
+    q: bloodspark.tensor.Tensor,
+    k: bloodspark.tensor.Tensor,
+    v: bloodspark.tensor.Tensor,
+    mask: bloodspark.tensor.Tensor,
+) -> SdpaErrorKind {
+    try {
+        let _ = bloodspark.sdpa_masked_with_backend(mut pool, q, k, v, mask, .Flash)?
+        .NoError
+    } catch {
+        bloodspark.storage.InvalidStorageId { .. } => .InvalidStorageId
+        bloodspark.storage.DtypeMismatch { .. } => .DtypeMismatch
+        bloodspark.ops.matmul.MatmulShapeMismatch { .. } => .MatmulShapeMismatch
+        bloodspark.layout.BroadcastIncompatible { .. } => .BroadcastIncompatible
+        bloodspark.layout.AxisOutOfBounds { .. } => .AxisOutOfBounds
+    }
+}
+
 priv fn assert_close_f32(
     pool: bloodspark.storage.StoragePool,
     got: bloodspark.tensor.Tensor,
@@ -178,6 +225,174 @@ test "SDPA non-contiguous transposed inputs match contiguous" {
     let got = bloodspark.sdpa(mut pool, q_view, k_view, v_view)?
     let expected = ref_sdpa_eager(mut pool, q_view, k_view, v_view, false, q_view)?
     assert_close_f32(pool, got, expected, 1e-5, 1e-5)?
+}
+
+test "SDPA batch/head broadcast operands agree across Flash and Eager (f32 + f64)" {
+    let pool = bloodspark.storage.pool_with_capacity(256, 1024 * 1024, 512 * 1024)
+
+    // q carries the full [B, H] grid while k/v are shared singletons.
+    let q1 = bloodspark.from_slice_f32(mut pool, [2, 3, 5, 4], make_det_f32(2 * 3 * 5 * 4, 101).view_of())?
+    let k1 = bloodspark.from_slice_f32(mut pool, [1, 1, 7, 4], make_det_f32(7 * 4, 102).view_of())?
+    let v1 = bloodspark.from_slice_f32(mut pool, [1, 1, 7, 6], make_det_f32(7 * 6, 103).view_of())?
+    let f1 = bloodspark.sdpa_with_backend(mut pool, q1, k1, v1, .Flash)?
+    let e1 = bloodspark.sdpa_with_backend(mut pool, q1, k1, v1, .Eager)?
+    let r1 = ref_sdpa_eager(mut pool, q1, k1, v1, false, q1)?
+    assert f1.layout.shape[0] == 2 && f1.layout.shape[1] == 3 && f1.layout.shape[2] == 5 && f1.layout.shape[3] == 6
+    assert_close_f32(pool, f1, e1, 1e-5, 1e-5)?
+    assert_close_f32(pool, f1, r1, 1e-5, 1e-5)?
+
+    // Mixed singleton broadcast positions: q=[1,H], k=[B,1], v=[1,H] -> [B,H].
+    let q2 = bloodspark.from_slice_f64(mut pool, [1, 3, 4, 5], make_det_f64(3 * 4 * 5, 104).view_of())?
+    let k2 = bloodspark.from_slice_f64(mut pool, [2, 1, 6, 5], make_det_f64(2 * 6 * 5, 105).view_of())?
+    let v2 = bloodspark.from_slice_f64(mut pool, [1, 3, 6, 2], make_det_f64(3 * 6 * 2, 106).view_of())?
+    let f2 = bloodspark.sdpa_with_backend(mut pool, q2, k2, v2, .Flash)?
+    let e2 = bloodspark.sdpa_with_backend(mut pool, q2, k2, v2, .Eager)?
+    let r2 = ref_sdpa_eager(mut pool, q2, k2, v2, false, q2)?
+    assert f2.layout.shape[0] == 2 && f2.layout.shape[1] == 3 && f2.layout.shape[2] == 4 && f2.layout.shape[3] == 2
+    assert_close_f64(pool, f2, e2, 1e-12, 1e-12)?
+    assert_close_f64(pool, f2, r2, 1e-12, 1e-12)?
+}
+
+
+test "SDPA Flash broadcast batch/head gradients reduce into singleton q/k/v (f64 gradcheck)" {
+    let pool = bloodspark.storage.pool_with_capacity(512, 64, 256 * 1024)
+    let tape = bloodspark.autograd.tape_with_capacity(256)
+    let grads = bloodspark.autograd.grad_store_with_capacity(256)
+    let cfg = bloodspark.gradcheck.default_config()
+
+    // Output shape is [2, 2, 3, 3]. Broadcasting k/v over [B, H] must sum
+    // all per-batch/head gradient contributions back into their singleton storage.
+    let q_data = make_det_f64(2 * 2 * 3 * 2, 111)
+    let k_data = make_det_f64(4 * 2, 112)
+    let v_data = make_det_f64(4 * 3, 113)
+    let w_data = make_det_f64(2 * 2 * 3 * 3, 114)
+    let q_fixed = bloodspark.from_slice_f64(mut pool, [2, 2, 3, 2], q_data.view_of())?
+    let k_fixed = bloodspark.from_slice_f64(mut pool, [1, 1, 4, 2], k_data.view_of())?
+    let v_fixed = bloodspark.from_slice_f64(mut pool, [1, 1, 4, 3], v_data.view_of())?
+    let w_fixed = bloodspark.from_slice_f64(mut pool, [2, 2, 3, 3], w_data.view_of())?
+
+    let rep_k = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 1, 4, 2], k_data.view_of(), cfg) { mut p, mut t, kv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, v_fixed)
+        let y = bloodspark.var_sdpa_with_backend(mut p, mut t, qv, kv, vv, .Flash)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_k.passed
+
+    let rep_v = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 1, 4, 3], v_data.view_of(), cfg) { mut p, mut t, vv =>
+        let qv = bloodspark.autograd.tape_const(mut t, q_fixed)
+        let kv = bloodspark.autograd.tape_const(mut t, k_fixed)
+        let y = bloodspark.var_sdpa_with_backend(mut p, mut t, qv, kv, vv, .Flash)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_v.passed
+
+    // Singleton q must likewise accumulate contributions from every broadcast
+    // batch/head implied by full k/v operands.
+    let qb_data = make_det_f64(3 * 2, 115)
+    let kf_data = make_det_f64(2 * 2 * 4 * 2, 116)
+    let vf_data = make_det_f64(2 * 2 * 4 * 3, 117)
+    let kf_fixed = bloodspark.from_slice_f64(mut pool, [2, 2, 4, 2], kf_data.view_of())?
+    let vf_fixed = bloodspark.from_slice_f64(mut pool, [2, 2, 4, 3], vf_data.view_of())?
+    let rep_q = bloodspark.gradcheck.gradcheck_fn_f64(mut pool, mut tape, mut grads, [1, 1, 3, 2], qb_data.view_of(), cfg) { mut p, mut t, qv =>
+        let kv = bloodspark.autograd.tape_const(mut t, kf_fixed)
+        let vv = bloodspark.autograd.tape_const(mut t, vf_fixed)
+        let y = bloodspark.var_sdpa_with_backend(mut p, mut t, qv, kv, vv, .Flash)?
+        let wv = bloodspark.autograd.tape_const(mut t, w_fixed)
+        let prod = bloodspark.autograd.var_mul(mut p, mut t, y, wv)?
+        bloodspark.autograd.var_sum(mut p, mut t, prod)?
+    }?
+    assert rep_q.passed
+}
+
+test "SDPA propagates NaN only through the poisoned query row (f32 + f64, Flash + Eager)" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 4096, 4096)
+    let nan32: f32 = 0.0 / 0.0
+    let nan64: f64 = 0.0 / 0.0
+
+    let q32 = bloodspark.from_slice_f32(mut pool, [1, 1, 2, 4], [
+        nan32, 0.25, -0.5, 1.0,
+        0.5, -0.25, 0.75, -1.0,
+    ])?
+    let k32 = bloodspark.from_slice_f32(mut pool, [1, 1, 2, 4], [
+        0.2, -0.4, 0.6, -0.8,
+        -0.1, 0.3, -0.5, 0.7,
+    ])?
+    let v32 = bloodspark.from_slice_f32(mut pool, [1, 1, 2, 2], [
+        1.0, -1.0,
+        0.5, 0.25,
+    ])?
+    let of32 = bloodspark.sdpa_with_backend(mut pool, q32, k32, v32, .Flash)?
+    let oe32 = bloodspark.sdpa_with_backend(mut pool, q32, k32, v32, .Eager)?
+    let df32 = bloodspark.data_f32(pool, of32)?
+    let de32 = bloodspark.data_f32(pool, oe32)?
+    assert std.f32.is_nan(df32[0]) && std.f32.is_nan(df32[1])
+    assert std.f32.is_nan(de32[0]) && std.f32.is_nan(de32[1])
+    assert std.f32.is_finite(df32[2]) && std.f32.is_finite(df32[3])
+    assert std.f32.is_finite(de32[2]) && std.f32.is_finite(de32[3])
+    assert sdpa_abs_f32(df32[2] - de32[2]) <= 1.0e-6
+    assert sdpa_abs_f32(df32[3] - de32[3]) <= 1.0e-6
+
+    let q64 = bloodspark.from_slice_f64(mut pool, [1, 1, 2, 4], [
+        nan64, 0.25, -0.5, 1.0,
+        0.5, -0.25, 0.75, -1.0,
+    ])?
+    let k64 = bloodspark.from_slice_f64(mut pool, [1, 1, 2, 4], [
+        0.2, -0.4, 0.6, -0.8,
+        -0.1, 0.3, -0.5, 0.7,
+    ])?
+    let v64 = bloodspark.from_slice_f64(mut pool, [1, 1, 2, 2], [
+        1.0, -1.0,
+        0.5, 0.25,
+    ])?
+    let of64 = bloodspark.sdpa_with_backend(mut pool, q64, k64, v64, .Flash)?
+    let oe64 = bloodspark.sdpa_with_backend(mut pool, q64, k64, v64, .Eager)?
+    let df64 = bloodspark.data_f64(pool, of64)?
+    let de64 = bloodspark.data_f64(pool, oe64)?
+    assert std.f64.is_nan(df64[0]) && std.f64.is_nan(df64[1])
+    assert std.f64.is_nan(de64[0]) && std.f64.is_nan(de64[1])
+    assert std.f64.is_finite(df64[2]) && std.f64.is_finite(df64[3])
+    assert std.f64.is_finite(de64[2]) && std.f64.is_finite(de64[3])
+    assert sdpa_abs_f64(df64[2] - de64[2]) <= 1.0e-12
+    assert sdpa_abs_f64(df64[3] - de64[3]) <= 1.0e-12
+}
+
+test "SDPA Flash typed errors reject dtype, rank, shape, batch/head broadcast, and mask violations" {
+    let pool = bloodspark.storage.pool_with_capacity(128, 8192, 8192)
+    let q32 = bloodspark.ones_f32(mut pool, [1, 1, 2, 4])?
+    let k32 = bloodspark.ones_f32(mut pool, [1, 1, 2, 4])?
+    let v32 = bloodspark.ones_f32(mut pool, [1, 1, 2, 3])?
+    let k64 = bloodspark.ones_f64(mut pool, [1, 1, 2, 4])?
+
+    assert sdpa_flash_error_code(mut pool, q32, k64, v32) == .DtypeMismatch
+
+    let q3d = bloodspark.ones_f32(mut pool, [1, 2, 4])?
+    assert sdpa_flash_error_code(mut pool, q3d, k32, v32) == .MatmulShapeMismatch
+
+    let k_bad_dk = bloodspark.ones_f32(mut pool, [1, 1, 2, 5])?
+    assert sdpa_flash_error_code(mut pool, q32, k_bad_dk, v32) == .MatmulShapeMismatch
+
+    let k_len3 = bloodspark.ones_f32(mut pool, [1, 1, 3, 4])?
+    assert sdpa_flash_error_code(mut pool, q32, k_len3, v32) == .MatmulShapeMismatch
+
+    let q_b2 = bloodspark.ones_f32(mut pool, [2, 1, 2, 4])?
+    let k_b3 = bloodspark.ones_f32(mut pool, [3, 1, 2, 4])?
+    let v_b1 = bloodspark.ones_f32(mut pool, [1, 1, 2, 3])?
+    assert sdpa_flash_error_code(mut pool, q_b2, k_b3, v_b1) == .BroadcastIncompatible
+
+    let q_h2 = bloodspark.ones_f32(mut pool, [1, 2, 2, 4])?
+    let k_h3 = bloodspark.ones_f32(mut pool, [1, 3, 2, 4])?
+    assert sdpa_flash_error_code(mut pool, q_h2, k_h3, v_b1) == .BroadcastIncompatible
+
+    let mask64 = bloodspark.zeros_f64(mut pool, [1, 1, 2, 2])?
+    assert sdpa_masked_flash_error_code(mut pool, q32, k32, v32, mask64) == .DtypeMismatch
+
+    let bad_mask = bloodspark.zeros_f32(mut pool, [1, 1, 3, 2])?
+    assert sdpa_masked_flash_error_code(mut pool, q32, k32, v32, bad_mask) == .BroadcastIncompatible
 }
 
 test "SDPA StoragePool budget: exactly 1 entry and O.numel floats on [16, 4, 64, 32] f32" {

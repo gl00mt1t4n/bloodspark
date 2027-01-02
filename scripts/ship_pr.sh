@@ -25,28 +25,39 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONVENTIONAL_RE='^(feat|fix|refactor|perf|test|docs|chore|ci|build|revert)(\([a-z0-9,._/-]+\))?(!)?: .+'
 
 usage() {
-  echo "Usage: ./scripts/ship_pr.sh \"<type>(<scope>): <description>\" [--body-file <path>] [--no-watch] [--skip-local-gate] [--full-local-gate] [--approve-merge]" >&2
-  exit 1
+  cat <<'EOF'
+Usage: ./scripts/ship_pr.sh "<type>(<scope>): <description>" [flags]
+
+Flags:
+  --body-file <path>  Use a custom PR body file instead of the GitHub template.
+  --no-watch          Create/update and arm the PR without watching required checks.
+  --skip-local-gate   Skip the local verification gate (CI still runs the full gate).
+  --full-local-gate   Run the full release gate instead of the default fast preflight.
+  --approve-merge     Arm owner-only auto-merge without waiting for a clean Sourcery review.
+  -h, --help          Show this help text.
+
+Environment:
+  SOURCERY_WAIT_SECS  Seconds to wait for sourcery-ai[bot] review (default: 300).
+EOF
 }
 
-if [[ $# -lt 1 ]]; then
-  usage
-fi
-
-TITLE="$1"
-shift
+usage_error() {
+  usage >&2
+  exit 1
+}
 
 BODY_FILE=""
 NO_WATCH=0
 SKIP_LOCAL_GATE=0
 FULL_LOCAL_GATE=0
 APPROVE_MERGE=0
+TITLE=""
 SOURCERY_WAIT_SECS="${SOURCERY_WAIT_SECS:-300}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --body-file)
-      [[ $# -ge 2 ]] || { echo "Error: --body-file requires a path." >&2; exit 1; }
+      [[ $# -ge 2 ]] || { echo "Error: --body-file requires a path." >&2; usage_error; }
       BODY_FILE="$2"
       shift 2
       ;;
@@ -68,13 +79,32 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       usage
+      exit 0
+      ;;
+    --*)
+      echo "Error: Unknown argument: $1" >&2
+      usage_error
       ;;
     *)
-      echo "Error: Unknown argument: $1" >&2
-      usage
+      if [[ -n "$TITLE" ]]; then
+        echo "Error: Unexpected extra positional argument: $1" >&2
+        usage_error
+      fi
+      TITLE="$1"
+      shift
       ;;
   esac
 done
+
+if [[ -z "$TITLE" ]]; then
+  echo "Error: Missing PR title." >&2
+  usage_error
+fi
+
+if [[ "$SKIP_LOCAL_GATE" -eq 1 && "$FULL_LOCAL_GATE" -eq 1 ]]; then
+  echo "Error: --skip-local-gate and --full-local-gate are mutually exclusive." >&2
+  exit 1
+fi
 
 BRANCH="$(git -C "$ROOT" branch --show-current)"
 if [[ "$BRANCH" == "main" || "$BRANCH" == "master" ]]; then
