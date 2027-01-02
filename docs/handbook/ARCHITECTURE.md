@@ -65,7 +65,7 @@ These invariants are non-negotiable and mechanically checked by `blood check`, `
 - The tape's side store (`Tape.extra_tensors`, written by `tape_push_extra_tensor`) holds the extra tensors SDPA needs for backward (`v` and the saved logsumexp `lse`). It is reused across steps like the node array and is rewound by `tape_reset`. See [ADR 0006](../adr/0006-sdpa-tape-side-store-and-logsumexp.md).
 
 ### 3.2 Zero-Copy Views
-- `transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`, and `tensor_clone` must **never** allocate or copy slab storage; they only transform `Layout` metadata while sharing `StorageId`.
+- `transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`, and `tensor_alias` must **never** allocate or copy slab storage; they only transform `Layout` metadata while sharing `StorageId`.
 - Explicit materialization happens only via `contiguous` (or `reshape` when a non-contiguous tensor cannot be viewed in place).
 
 ### 3.3 Pure Blood, Explicit Capabilities & Typed Errors

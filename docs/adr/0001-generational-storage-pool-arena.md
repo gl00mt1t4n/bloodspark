@@ -16,7 +16,7 @@ All tensor storage lives in a flat-slab generational arena (`StoragePool` in `sr
 - **Flat typed slabs:** `StoragePool` owns `f32_slab: Vec<f32>`, `f64_slab: Vec<f64>`, and `entries: Vec<StorageMeta>`, passed explicitly as `mut pool` (for alloc/reset) or `pool` (for reads).
 - **O(1) arena marks:** `pool_mark` snapshots `{ entries_used, f32_used, f64_used }` into a `StorageMark`, and `pool_reset` (or checked `pool_reset_checked`, failing with `InvalidStorageMark`) rewinds all three cursors atomically while keeping slab capacity hot in CPU cache.
 - **Generational handles:** Every allocation returns a `StorageId { index, gen }` stamped with the pool's `epoch`. Rewinding increments `epoch`, so `resolve_meta` catches stale use-after-reset handles and fails with `InvalidStorageId` even after a slot is reused.
-- **Zero-copy views:** View operations (`transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`) and `tensor_clone` share the same `StorageId` and never copy slab data.
+- **Zero-copy views:** View operations (`transpose`, `permute`, `slice`, `broadcast_to`, `view`, `unsqueeze`, `squeeze`) and `tensor_alias` share the same `StorageId` and never copy slab data.
 - **Zero-allocation hot paths:** Once `StoragePool`, `Tape`, and `GradStore` are warmed up, forward ops, backward passes, and optimizer steps must remain `@budget(max_heap_allocs: 0)` inside a `pool_mark` / `pool_reset` frame.
 
 ## Consequences

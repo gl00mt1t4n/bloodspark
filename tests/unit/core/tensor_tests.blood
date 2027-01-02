@@ -28,6 +28,7 @@ priv fn zero_alloc_views_and_contig_loop(
         let t = tensor_transpose(base, 0, 2)?
         let sl = tensor_slice(t, 1, 1, 2, 1)?
         let r = tensor_reshape(mut pool, sl, [4, 4])?
+        let _ = tensor_clone(mut pool, r)?
         let raw = tensor_data_f32(pool, r)?
         acc += raw[0] + raw[15]
         bloodspark.storage.pool_reset(mut pool, mark)
@@ -383,4 +384,21 @@ test "eye zero-initializes reused arena memory off the diagonal" {
     let id64 = tensor_eye_f64(mut pool, 2)
     let d64 = tensor_data_f64(pool, id64)?
     assert d64 == [1.0, 0.0, 0.0, 1.0]
+}
+
+test "tensor_clone packs offset and broadcast views into independent storage" {
+    let pool = bloodspark.storage.pool_new()
+    let base = tensor_from_slice_f64(mut pool, [3], [2.0, 4.0, 8.0])?
+    let tail = tensor_slice(base, 0, 1, 2, 1)?
+    let copy = tensor_clone(mut pool, tail)?
+    assert copy.id != base.id && copy.layout.offset == 0
+    let values = tensor_data_f64(pool, copy)?
+    assert values[0] == 4.0 && values[1] == 8.0
+
+    let col = tensor_from_slice_f32(mut pool, [2, 1], [3.0, 5.0])?
+    let expanded = tensor_broadcast_to(col, [2, 3])?
+    let packed = tensor_clone(mut pool, expanded)?
+    assert packed.layout.contiguous && packed.id != col.id
+    let data = tensor_data_f32(pool, packed)?
+    assert data[0] == 3.0 && data[2] == 3.0 && data[3] == 5.0 && data[5] == 5.0
 }

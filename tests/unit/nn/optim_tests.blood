@@ -450,7 +450,7 @@ test "clip_grad_norm f64 returns pre-clip norm and scales by max_norm / (norm + 
 
     let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 1.0)?
     assert std.f64.abs(norm - 5.0) < 1e-12
-    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let g = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
     let d = bloodspark.tensor.tensor_data_f64(pool, g)?
     let coef = 1.0 / (5.0 + 1.0e-6)
     assert std.f64.abs(d[0] - 3.0 * coef) < 1e-12
@@ -471,7 +471,7 @@ test "clip_grad_norm f64 leaves grads untouched when total norm <= max_norm" {
 
     let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 10.0)?
     assert std.f64.abs(norm - 5.0) < 1e-12
-    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let g = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
     let d = bloodspark.tensor.tensor_data_f64(pool, g)?
     assert std.f64.abs(d[0] - 3.0) < 1e-12
     assert std.f64.abs(d[1] - 4.0) < 1e-12
@@ -491,7 +491,7 @@ test "clip_grad_norm f32 scales by max_norm / (norm + 1e-6) within f32 tolerance
 
     let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 1.0)?
     assert std.f64.abs(norm - 5.0) < 1e-6
-    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let g = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
     let d = bloodspark.tensor.tensor_data_f32(pool, g)?
     let coef = 1.0 / (5.0 + 1.0e-6)
     assert std.f64.abs(d[0].to_f64() - 3.0 * coef) < 1e-6
@@ -512,7 +512,7 @@ test "clip_grad_norm with max_norm == 0.0 zeroes every grad" {
 
     let norm = clip_grad_norm(mut pool, tape, grads, [p.clone()], 0.0)?
     assert std.f64.abs(norm - 5.0) < 1e-12
-    let g = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
+    let g = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
     let d = bloodspark.tensor.tensor_data_f64(pool, g)?
     assert d[0] == 0.0
     assert d[1] == 0.0
@@ -594,8 +594,8 @@ test "sgd_clip_grad_norm clips the global norm over opt.params in place" {
     assert std.f64.abs(norm - 13.0) < 1e-12
 
     let coef = 6.5 / (13.0 + 1.0e-6)
-    let gp = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
-    let gq = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, q)])
+    let gp = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
+    let gq = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, q)])
     let dp = bloodspark.tensor.tensor_data_f64(pool, gp)?
     let dq = bloodspark.tensor.tensor_data_f64(pool, gq)?
     assert std.f64.abs(dp[0] - 3.0 * coef) < 1e-12
@@ -627,8 +627,8 @@ test "adamw_clip_grad_norm returns the pre-clip norm and is a no-op under max_no
     let norm = adamw_clip_grad_norm(mut pool, tape, grads, opt, 100.0)?
     assert std.f64.abs(norm - 13.0) < 1e-12
 
-    let gp = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, p)])
-    let gq = bloodspark.tensor.tensor_clone(grads.grads[grad_node_of(tape, q)])
+    let gp = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, p)])
+    let gq = bloodspark.tensor.tensor_alias(grads.grads[grad_node_of(tape, q)])
     let dp = bloodspark.tensor.tensor_data_f64(pool, gp)?
     let dq = bloodspark.tensor.tensor_data_f64(pool, gq)?
     assert std.f64.abs(dp[0] - 3.0) < 1e-12

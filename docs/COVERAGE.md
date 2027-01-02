@@ -1,6 +1,6 @@
 # BloodSpark — PyTorch Surface & Coverage Ledger
 
-> **Audited against:** BloodSpark `v0.2.0` (`Blood 0.0.23`) · `lib.blood` (`252` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`676` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
+> **Audited against:** BloodSpark `v0.2.0` (`Blood 0.0.23`) · `lib.blood` (`253` root `pub fn`s, `100%` registered in `tests/invariants/manifest.blood`) · `tests/invariants/api.golden` (`678` total `pub fn`s across `lib.blood` + `src/`) · `scripts/parity/diff_pytorch.py` (`934` live PyTorch differential cases, `0` unexpected failures). <!-- x-release-please-version -->
 > **Purpose:** Zero-illusion bookkeeping of what BloodSpark actually implements vs. PyTorch (`torch.*`, `torch.nn.*`, `torch.optim.*`), down to exact missing arguments, dtype/rank limits, and autograd gaps.
 
 ---
@@ -51,7 +51,6 @@ Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=
 | Priority | Surface | Trap / Divergence | Target Area |
 | :---: | :--- | :--- | :--- |
 | **P1** | `F.cross_entropy` (`cross_entropy_indices`) | Secretly allocates `batch_size` floats on `pool.f64_slab` even for pure-`f32` models (`f64_cap` surprise under `@budget(max_heap_allocs: 0)`). | Tiny GPT / ViT gate |
-| **P1** | `Tensor.clone` (`tensor_clone`) | Shallow descriptor copy sharing `StorageId` — misleading name vs. `torch.Tensor.clone()` deep copy. | Core API hardening |
 | **P1** | `zeros_like` / `ones_like` / `full_like` | Always forces contiguous row-major strides instead of PyTorch's `preserve_format`. | Core API hardening |
 | **P2** | `Tensor.view` / `Tensor.contiguous` | Eager `Tensor` only — missing `var_view` and `var_contiguous` on `Tape` (`var_reshape` works as workaround). | Autograd / Attention gate |
 
@@ -105,7 +104,7 @@ To avoid scope creep while keeping zero illusions, `v0.2.0` shipped focused vers
 | `torch.eye` | `PARTIAL` | `eye_f32`, `eye_f64` (`lib.blood` -> `src/core/tensor.blood`) | PublicUnit | Square `n x n` only — missing rectangular `m` arg (`torch.eye(n, m)`) |
 | `Tensor.item` | `SHIPPED` | `item_f32`, `item_f64` (`lib.blood` -> `src/core/tensor.blood`) | PublicUnit | Exact scalar extraction (`NonScalarTensor` if `numel != 1`) |
 | `Tensor[i, j]` scalar read / buffer | `PARTIAL` | `get_f32`, `get_f64`, `data_f32`, `data_f64` (`lib.blood` -> `src/core/tensor.blood`) | PublicUnit | Read-only; `tensor_data_{f32,f64}` fails `NonContiguousView` when `!t.layout.contiguous`; `get_{f32,f64}` fails `RankOverflow` even when `coords.len() < l.rank`; no `set_item` / slice assignment |
-| `Tensor.clone` | `PARTIAL` | `tensor_clone`, `layout_clone` (`lib.blood` -> `src/core/tensor.blood`) | PublicUnit | **Shallow descriptor copy** (shares `StorageId`), NOT a deep data copy like `torch.Tensor.clone()` |
+| `Tensor.clone` | `PARTIAL` | `tensor_clone`, `tensor_alias`, `layout_clone` (`lib.blood` -> `src/core/tensor.blood`) | PublicUnit | `tensor_clone(mut pool, t)` makes an independent row-major copy without preserving strides; `tensor_alias(t)` shares storage. |
 | `Tensor.transpose` | `SHIPPED` | `transpose`, `var_transpose` (`lib.blood` -> `src/core/tensor.blood`, `src/autograd/matmul_view.blood`) | Gradcheck (`f64`), Z3 layout | Zero-copy; unsigned `d0, d1: u64` (no `.T` / `.mT` shorthand) |
 | `Tensor.permute` | `SHIPPED` | `permute`, `var_permute` (`lib.blood` -> `src/core/tensor.blood`, `src/autograd/matmul_view.blood`) | Gradcheck (`f64`), PublicUnit | Zero-copy; unsigned `order: [u64]` |
 | `Tensor.broadcast_to` / `expand` | `SHIPPED` | `broadcast_to`, `var_broadcast_to` (`lib.blood` -> `src/core/tensor.blood`, `src/autograd/matmul_view.blood`) | Gradcheck (`f64`), Z3 layout | Zero-copy (`stride=0`); no `-1` keep-dim sentinel |

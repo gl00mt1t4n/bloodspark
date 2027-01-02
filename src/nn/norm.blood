@@ -571,7 +571,7 @@ pub fn rmsnorm_from_weight(
         fail InvalidNormDim { normalized_dim: 0 }
     }
     RmsNorm {
-        weight: bloodspark.tensor.tensor_clone(weight),
+        weight: bloodspark.tensor.tensor_alias(weight),
         normalized_dim: d,
         eps,
         has_weight: true,
@@ -1597,8 +1597,8 @@ pub fn layernorm_from_params(
         }
     }
     LayerNorm {
-        weight: bloodspark.tensor.tensor_clone(weight),
-        bias: bloodspark.tensor.tensor_clone(bias),
+        weight: bloodspark.tensor.tensor_alias(weight),
+        bias: bloodspark.tensor.tensor_alias(bias),
         normalized_dim: d,
         eps,
         has_affine: true,

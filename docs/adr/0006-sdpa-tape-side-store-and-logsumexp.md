@@ -12,7 +12,7 @@ The existing `TapeNode` shape has three tensor handles (`saved0`, `saved1`, `out
 ## Decision
 
 1. **New `OpKind` variants:** `Sdpa` and `SdpaMasked` (`src/autograd/tape.blood`). Both are dispatched by the backward pass in `tape_backward_into` to the SDPA VJP, which reads the saved tensors from the node.
-2. **Tape-owned side store:** `Tape` gains `extra_tensors: Vec<Tensor>` and `extra_used: u64`. `tape_push_extra_tensor` writes into an existing slot when one is available (`tensor_clone` into `extra_tensors[slot]`) and grows the `Vec` only on first use. `tape_reset` rewinds `extra_used` to `0` with the other counters, so a warmed training loop reuses the same slots.
+2. **Tape-owned side store:** `Tape` gains `extra_tensors: Vec<Tensor>` and `extra_used: u64`. `tape_push_extra_tensor` writes into an existing slot when one is available (`tensor_alias` into `extra_tensors[slot]`) and grows the `Vec` only on first use. `tape_reset` rewinds `extra_used` to `0` with the other counters, so a warmed training loop reuses the same slots.
 3. **Node layout:** `q`/`k` go in `saved0`/`saved1`, `out` in `out`, `v` and `lse` go into side-store slots referenced by `axis0` (`v` slot) and `axis2` (`lse` slot). `tape_push_sdpa` and `tape_push_sdpa_masked` return a no-grad `Var` without pushing a node when none of `q`, `k`, `v` require grad.
 4. **Saved `lse` is the only extra forward state:** the forward writes `O(B*H*Tq)` logsumexp values; no attention-probability tensor is stored.
 

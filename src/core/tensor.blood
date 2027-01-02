@@ -288,6 +288,13 @@ pub fn tensor_contiguous(
     if t.layout.contiguous {
         return t
     }
+    tensor_clone(mut pool, t)?
+}
+
+pub fn tensor_clone(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
     let new_id = match t.dtype {
         .F32 => bloodspark.storage.pool_materialize_strided_f32(mut pool, t.id, t.layout)?,
         .F64 => bloodspark.storage.pool_materialize_strided_f64(mut pool, t.id, t.layout)?,
@@ -335,7 +342,7 @@ pub fn tensor_reshape(
 // Zero-copy shallow handle copy (shares the exact same `StorageId` in `StoragePool`).
 // Unlike PyTorch's `x.clone()`, this does NOT allocate or copy buffer elements — it
 // duplicates the lightweight `{ id, dtype, layout }` descriptor because `Tensor` is non-`Copy`.
-pub fn tensor_clone(t: Tensor) -> Tensor {
+pub fn tensor_alias(t: Tensor) -> Tensor {
     Tensor {
         id: t.id,
         dtype: t.dtype,

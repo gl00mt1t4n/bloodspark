@@ -229,7 +229,7 @@ priv fn format_tensor_fields(
     bloodspark.layout.NonContiguousView,
 } {
     let tc = if t.layout.contiguous {
-        bloodspark.tensor_clone(t)
+        bloodspark.tensor_alias(t)
     } else {
         bloodspark.contiguous(mut pool, t)?
     }

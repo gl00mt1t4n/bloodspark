@@ -538,7 +538,7 @@ pub fn vjp_slice(
     let orig_dim = orig_layout.shape[axis]
     let slice_len = dout.layout.shape[axis]
     if start == 0 && slice_len == orig_dim && step == 1 {
-        return bloodspark.tensor.tensor_clone(dout)
+        return bloodspark.tensor.tensor_alias(dout)
     }
 
     let out_layout = bloodspark.layout.layout_from_shape_arr(orig_layout.rank, orig_layout.shape)

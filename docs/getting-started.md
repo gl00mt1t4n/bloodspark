@@ -109,6 +109,6 @@ If you are coming from PyTorch or NumPy, keep these contracts in mind:
 - **Unsigned axes & `MAX_RANK = 8`:** All `axis`, `d0`/`d1`, and `new_dims` parameters are `u64` — negative axis indexing (`-1`) and inferred `-1` dimensions in `view`/`reshape` are not supported.
 - **No silent `NaN` on invalid reductions:** `mean` / `mean_axis` on an empty tensor returns `EmptyReduction`, and `axis=0` on a 0-D scalar returns `AxisOutOfBounds`.
 - **Epoch-guarded handles:** Reusing a `StorageMark` after resetting past it (`pool_reset_checked` → `InvalidStorageMark`) or passing a `Var` created before `tape_reset` (`InvalidNodeId`) fails explicitly rather than silently aliasing memory.
-- **Shallow `tensor_clone`:** `bloodspark.tensor_clone(t)` copies only the view handle (sharing the underlying `StorageId`), not the backing data. Use `bloodspark.contiguous(mut pool, t)` when you need a contiguous materialized tensor.
+- **Shallow `tensor_alias`:** `bloodspark.tensor_alias(t)` copies only the view handle (sharing the underlying `StorageId`), not the backing data. Use `bloodspark.tensor_clone(mut pool, t)?` for independent row-major storage. `contiguous` may reuse the original storage.
 
 For the full list of API functions, see [`api-reference.md`](./api-reference.md). For exact op-by-op PyTorch parity, see [`COVERAGE.md`](./COVERAGE.md).

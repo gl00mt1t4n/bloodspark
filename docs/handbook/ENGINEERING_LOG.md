@@ -39,6 +39,10 @@
 - The `## Transformers (v0.2)` section is removed from the README. Its ViT MNIST (`97.31%`, `119.49 s`, `50.52 MB`, `284 KB` `BSPK`) and Tiny Char GPT (`train_loss 4.17 -> 1.888`, `val_loss=2.022`, `27.45 s`, `97.59 MB`, `312 KB` `BSPK`) proof rows and run commands already lived in `examples/README.md`; that file now carries the clone setup block for all four examples.
 - No code, test, or benchmark changes.
 
+### 2027-01-02 — Independent tensor copies & alias rename (`feat(core)`)
+- `tensor_clone(mut pool, t)` now makes an independent contiguous copy in fresh storage; `tensor_alias(t)` is the zero-copy descriptor handle copy (previously named `tensor_clone`). `tensor_copy` is removed.
+- The copy path reuses the strided materialization path for offset and broadcast views, while `contiguous` remains zero-copy for already contiguous inputs.
+
 ### 2027-01-02 — README Opening Leads with Library Capabilities
 - Docs-only: the README lead paragraph and top bullets now describe what the library provides (tensors, autograd, neural networks, Blood-specific guarantees) instead of leading with the zero-allocation claim. The `> [!WARNING]` pre-`1.0` box is unchanged.
 - The training loop gains a `git clone` line so the regression example runs from a fresh checkout. A new `## How it works` section sits between the training loop and `## Benchmark` and holds the four original technical bullets verbatim.

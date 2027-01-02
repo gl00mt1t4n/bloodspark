@@ -3,13 +3,13 @@
 > [!NOTE]
 > Auto-generated from [`lib.blood`](../lib.blood) by `python3 scripts/gen_api_docs.py --update`. Do not edit by hand.
 
-Flat root public API reference for `v0.2.0` (252 functions across 13 sections). For PyTorch parity status and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md). <!-- x-release-please-version -->
+Flat root public API reference for `v0.2.0` (253 functions across 13 sections). For PyTorch parity status and missing kwargs, see [`COVERAGE.md`](./COVERAGE.md). <!-- x-release-please-version -->
 
 ## Table of Contents
 
 - [Library](#library) (1)
 - [StoragePool Lifecycle](#storagepool-lifecycle) (7)
-- [Tensor Constructors, Accessors & Zero-Copy Views](#tensor-constructors-accessors-zero-copy-views) (36)
+- [Tensor Constructors, Accessors & Zero-Copy Views](#tensor-constructors-accessors-zero-copy-views) (37)
 - [Eager Tensor Compute Ops (Elemwise, Unary, Reductions, Activations, MatMul)](#eager-tensor-compute-ops-elemwise-unary-reductions-activations-matmul) (31)
 - [Autograd Tape, GradStore & Differentiable `var_*` Ops](#autograd-tape-gradstore-differentiable-var_-ops) (61)
 - [Linear Layers](#linear-layers) (9)
@@ -75,7 +75,7 @@ Flat root public API reference for `v0.2.0` (252 functions across 13 sections). 
 | `data_f32` | `(pool: StoragePool, t: Tensor) -> [f32]` | `fails { InvalidStorageId, DtypeMismatch, NonContiguousView }` |
 | `data_f64` | `(pool: StoragePool, t: Tensor) -> [f64]` | `fails { InvalidStorageId, DtypeMismatch, NonContiguousView }` |
 | `layout_clone` | `(l: Layout) -> Layout` | — |
-| `tensor_clone` | `(t: Tensor) -> Tensor` | — |
+| `tensor_alias` | `(t: Tensor) -> Tensor` | — |
 | `transpose` | `(t: Tensor, d0: u64, d1: u64) -> Tensor` | `fails { AxisOutOfBounds }` |
 | `permute` | `(t: Tensor, order: [u64]) -> Tensor` | `fails { InvalidPermute }` |
 | `slice` | `(t: Tensor, axis: u64, start: u64, len: u64, step: u64) -> Tensor` | `fails { AxisOutOfBounds, SliceOutOfBounds }` |
@@ -84,6 +84,7 @@ Flat root public API reference for `v0.2.0` (252 functions across 13 sections). 
 | `unsqueeze` | `(t: Tensor, axis: u64) -> Tensor` | `fails { RankOverflow, AxisOutOfBounds }` |
 | `squeeze` | `(t: Tensor, axis: u64) -> Tensor` | `fails { AxisOutOfBounds, CannotSqueezeNonUnitDim }` |
 | `contiguous` | `(mut pool: StoragePool, t: Tensor) -> Tensor` | `fails { InvalidStorageId, DtypeMismatch }` |
+| `tensor_clone` | `(mut pool: StoragePool, t: Tensor) -> Tensor` | `fails { InvalidStorageId, DtypeMismatch }` |
 | `reshape` | `(mut pool: StoragePool, t: Tensor, new_dims: [u64]) -> Tensor` | `fails { RankOverflow, ShapeMismatch, InvalidStorageId, DtypeMismatch }` |
 
 ---

@@ -149,8 +149,14 @@ test "root API seam for pool_reset_checked, QoL constructors, item, var_detach, 
     let u_val = item_f32(pool, u_sum)?
     assert u_val >= 0.0 && u_val < 8.0
 
-    let t_copy = tensor_clone(base)
+    let t_copy = tensor_alias(base)
     assert t_copy.id == base.id
+    let independent = tensor_clone(mut pool, base)?
+    let source = bloodspark.storage.pool_resolve_f32(pool, base.id)?
+    pool.f32_slab[source.base + 4] = 9.0
+    assert get_f32(pool, t_copy, [1, 1])? == 9.0
+    assert independent.id != base.id
+    assert get_f32(pool, independent, [1, 1])? == 1.0
 
     // Checked reset rewinds temporaries while keeping `base` alive
     pool_reset_checked(mut pool, mark)?

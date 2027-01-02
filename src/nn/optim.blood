@@ -1128,7 +1128,7 @@ pub fn sgd_add_param(
         fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
     }
     let st = sgd_param_state_new(mut pool, param)?
-    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.params.push(bloodspark.tensor.tensor_alias(param))
     opt.states.push(move st)
 }
 
@@ -1194,7 +1194,7 @@ pub fn sgd_bind_param_with_state(
     if param.layout.numel != state.velocity.layout.numel {
         fail ParamGradMismatch { param_numel: param.layout.numel, grad_numel: state.velocity.layout.numel }
     }
-    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.params.push(bloodspark.tensor.tensor_alias(param))
     opt.states.push(move state)
 }
 
@@ -1213,12 +1213,12 @@ pub fn sgd_step_tape(
     let count = opt.params.len()
     let i: u64 = 0
     while i < count {
-        let p = bloodspark.tensor.tensor_clone(opt.params[i])
+        let p = bloodspark.tensor.tensor_alias(opt.params[i])
         if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(node_id) {
             if node_id < grads.len && grads.present[node_id] {
-                let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+                let g = bloodspark.tensor.tensor_alias(grads.grads[node_id])
                 let st = SgdParamState {
-                    velocity: bloodspark.tensor.tensor_clone(opt.states[i].velocity),
+                    velocity: bloodspark.tensor.tensor_alias(opt.states[i].velocity),
                     has_stepped: opt.states[i].has_stepped,
                 }
                 sgd_step_param(mut pool, p, g, mut st, opt.cfg)?
@@ -1263,7 +1263,7 @@ pub fn adamw_add_param(
         fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
     }
     let st = adamw_param_state_new(mut pool, param)?
-    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.params.push(bloodspark.tensor.tensor_alias(param))
     opt.states.push(move st)
     opt.decay_mask.push(true)
 }
@@ -1280,7 +1280,7 @@ pub fn adamw_add_param_no_decay(
         fail bloodspark.layout.NonContiguousView { numel: param.layout.numel }
     }
     let st = adamw_param_state_new(mut pool, param)?
-    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.params.push(bloodspark.tensor.tensor_alias(param))
     opt.states.push(move st)
     opt.decay_mask.push(false)
 }
@@ -1367,7 +1367,7 @@ pub fn adamw_bind_param_with_state(
     if param.layout.numel != state.v.layout.numel {
         fail ParamGradMismatch { param_numel: param.layout.numel, grad_numel: state.v.layout.numel }
     }
-    opt.params.push(bloodspark.tensor.tensor_clone(param))
+    opt.params.push(bloodspark.tensor.tensor_alias(param))
     opt.states.push(move state)
     opt.decay_mask.push(true)
 }
@@ -1387,13 +1387,13 @@ pub fn adamw_step_tape(
     let count = opt.params.len()
     let i: u64 = 0
     while i < count {
-        let p = bloodspark.tensor.tensor_clone(opt.params[i])
+        let p = bloodspark.tensor.tensor_alias(opt.params[i])
         if bloodspark.autograd.tape_find_leaf(tape, p) is .Some(node_id) {
             if node_id < grads.len && grads.present[node_id] {
-                let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+                let g = bloodspark.tensor.tensor_alias(grads.grads[node_id])
                 let st = AdamWParamState {
-                    m: bloodspark.tensor.tensor_clone(opt.states[i].m),
-                    v: bloodspark.tensor.tensor_clone(opt.states[i].v),
+                    m: bloodspark.tensor.tensor_alias(opt.states[i].m),
+                    v: bloodspark.tensor.tensor_alias(opt.states[i].v),
                     step: opt.states[i].step,
                 }
                 let step_cfg = if opt.decay_mask[i] {
@@ -1585,8 +1585,8 @@ pub fn clip_grad_norm(
     let count = params.len()
     let i: u64 = 0
     while i < count {
-        if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_clone(params[i])) is .Some(node_id) {
-            let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+        if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_alias(params[i])) is .Some(node_id) {
+            let g = bloodspark.tensor.tensor_alias(grads.grads[node_id])
             let part = match g.dtype {
                 .F32 => grad_sum_sq_f32(pool, g)?,
                 .F64 => grad_sum_sq_f64(pool, g)?,
@@ -1602,8 +1602,8 @@ pub fn clip_grad_norm(
     if !(clip_coef >= 1.0) {
         let j: u64 = 0
         while j < count {
-            if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_clone(params[j])) is .Some(node_id) {
-                let g = bloodspark.tensor.tensor_clone(grads.grads[node_id])
+            if leaf_grad_node(tape, grads, bloodspark.tensor.tensor_alias(params[j])) is .Some(node_id) {
+                let g = bloodspark.tensor.tensor_alias(grads.grads[node_id])
                 match g.dtype {
                     .F32 => {
                         grad_scale_f32(mut pool, g, clip_coef.to_f32())?

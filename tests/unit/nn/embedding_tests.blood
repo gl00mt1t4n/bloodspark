@@ -293,7 +293,7 @@ test "Embedding eval rejects inconsistent struct metadata vs weight shape" {
     let pool = bloodspark.storage.pool_new()
     let w = bloodspark.tensor.tensor_zeros_f32(mut pool, [3, 4])?
 
-    let bad_vocab = Embedding { weight: bloodspark.tensor.tensor_clone(w), vocab_size: 9, embed_dim: 4 }
+    let bad_vocab = Embedding { weight: bloodspark.tensor.tensor_alias(w), vocab_size: 9, embed_dim: 4 }
     let caught_vocab: bool = try {
         let _ = embedding_eval(mut pool, bad_vocab, [1], [0])?
         false
