@@ -6,6 +6,12 @@
 
 ## Log
 
+### 2027-01-02 — SIMD ReLU VJP Kernels (`vjp_relu`)
+- `vjp_relu_f32` / `vjp_relu_f64` (`src/autograd/reduce_act.blood`) now use 4x-unrolled `f32x8` / `f64x4` branchless `select` kernels instead of scalar per-element loops. The lane predicate remains `x <= 0.0`, so positive inputs and NaNs pass `dout` while negative and signed-zero inputs produce positive zero — bit-identical to the prior scalar contract and PyTorch ReLU backward semantics.
+- `tests/unit/autograd/reduce_act_tests.blood` adds exact scalar-reference coverage at lengths `33` (`f32`, hitting the 32-lane unrolled path plus scalar tail) and `17` (`f64`, hitting the 16-lane unrolled path plus scalar tail), including positive zero, negative zero, and NaN inputs.
+- Benchmarks (`benchmarks/.venv/bin/python benchmarks/run.py ops mlp_step`, strict IEEE-754, `1T`): `mlp_train_b32_h64` Blood `18.98 µs -> 17.57 µs` (`-7.4%`); `mlp_train_b64_h128` Blood `108.38 µs -> 95.80 µs` (`-11.6%`); both `max_abs_diff` values unchanged (`1.14e-10` and `2.74e-10`). An 8-round alternating paired Blood-only rerun gave median deltas of `-9.38%` and `-8.42%`, confirming the win outside one runner sample. Forward `ops` rows are unaffected by this backward-only kernel.
+- Verified targeted `blood test tests/unit/autograd/reduce_act_tests.blood`: `7/7` passed; live `scripts/parity/diff_pytorch.py`: `934` cases, `905 PASS / 29 EXP_DIFF / 0 FAIL` (`relu_bwd` `8/8`); `./scripts/verify_release.sh --fast`: passed with `278/278` tests and `0` lint findings.
+
 ### 2027-01-01 — Vectorized FlashAttention-2 SDPA with `SdpaBackend` (`perf(nn)`)
 - Added an L1-resident FlashAttention-2 forward (`src/nn/sdpa.blood`): `6x16` AVX2 FMA micro-kernel on `f32x8` and `4x8` on `f64x4`, `entries_delta = 1`, and zero temp slab floats. The forward saves the `O(B*H*Tq)` logsumexp `L`, and all-masked tiles are skipped.
 - Added an AVX2-vectorized recomputation backward (`vjp_sdpa`) that reuses the saved `L`, so no `Tq x Tk` attention matrix is stored.
