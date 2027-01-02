@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — docs: README dividers, release links, and issue template label sync
+- README gains a GitHub Release badge and `Changelog`/`Releases` links under `## Documentation`; `---` dividers separate the major `##` sections.
+- Issue templates: `feature_request.md` now applies `feature` (was `enhancement`); `question_or_rfc.md` no longer applies `question`, so the deleted label is not recreated. Docs and templates only; no source changes.
+
 ### 2027-01-02 — feat(cuda): update standalone bloodspark-cuda 4x A100 package
 - Updates `packages/bloodspark-cuda/` (`bloodspark_cuda`), an isolated experimental 4x A100 engine. Public API grows from `50` to `137` functions with none removed. No changes to core `lib.blood` or `src/`.
 - Pipeline: `kernels/*.cu` built to `sm_80` `.ptx` (golden references checked in), driven by a pure-Blood host engine with `GpuPool` zero-alloc VRAM, cuBLAS Tensor Core GEMMs, WMMA `BF16` FlashAttention, fused `CrossEntropy`/`AdamW`, `BSPK` v1 I/O, and 4-process NCCL DDP with overlapped per-layer `AllReduce`.

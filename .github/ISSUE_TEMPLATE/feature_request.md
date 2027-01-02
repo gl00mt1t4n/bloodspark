@@ -2,7 +2,7 @@
 name: Feature or Op Request
 about: Propose a new tensor op, layer, optimizer, backend, or performance upgrade
 title: "[Feature]: "
-labels: enhancement
+labels: feature
 ---
 
 ## Summary
