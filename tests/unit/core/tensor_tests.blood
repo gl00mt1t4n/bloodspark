@@ -365,3 +365,22 @@ test "tensor_reshape stays zero-copy on view-compatible non-contiguous slices" {
     assert bloodspark.storage.pool_mark(pool) == mark
     assert tensor_get_f32(pool, r, [1, 5])? == tensor_get_f32(pool, y, [1, 1, 1])?
 }
+
+test "eye zero-initializes reused arena memory off the diagonal" {
+    let pool = bloodspark.storage.pool_with_capacity(16, 64, 64)
+    let mark = bloodspark.storage.pool_mark(pool)
+
+    let junk32 = tensor_full_f32(mut pool, [4], 7.0)?
+    let junk64 = tensor_full_f64(mut pool, [4], 7.0)?
+    assert tensor_data_f32(pool, junk32)?[0] == 7.0
+    assert tensor_data_f64(pool, junk64)?[0] == 7.0
+    bloodspark.storage.pool_reset(mut pool, mark)
+
+    let id32 = tensor_eye_f32(mut pool, 2)
+    let d32 = tensor_data_f32(pool, id32)?
+    assert d32 == [1.0, 0.0, 0.0, 1.0]
+
+    let id64 = tensor_eye_f64(mut pool, 2)
+    let d64 = tensor_data_f64(pool, id64)?
+    assert d64 == [1.0, 0.0, 0.0, 1.0]
+}

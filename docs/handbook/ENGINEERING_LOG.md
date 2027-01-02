@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — Zero-Initialize `eye` Constructor Arena Memory
+- Fixed `tensor_eye_f32` / `tensor_eye_f64` (`src/core/tensor.blood`) to overwrite every reused arena element before writing the diagonal; previously off-diagonal entries could retain stale values after `pool_reset`, violating identity-matrix semantics.
+- Added a permanent arena-reuse regression test in `tests/unit/core/tensor_tests.blood` covering both dtypes.
+
 ### 2027-01-01 — Vectorized FlashAttention-2 SDPA with `SdpaBackend` (`perf(nn)`)
 - Added an L1-resident FlashAttention-2 forward (`src/nn/sdpa.blood`): `6x16` AVX2 FMA micro-kernel on `f32x8` and `4x8` on `f64x4`, `entries_delta = 1`, and zero temp slab floats. The forward saves the `O(B*H*Tq)` logsumexp `L`, and all-masked tiles are skipped.
 - Added an AVX2-vectorized recomputation backward (`vjp_sdpa`) that reuses the saved `L`, so no `Tq x Tk` attention matrix is stored.
