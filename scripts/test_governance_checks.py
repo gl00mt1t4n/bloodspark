@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import check_pr_protocol
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -55,6 +58,7 @@ def init_base_repo(repo: Path, default_branch: str = "main") -> None:
 
     write_text(repo / "docs/handbook/ENGINEERING_LOG.md", INITIAL_ENGINEERING_LOG)
     write_text(repo / "docs/adr/README.md", INITIAL_ADR_README)
+    write_text(repo / "lib.blood", "// x-release-please-version 0.1.0\n")
     write_text(repo / "src/ops/foo.blood", "// baseline op\n")
     write_text(repo / "src/core/storage.blood", "// baseline storage\n")
 
@@ -84,6 +88,22 @@ def append_valid_engineering_log(repo: Path) -> None:
 
 
 class TestCheckPrProtocol(unittest.TestCase):
+    def test_rename_and_copy_statuses_use_destination_paths(self) -> None:
+        raw_status = (
+            "R100\tsrc/ops/foo.blood\tsrc/io/renamed.blood\n"
+            "C075\tsrc/ops/foo.blood\tsrc/core/copied.blood\n"
+        )
+        with patch.object(check_pr_protocol, "git_output", return_value=raw_status):
+            changes = check_pr_protocol.get_changed_files("base")
+
+        self.assertEqual(
+            changes,
+            [
+                ("R100", "src/io/renamed.blood"),
+                ("C075", "src/core/copied.blood"),
+            ],
+        )
+
     def test_clean_src_pr_with_valid_engineering_log_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -99,6 +119,34 @@ class TestCheckPrProtocol(unittest.TestCase):
 
             explicit = run_pr_protocol(repo, "--base", "main")
             self.assertEqual(explicit.returncode, 0, msg=explicit.stderr)
+
+    def test_version_marker_only_lib_diff_passes_without_engineering_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_base_repo(repo)
+            run_git(repo, "checkout", "-b", "chore/version-bump")
+            write_text(repo / "lib.blood", "// x-release-please-version 0.2.0\n")
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "chore: bump version")
+
+            result = run_pr_protocol(repo)
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_mixed_lib_diff_still_requires_engineering_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_base_repo(repo)
+            run_git(repo, "checkout", "-b", "feat/mixed-lib-diff")
+            write_text(
+                repo / "lib.blood",
+                "// x-release-please-version 0.2.0\npub fn added_api() {}\n",
+            )
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "feat: add api and bump version")
+
+            result = run_pr_protocol(repo)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("without updating docs/handbook/ENGINEERING_LOG.md", result.stderr)
 
     def test_missing_engineering_log_on_src_change_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +177,24 @@ class TestCheckPrProtocol(unittest.TestCase):
             result = run_pr_protocol(repo)
             self.assertEqual(result.returncode, 1)
             self.assertIn("ENGINEERING_LOG.md", result.stderr)
+
+    def test_engineering_log_without_log_section_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_base_repo(repo)
+            run_git(repo, "checkout", "-b", "feat/log-without-section")
+            write_text(repo / "src/ops/foo.blood", "// updated op\n")
+            write_text(
+                repo / "docs/handbook/ENGINEERING_LOG.md",
+                "# BloodSpark Engineering Log\n\n### 2027-01-01 — Missing Section\n- Entry outside a Log section.\n",
+            )
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "feat(ops): update foo")
+
+            result = run_pr_protocol(repo)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("does not add a new", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_core_file_with_only_adr_readme_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -197,6 +263,25 @@ class TestCheckPrProtocol(unittest.TestCase):
                 "commit",
                 "-m",
                 "refactor(core): blank exempt\n\nADR-Exempt:   \nSigned-off-by: Test",
+            )
+
+            result = run_pr_protocol(repo)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("src/core/storage.blood", result.stderr)
+
+    def test_core_file_with_empty_adr_exempt_trailer_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_base_repo(repo)
+            run_git(repo, "checkout", "-b", "refactor/core-empty-exempt")
+            write_text(repo / "src/core/storage.blood", "// refactored storage\n")
+            append_valid_engineering_log(repo)
+            run_git(repo, "add", ".")
+            run_git(
+                repo,
+                "commit",
+                "-m",
+                "refactor(core): empty exempt\n\nADR-Exempt:\nSigned-off-by: Test",
             )
 
             result = run_pr_protocol(repo)
