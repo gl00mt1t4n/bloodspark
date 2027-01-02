@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — Auto-Generate `docs/api-reference.md` from `lib.blood`
+- Added `scripts/gen_api_docs.py` (stdlib Python, reusing `check_api_golden.extract_pub_fn_signature` plus `needs { ... } fails { ... }` continuation) to generate `docs/api-reference.md` directly from `lib.blood` section banners and `pub fn` signatures (`252` functions across `13` sections), with a Table of Contents, shortened type names, and clean 3-column Markdown tables (`Function | Signature | Effects`).
+- Wired `python3 scripts/gen_api_docs.py` into `scripts/verify_release.sh` step `[1/7]` so `--fast` and CI both reject API doc drift, added unit tests in `scripts/test_governance_checks.py`, and updated `CONTRIBUTING.md` Step 4 and `docs/handbook/CHANGE_PLAYBOOK.md`.
+
 ### 2027-01-02 — Balanced Doc Trim & Handbook Drift Fixes
 - Docs-only: removed the hardcoded `247` public-API count and the `0001`–`0005` ADR range from the handbook and docs index so they stop drifting; the `examples/` row now lists all four examples (`regression`, `mnist`, `vit_mnist`, `tiny_gpt`); `ARCHITECTURE.md` lists the current `src/ops/` and `src/nn/` namespaces (`norm`, `embedding`, `attention`, `sdpa`, `transformer`, `mask`, `sample`, `shape`).
 - `SOURCERY.md` test-placement rule now matches `AGENTS.md` invariant 2 (tests live under `tests/`). `src/README.md` is a 3-link pointer to `ARCHITECTURE.md`, `lib.blood`, and `tests/unit/` instead of a duplicate subsystem table. `CODE_OF_CONDUCT.md` trimmed from the full Contributor Covenant text to the core pledge, standards, and reporting path.

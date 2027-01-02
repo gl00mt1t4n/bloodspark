@@ -15,6 +15,7 @@ from unittest.mock import patch
 import check_api_golden
 import check_coverage
 import check_pr_protocol
+import gen_api_docs
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -619,6 +620,111 @@ class TestCheckToolchainSync(unittest.TestCase):
                 result.stderr,
             )
             self.assertNotIn("Traceback", result.stderr)
+
+
+def run_gen_api_docs(root: Path, argv: list[str] | None = None) -> tuple[int, str, str]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        patch.multiple(
+            gen_api_docs,
+            ROOT=root,
+            LIB_PATH=root / "lib.blood",
+            DOC_PATH=root / "docs" / "api-reference.md",
+        ),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        return_code = gen_api_docs.main([] if argv is None else argv)
+    return return_code, stdout.getvalue(), stderr.getvalue()
+
+
+SAMPLE_LIB_BLOOD = """namespace bloodspark
+
+// ---------------------------------------------------------------------------
+// Unified Root Public Surface (`bloodspark.*`)
+//
+// Multi-line top file header comment should be skipped as a section banner.
+// ---------------------------------------------------------------------------
+
+pub fn version() -> str {
+    "0.2.0"
+}
+
+// ---------------------------------------------------------------------------
+// StoragePool Lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn pool_reset(mut pool: bloodspark.storage.StoragePool, mark: bloodspark.storage.StorageMark) {
+    bloodspark.storage.pool_reset(mut pool, mark)
+}
+
+pub fn randn_f32(
+    mut pool: bloodspark.storage.StoragePool,
+    dims: [u64],
+) -> bloodspark.tensor.Tensor needs { std.sys.Random } fails {
+    bloodspark.layout.RankOverflow,
+    std.os.Errno,
+} {
+    bloodspark.tensor.tensor_randn_f32(mut pool, dims)?
+}
+"""
+
+
+class TestGenApiDocs(unittest.TestCase):
+    def test_type_shortening_and_signature_parsing(self) -> None:
+        self.assertEqual(
+            gen_api_docs.shorten_types("bloodspark.ops.matmul.MatmulShapeMismatch"),
+            "MatmulShapeMismatch",
+        )
+        self.assertEqual(gen_api_docs.shorten_types("std.sys.Random"), "Random")
+        fn = gen_api_docs.parse_signature(
+            "pub fn randn_f32( mut pool: bloodspark.storage.StoragePool, dims: [u64], ) "
+            "-> bloodspark.tensor.Tensor needs { std.sys.Random } "
+            "fails { bloodspark.layout.RankOverflow, std.os.Errno, }"
+        )
+        self.assertEqual(fn.name, "randn_f32")
+        self.assertEqual(fn.signature, "(mut pool: StoragePool, dims: [u64]) -> Tensor")
+        self.assertEqual(fn.effects, "`needs { Random }`<br>`fails { RankOverflow, Errno }`")
+
+        pure = gen_api_docs.parse_signature("pub fn version() -> str")
+        self.assertEqual(pure.effects, "—")
+
+    def test_section_parsing_skips_file_header_and_groups_preamble(self) -> None:
+        sections = gen_api_docs.parse_sections(SAMPLE_LIB_BLOOD)
+        self.assertEqual([s.title for s in sections], ["Library", "StoragePool Lifecycle"])
+        self.assertEqual([f.name for f in sections[0].functions], ["version"])
+        self.assertEqual([f.name for f in sections[1].functions], ["pool_reset", "randn_f32"])
+
+    def test_update_and_check_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_text(root / "lib.blood", SAMPLE_LIB_BLOOD)
+
+            rc_update, out_update, err_update = run_gen_api_docs(root, ["--update"])
+            self.assertEqual(rc_update, 0, msg=err_update)
+            self.assertIn("ok: wrote docs/api-reference.md (3 pub fns, 2 sections)", out_update)
+
+            rc_check, out_check, err_check = run_gen_api_docs(root)
+            self.assertEqual(rc_check, 0, msg=err_check)
+            self.assertIn("PASS: docs/api-reference.md matches lib.blood (3 pub fns, 2 sections)", out_check)
+            doc = (root / "docs/api-reference.md").read_text(encoding="utf-8")
+            self.assertIn("`needs { Random }`<br>`fails { RankOverflow, Errno }`", doc)
+            self.assertIn("- [Library](#library) (1)", doc)
+            self.assertIn("- [StoragePool Lifecycle](#storagepool-lifecycle) (2)", doc)
+
+    def test_drift_detection_fails_with_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_text(root / "lib.blood", SAMPLE_LIB_BLOOD)
+            run_gen_api_docs(root, ["--update"])
+            write_text(root / "docs/api-reference.md", "# stale\n")
+
+            rc, _out, err = run_gen_api_docs(root)
+            self.assertEqual(rc, 1)
+            self.assertIn("ERROR: docs/api-reference.md is out of date with lib.blood.", err)
+            self.assertIn("Run: python3 scripts/gen_api_docs.py --update", err)
+            self.assertIn("-# stale", err)
 
 
 class TestCheckVersionSync(unittest.TestCase):
