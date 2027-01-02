@@ -116,6 +116,10 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md) (and [AGENTS.md](./AGENTS.md) for codi
 ./scripts/verify_release.sh
 ```
 
+## Acknowledgments
+
+Huge thanks to [Zachary Yu (@zach3141592)](https://github.com/zach3141592) for donating the 4× NVIDIA A100-SXM4-40GB compute used to train and benchmark BloodSpark's 124M and 405M GPT-2 models.
+
 ## License
 
 [MIT](./LICENSE)
