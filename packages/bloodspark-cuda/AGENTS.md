@@ -6,4 +6,4 @@
 4. In Blood 0.0.23, `main()` cannot list `extern service`s in `needs`. Wrap the body in `provide { ... }`. Never name a parameter `self` (reserved keyword).
 5. Mark every owning GPU resource (`GpuContext`, `GpuPool`, `CublasHandle`, `CudaEvent`) as `"affine"` in `packages/bloodspark-cuda/blood-lint.json`.
 6. Before `cuMemcpyHtoD`/`cuMemcpyDtoH`, validate `slice.len() * elem_bytes <= gpu_buf.bytes`. Keep DMA copies synchronous unless host buffers stay alive until `cuStreamSynchronize`.
-7. VM `rsync` hygiene: always pass `--exclude '.blood/'` and `-o ForwardAgent=no -o ForwardX11=no -o IdentitiesOnly=yes`. Put the temp key only at `/dev/shm/a100_key` (`chmod 600`), and `rm -f` it immediately after use.
+7. VM `rsync` hygiene: always pass `--exclude '.blood/'` and `-o ForwardAgent=no -o ForwardX11=no -o IdentitiesOnly=yes`. Keep ephemeral SSH keys out of the repo (never commit or copy them into tracked paths), `chmod 600` them, and delete them immediately after use.
