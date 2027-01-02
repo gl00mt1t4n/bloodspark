@@ -2,7 +2,6 @@
 name: Question / RFC
 about: Ask a question or propose a design or new feature before opening a PR
 title: "[RFC] "
-labels: question
 ---
 
 ## Question or Proposal

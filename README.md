@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml"><img src="https://github.com/gl00mt1t4n/bloodspark/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/gl00mt1t4n/bloodspark/releases"><img src="https://img.shields.io/github/v/release/gl00mt1t4n/bloodspark" alt="GitHub Release" /></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.23-9e1b32" alt="Blood 0.0.23" /></a>
   <a href="https://bloodpkg.org/pkg/gl00mt1t4n/bloodspark/"><img src="https://bloodpkg.org/badge/gl00mt1t4n/bloodspark.svg" alt="BloodPkg" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
@@ -19,6 +20,8 @@
 - **Neural networks:** linear layers, normalization, embeddings, attention, and transformer blocks, with losses and optimizers included.
 - **Built for Blood:** typed errors, explicit permissions, and no Python or C underneath.
 
+---
+
 ## Install
 
 Requires [Blood `0.0.23`](https://blood-lang.org) and Clang 16+. From your Blood package:
@@ -28,6 +31,8 @@ blood pkg add github:gl00mt1t4n/bloodspark@v0.2.0 --caps Fs,Random # x-release-p
 ```
 
 `--caps Fs,Random` is only needed for checkpoint I/O and random weight init; pure tensor compute and autograd require neither.
+
+---
 
 ## The training loop
 
@@ -51,6 +56,8 @@ for _ in 0..300 {
 
 See [Getting Started](./docs/getting-started.md) for the complete runnable program, or browse the standalone programs in [examples/](./examples/README.md).
 
+---
+
 ## How it works
 
 ```mermaid
@@ -71,6 +78,8 @@ flowchart LR
 - **Reverse-mode autograd & SIMD:** pre-allocated Wengert tape and gradient store over `std.simd` AVX2 kernels (`6x16` FMA GEMM with L1 panel packing, 8-wide `exp` / `softmax`, and fused losses).
 - **Explicit capabilities:** tensor math and autograd take no host permissions; random init requests `std.sys.Random` (replaceable with `SeededRandom`) and SHA-256 `BSPK` checkpoints request `std.sys.Fs`.
 
+---
+
 ## Benchmark
 
 Single-threaded (`1T`) 5-epoch MNIST training (`60,000` train / `10,000` test):
@@ -86,6 +95,8 @@ Single-threaded (`1T`) 5-epoch MNIST training (`60,000` train / `10,000` test):
 
 This is one workload, and BloodSpark is not fastest everywhere — see [`benchmarks/`](./benchmarks/README.md) for operator micro-benchmarks (`Blood`, `C`, `Rust`, `candle`, `NumPy`, `PyTorch`) and [`docs/roadmap.md`](./docs/roadmap.md) for remaining kernel gaps.
 
+---
+
 ## Status
 
 | | |
@@ -95,9 +106,13 @@ This is one workload, and BloodSpark is not fastest everywhere — see [`benchma
 
 See the CI-verified [PyTorch Coverage Ledger](./docs/COVERAGE.md) for every op's exact status and missing PyTorch kwargs.
 
+---
+
 ## Documentation
 
-[**Docs Hub**](./docs/README.md) · [Getting Started](./docs/getting-started.md) · [API Reference](./docs/api-reference.md) · [PyTorch Coverage](./docs/COVERAGE.md) · [Roadmap](./docs/roadmap.md) · [Engineering Handbook](./docs/handbook/README.md) · [ADRs](./docs/adr/README.md)
+[**Docs Hub**](./docs/README.md) · [Getting Started](./docs/getting-started.md) · [API Reference](./docs/api-reference.md) · [PyTorch Coverage](./docs/COVERAGE.md) · [Roadmap](./docs/roadmap.md) · [Engineering Handbook](./docs/handbook/README.md) · [ADRs](./docs/adr/README.md) · [Changelog](./CHANGELOG.md) · [Releases](https://github.com/gl00mt1t4n/bloodspark/releases)
+
+---
 
 ## Contributing
 
@@ -109,9 +124,13 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md) (and [AGENTS.md](./AGENTS.md) for codi
 
 New here? Browse issues labeled [`good first issue`](https://github.com/gl00mt1t4n/bloodspark/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/gl00mt1t4n/bloodspark/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). Participation is governed by the [Code of Conduct](./CODE_OF_CONDUCT.md).
 
+---
+
 ## Acknowledgments
 
 Huge thanks to **Zachary Yu** ([GitHub](https://github.com/zach3141592) · [X](https://x.com/thezacharyyu)) for donating the 4× NVIDIA A100-SXM4-40GB compute used to train and benchmark BloodSpark's 124M and 405M GPT-2 models.
+
+---
 
 ## License
 
