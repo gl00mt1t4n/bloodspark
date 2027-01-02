@@ -20,6 +20,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS_DIR.parent
 CHECK_PR_PROTOCOL = SCRIPTS_DIR / "check_pr_protocol.py"
 CHECK_TOOLCHAIN_SYNC = SCRIPTS_DIR / "check_toolchain_sync.py"
+CHECK_VERSION_SYNC = SCRIPTS_DIR / "check_version_sync.py"
 
 INITIAL_ENGINEERING_LOG = """# BloodSpark Engineering Log
 
@@ -164,6 +165,70 @@ def run_pr_protocol(
         text=True,
         capture_output=True,
     )
+
+
+def run_script_in_fixture(repo: Path, source_script: Path) -> subprocess.CompletedProcess[str]:
+    script_copy = repo / "scripts" / source_script.name
+    write_text(script_copy, source_script.read_text(encoding="utf-8"))
+    return subprocess.run(
+        [sys.executable, str(script_copy)],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+    )
+
+
+def write_toolchain_fixture(
+    repo: Path,
+    pinned: str = "0.0.23",
+    readme_version: str | None = None,
+) -> None:
+    readme_version = readme_version or pinned
+    download_url = (
+        "https://github.com/anomalyco/blood/releases/download/"
+        f"v{pinned}/blood-{pinned}-linux-x86_64.tar.gz"
+    )
+    write_text(
+        repo / ".github/workflows/ci.yml",
+        f"""name: CI
+jobs:
+  verify:
+    name: Verify (Blood {pinned})
+    steps:
+      - run: curl -L {download_url}
+""",
+    )
+    write_text(
+        repo / ".github/workflows/release.yml",
+        f"""name: Release
+jobs:
+  release:
+    steps:
+      - run: curl -L {download_url}
+""",
+    )
+    write_text(repo / "README.md", f"Built with Blood {readme_version}.\n")
+
+
+def write_version_fixture(
+    repo: Path,
+    version: str = "0.2.0",
+    readme_version: str | None = None,
+) -> None:
+    readme_version = readme_version or version
+    write_text(repo / "package.blood", f'version: "{version}"\n')
+    write_text(
+        repo / "lib.blood",
+        f"""pub fn version() -> str {{
+    "{version}"
+}}
+""",
+    )
+    write_text(
+        repo / "README.md",
+        f"blood pkg add github:gl00mt1t4n/bloodspark@v{readme_version}\n",
+    )
+    write_text(repo / ".release-please-manifest.json", f'{{".": "{version}"}}\n')
 
 
 def append_valid_engineering_log(repo: Path) -> None:
@@ -479,6 +544,55 @@ class TestCheckToolchainSync(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("ok: toolchain sync", result.stdout)
+
+    def test_matching_fixture_versions_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            write_toolchain_fixture(repo)
+
+            result = run_script_in_fixture(repo, CHECK_TOOLCHAIN_SYNC)
+
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn("ok: toolchain sync (Blood 0.0.23 across 3 files)", result.stdout)
+
+    def test_mismatched_tracked_file_fails_with_clear_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            write_toolchain_fixture(repo, readme_version="0.0.22")
+
+            result = run_script_in_fixture(repo, CHECK_TOOLCHAIN_SYNC)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("FAIL: toolchain sync check failed:", result.stderr)
+            self.assertIn(
+                "README.md: found Blood version(s) 0.0.22, expected 0.0.23",
+                result.stderr,
+            )
+            self.assertNotIn("Traceback", result.stderr)
+
+
+class TestCheckVersionSync(unittest.TestCase):
+    def test_matching_fixture_versions_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            write_version_fixture(repo)
+
+            result = run_script_in_fixture(repo, CHECK_VERSION_SYNC)
+
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn("ok: version sync (0.2.0)", result.stdout)
+
+    def test_drifted_version_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            write_version_fixture(repo, readme_version="0.2.1")
+
+            result = run_script_in_fixture(repo, CHECK_VERSION_SYNC)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ERROR: version mismatch across files:", result.stderr)
+            self.assertIn("README.md: 0.2.1", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
