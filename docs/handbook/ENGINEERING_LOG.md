@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — Preserve `needs { ... }` Clauses in `api.golden`
+- Updated `scripts/check_api_golden.py` to match both `needs` and `fails` effect clauses (`EFFECT_BEFORE_BRACE_RE`, retaining `FAILS_BEFORE_BRACE_RE` as an alias for `gen_api_docs.py`) so `extract_pub_fn_signature` does not truncate signatures at the `{` of `needs { ... }`.
+- Regenerated `tests/invariants/api.golden` (`38` updated lines across `676` public functions) and added unit tests in `scripts/test_governance_checks.py` covering `needs`, `fails`, and combined `needs ... fails ...` signatures.
+
 ### 2027-01-02 — Auto-Generate `docs/api-reference.md` from `lib.blood`
 - Added `scripts/gen_api_docs.py` (stdlib Python, reusing `check_api_golden.extract_pub_fn_signature` plus `needs { ... } fails { ... }` continuation) to generate `docs/api-reference.md` directly from `lib.blood` section banners and `pub fn` signatures (`252` functions across `13` sections), with a Table of Contents, shortened type names, and clean 3-column Markdown tables (`Function | Signature | Effects`).
 - Wired `python3 scripts/gen_api_docs.py` into `scripts/verify_release.sh` step `[1/7]` so `--fast` and CI both reject API doc drift, added unit tests in `scripts/test_governance_checks.py`, and updated `CONTRIBUTING.md` Step 4 and `docs/handbook/CHANGE_PLAYBOOK.md`.

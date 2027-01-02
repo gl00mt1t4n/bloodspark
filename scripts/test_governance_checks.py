@@ -727,6 +727,30 @@ class TestGenApiDocs(unittest.TestCase):
             self.assertIn("-# stale", err)
 
 
+class TestExtractPubFnSignature(unittest.TestCase):
+    def test_preserves_needs_fails_and_combined_clauses(self) -> None:
+        cases = [
+            (
+                "pub fn with_needs(x: u64) -> u64 needs { std.sys.Random } { return x }",
+                "pub fn with_needs(x: u64) -> u64 needs { std.sys.Random }",
+            ),
+            (
+                "pub fn with_fails(x: u64) -> u64 fails { ErrA, ErrB } { return x }",
+                "pub fn with_fails(x: u64) -> u64 fails { ErrA, ErrB }",
+            ),
+            (
+                "pub fn with_both(x: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { return x }",
+                "pub fn with_both(x: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }",
+            ),
+        ]
+        for source, expected in cases:
+            with self.subTest(expected=expected):
+                parsed = check_api_golden.extract_pub_fn_signature(source, 0)
+                self.assertIsNotNone(parsed)
+                sig, _end = parsed  # type: ignore[misc]
+                self.assertEqual(sig, expected)
+
+
 class TestCheckVersionSync(unittest.TestCase):
     def test_matching_fixture_versions_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
