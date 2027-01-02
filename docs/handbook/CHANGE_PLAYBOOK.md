@@ -17,6 +17,7 @@ Use this checklist before opening any PR so manifests, golden snapshots, parity 
 | Blood toolchain version | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify_release.sh`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `benchmarks/README.md`, `docs/handbook/ARCHITECTURE.md`, `docs/handbook/GOVERNANCE.md` (verified by `scripts/check_toolchain_sync.py`) |
 | Architecture / core invariant | New ADR in `docs/adr/NNNN-slug.md` + `docs/adr/README.md` + `docs/handbook/README.md` / `ARCHITECTURE.md` |
 | Any notable PR | Append an entry at the top of `docs/handbook/ENGINEERING_LOG.md` (`CHANGELOG.md` is auto-managed by Release Please from Conventional Commits) |
+| Active milestone or priority change | Update `docs/roadmap.md` (SSOT) and the `README.md` Status table; keep `CONTRIBUTING.md` timeless (no sprint status) |
 
 ---
 

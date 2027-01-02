@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Roadmap
+    url: https://github.com/gl00mt1t4n/bloodspark/blob/main/docs/roadmap.md
+    about: Milestones and planned work (single source of truth). Check here before proposing a feature.
+  - name: PyTorch coverage ledger
+    url: https://github.com/gl00mt1t4n/bloodspark/blob/main/docs/COVERAGE.md
+    about: Exact status of every PyTorch op and its missing kwargs.
+  - name: Benchmarks
+    url: https://github.com/gl00mt1t4n/bloodspark/blob/main/benchmarks/README.md
+    about: How to run the Blood, C, Rust, NumPy, and PyTorch benchmarks and read their results.

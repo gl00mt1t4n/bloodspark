@@ -116,6 +116,8 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md) (and [AGENTS.md](./AGENTS.md) for codi
 ./scripts/verify_release.sh
 ```
 
+New here? Browse issues labeled [`good first issue`](https://github.com/gl00mt1t4n/bloodspark/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [`help wanted`](https://github.com/gl00mt1t4n/bloodspark/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). Participation is governed by the [Code of Conduct](./CODE_OF_CONDUCT.md).
+
 ## Acknowledgments
 
 Huge thanks to **Zachary Yu** ([GitHub](https://github.com/zach3141592) · [X](https://x.com/thezacharyyu)) for donating the 4× NVIDIA A100-SXM4-40GB compute used to train and benchmark BloodSpark's 124M and 405M GPT-2 models.
