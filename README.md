@@ -24,7 +24,7 @@
 Requires [Blood `0.0.23`](https://blood-lang.org) and Clang 16+. From your Blood package:
 
 ```sh
-blood pkg add github:gl00mt1t4n/bloodspark@v0.2.0 --caps Fs,Random # x-release-please-version
+blood pkg add github:gl00mt1t4n/bloodspark@v0.3.0 --caps Fs,Random # x-release-please-version
 ```
 
 `--caps Fs,Random` is only needed for checkpoint I/O and random weight init; pure tensor compute and autograd require neither.
@@ -90,7 +90,7 @@ This is one workload, and BloodSpark is not fastest everywhere — see [`benchma
 
 | | |
 | :--- | :--- |
-| **Shipped in `v0.2.0`** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints, `RMSNorm`, `LayerNorm`, `GELU`, `Embedding`, causal masking, `sdpa`, `MultiHeadAttention`, Pre-Norm `TransformerBlock`, ViT on MNIST, Tiny Char GPT | <!-- x-release-please-version -->
+| **Shipped in `v0.3.0`** | Single-threaded CPU (`f32` / `f64`) tensors & autograd, `Linear`, fused losses (`mse`, `l1`, `huber`, `smooth_l1`, `cross_entropy`), `Sgd`, `AdamW`, `BSPK` checkpoints, `RMSNorm`, `LayerNorm`, `GELU`, `Embedding`, causal masking, `sdpa`, `MultiHeadAttention`, Pre-Norm `TransformerBlock`, ViT on MNIST, Tiny Char GPT | <!-- x-release-please-version -->
 | **Planned (`v0.3`–`v0.4`)** | `v0.3`: `Conv2d` / CNN layers, pooling, `BatchNorm`, `Dropout`, RoPE / GQA, low-precision & integer tensors. `v0.4`: multi-core CPU dispatch, `safetensors`, GPU backends. See [Roadmap](./docs/roadmap.md) |
 
 See the CI-verified [PyTorch Coverage Ledger](./docs/COVERAGE.md) for every op's exact status and missing PyTorch kwargs.
