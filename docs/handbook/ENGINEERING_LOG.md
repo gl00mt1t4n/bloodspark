@@ -6,6 +6,10 @@
 
 ## Log
 
+### 2027-01-02 — Remove Private Leaks, Stale COVERAGE P0 & CONTRIBUTING Gap
+- Docs-only cleanup: removed the machine-specific temp SSH key path from `packages/bloodspark-cuda/AGENTS.md` rule 7 (now generic key hygiene), replaced the "Tracked in the project blueprint" roadmap claim with "Tracked via GitHub Issues", and removed the stale P0 `optim.AdamW` per-param `decay_mask` row from `docs/COVERAGE.md` Bucket 2 (shipped as `adamw_add_param_no_decay`). Fixed a doubled sentence in the same Bucket 2 intro.
+- `CONTRIBUTING.md` Step 4 now requires updating the matching `docs/COVERAGE.md` row, verified by `python3 scripts/check_coverage.py`, so following the five steps passes `./scripts/verify_release.sh --fast`.
+
 ### 2027-01-02 — SIMD ReLU VJP Kernels (`vjp_relu`)
 - `vjp_relu_f32` / `vjp_relu_f64` (`src/autograd/reduce_act.blood`) now use 4x-unrolled `f32x8` / `f64x4` branchless `select` kernels instead of scalar per-element loops. The lane predicate remains `x <= 0.0`, so positive inputs and NaNs pass `dout` while negative and signed-zero inputs produce positive zero — bit-identical to the prior scalar contract and PyTorch ReLU backward semantics.
 - `tests/unit/autograd/reduce_act_tests.blood` adds exact scalar-reference coverage at lengths `33` (`f32`, hitting the 32-lane unrolled path plus scalar tail) and `17` (`f64`, hitting the 16-lane unrolled path plus scalar tail), including positive zero, negative zero, and NaN inputs.

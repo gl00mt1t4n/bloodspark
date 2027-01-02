@@ -74,7 +74,7 @@ For the full CI-verified PyTorch surface ledger (exact `SHIPPED` / `PARTIAL` / `
 - End-to-end pure-Blood proofs: Vision Transformer (ViT) on MNIST and Tiny Character GPT.
 
 ### Post-`v0.2` Hardening & Consolidation (current)
-- Release hygiene, CI and packaging hardening, docs and coverage-ledger sync, and API-surface golden checks. Tracked in the project blueprint; the first milestone is a `v0.2.1` hardening baseline.
+- Release hygiene, CI and packaging hardening, docs and coverage-ledger sync, and API-surface golden checks. Tracked via GitHub Issues; the first milestone is a `v0.2.1` hardening baseline.
 
 ### `v0.3` — Vision (`Conv2d`, Pooling, CIFAR-10 CNN), Kernel Closure & Low Precision
 - `Conv1d`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `BatchNorm2d`, `Dropout`, `pad`, `RoPE` / `GQA`, and a pure-Blood CIFAR-10 CNN example.

@@ -50,7 +50,7 @@ benchmarks/.venv/bin/python scripts/parity/diff_pytorch.py            # live PyT
 1. **Implement** the kernel or layer in `src/<subsys>/` (`src/ops/`, `src/autograd/`, `src/nn/`, and so on). Keep tensor math and autograd free of host capabilities.
 2. **Expose** public functions through the root API in `lib.blood` as thin `bloodspark.*` wrappers.
 3. **Test** under `tests/{unit,api,integration,parity,invariants}/`. Module unit tests go in `tests/unit/<subsys>/*_tests.blood`. Kernels need `NaN` and error-path tests and parity against PyTorch/NumPy (`<= 1e-5` for `f32`, `<= 1e-12` for `f64`).
-4. **Register** public functions in `tests/invariants/manifest.blood`, then regenerate the snapshot with `python3 scripts/check_api_golden.py --update` and review the `tests/invariants/api.golden` diff.
+4. **Register** public functions in `tests/invariants/manifest.blood`, then regenerate the snapshot with `python3 scripts/check_api_golden.py --update` and review the `tests/invariants/api.golden` diff. Update the matching row in [`docs/COVERAGE.md`](./docs/COVERAGE.md) and confirm it with `python3 scripts/check_coverage.py`.
 5. **Record** a concise entry at the top of [`docs/handbook/ENGINEERING_LOG.md`](./docs/handbook/ENGINEERING_LOG.md). The [Change Playbook](./docs/handbook/CHANGE_PLAYBOOK.md) lists everything else a change must update.
 
 Hard invariants, checked in review and by the release gate:

@@ -46,11 +46,10 @@ To avoid repeating the same boilerplate on every row, these architectural constr
 
 ## Bucket 2 — Real Semantic Traps & Divergences Fix Queue
 
-Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=`), these `PARTIAL` rows hide real behavioral or performance traps. These `PARTIAL` rows hide real behavioral or performance traps and are queued to be fixed opportunistically as later milestones touch adjacent modules:
+Unlike harmless optional PyTorch kwargs (`alpha=`, `amsgrad=`, `label_smoothing=`), these `PARTIAL` rows hide real behavioral or performance traps and are queued to be fixed opportunistically as later milestones touch adjacent modules:
 
 | Priority | Surface | Trap / Divergence | Target Area |
 | :---: | :--- | :--- | :--- |
-| **P0** | `optim.AdamW` (`weight_decay`) | Single global `weight_decay` across all params — no per-param `decay_mask` for `LayerNorm`/`RMSNorm` gammas, biases, embeddings, or `[CLS]` tokens. | Transformer Block / ViT gate |
 | **P1** | `F.cross_entropy` (`cross_entropy_indices`) | Secretly allocates `batch_size` floats on `pool.f64_slab` even for pure-`f32` models (`f64_cap` surprise under `@budget(max_heap_allocs: 0)`). | Tiny GPT / ViT gate |
 | **P1** | `Tensor.clone` (`tensor_clone`) | Shallow descriptor copy sharing `StorageId` — misleading name vs. `torch.Tensor.clone()` deep copy. | Core API hardening |
 | **P1** | `zeros_like` / `ones_like` / `full_like` | Always forces contiguous row-major strides instead of PyTorch's `preserve_format`. | Core API hardening |
