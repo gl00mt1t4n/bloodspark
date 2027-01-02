@@ -343,6 +343,13 @@ pub fn contiguous(
     bloodspark.tensor.tensor_contiguous(mut pool, t)?
 }
 
+pub fn tensor_copy(
+    mut pool: bloodspark.storage.StoragePool,
+    t: bloodspark.tensor.Tensor,
+) -> bloodspark.tensor.Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
+    bloodspark.tensor.tensor_copy(mut pool, t)?
+}
+
 pub fn reshape(
     mut pool: bloodspark.storage.StoragePool,
     t: bloodspark.tensor.Tensor,

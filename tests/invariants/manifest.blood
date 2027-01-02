@@ -83,6 +83,7 @@ pub fn api_manifest() -> Vec<ApiEntry> {
     entries.push(ApiEntry { name: "data_f64", category: .Constructor, test_file: "tests/integration/neural_shader_mlp_tests.blood", tier: .PublicUnit, diff: false })
     entries.push(ApiEntry { name: "layout_clone", category: .Lifecycle, test_file: "tests/api/public_surface_tests.blood", tier: .Lifecycle, diff: false })
     entries.push(ApiEntry { name: "tensor_clone", category: .Lifecycle, test_file: "tests/api/root_api_tests.blood", tier: .Lifecycle, diff: false })
+    entries.push(ApiEntry { name: "tensor_copy", category: .Lifecycle, test_file: "tests/api/root_api_tests.blood", tier: .Lifecycle, diff: false })
     entries.push(ApiEntry { name: "transpose", category: .View, test_file: "tests/api/public_surface_tests.blood", tier: .PublicUnit, diff: true })
     entries.push(ApiEntry { name: "permute", category: .View, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: true })
     entries.push(ApiEntry { name: "slice", category: .View, test_file: "tests/integration/sequence_classifier_tests.blood", tier: .PublicUnit, diff: true })

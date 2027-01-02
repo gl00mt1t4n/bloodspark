@@ -288,6 +288,13 @@ pub fn tensor_contiguous(
     if t.layout.contiguous {
         return t
     }
+    tensor_copy(mut pool, t)?
+}
+
+pub fn tensor_copy(
+    mut pool: bloodspark.storage.StoragePool,
+    t: Tensor,
+) -> Tensor fails { bloodspark.storage.InvalidStorageId, bloodspark.storage.DtypeMismatch } {
     let new_id = match t.dtype {
         .F32 => bloodspark.storage.pool_materialize_strided_f32(mut pool, t.id, t.layout)?,
         .F64 => bloodspark.storage.pool_materialize_strided_f64(mut pool, t.id, t.layout)?,

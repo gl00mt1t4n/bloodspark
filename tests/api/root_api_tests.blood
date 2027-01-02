@@ -151,6 +151,9 @@ test "root API seam for pool_reset_checked, QoL constructors, item, var_detach, 
 
     let t_copy = tensor_clone(base)
     assert t_copy.id == base.id
+    let independent = tensor_copy(mut pool, base)?
+    assert independent.id != base.id
+    assert get_f32(pool, independent, [1, 1])? == 1.0
 
     // Checked reset rewinds temporaries while keeping `base` alive
     pool_reset_checked(mut pool, mark)?
