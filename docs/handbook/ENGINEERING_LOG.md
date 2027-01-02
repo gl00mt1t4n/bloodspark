@@ -6,6 +6,11 @@
 
 ## Log
 
+### 2027-01-02 — README Opening Leads with Library Capabilities
+- Docs-only: the README lead paragraph and top bullets now describe what the library provides (tensors, autograd, neural networks, Blood-specific guarantees) instead of leading with the zero-allocation claim. The `> [!WARNING]` pre-`1.0` box is unchanged.
+- The training loop gains a `git clone` line so the regression example runs from a fresh checkout. A new `## How it works` section sits between the training loop and `## Benchmark` and holds the four original technical bullets verbatim.
+- No code, test, or benchmark changes. Verification is the docs/release gate set in `scripts/` (toolchain, version, coverage, PR protocol, `verify_release.sh --fast`).
+
 ### 2027-01-02 — Remove Private Leaks, Stale COVERAGE P0 & CONTRIBUTING Gap
 - Docs-only cleanup: removed the machine-specific temp SSH key path from `packages/bloodspark-cuda/AGENTS.md` rule 7 (now generic key hygiene), replaced the "Tracked in the project blueprint" roadmap claim with "Tracked via GitHub Issues", and removed the stale P0 `optim.AdamW` per-param `decay_mask` row from `docs/COVERAGE.md` Bucket 2 (shipped as `adamw_add_param_no_decay`). Fixed a doubled sentence in the same Bucket 2 intro.
 - `CONTRIBUTING.md` Step 4 now requires updating the matching `docs/COVERAGE.md` row, verified by `python3 scripts/check_coverage.py`, so following the five steps passes `./scripts/verify_release.sh --fast`.
